@@ -387,10 +387,23 @@ impl SandboxPolicy {
         let mut env = BTreeMap::new();
         if self.safe_default_path {
             #[cfg(target_os = "macos")]
-            env.insert(
-                "PATH".into(),
-                "/opt/homebrew/bin:/Library/Developer/CommandLineTools/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".into(),
-            );
+            {
+                env.insert(
+                    "PATH".into(),
+                    "/opt/homebrew/bin:/Library/Developer/CommandLineTools/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".into(),
+                );
+                // Set SDKROOT automatically so `rustc`, `cc`, and `clang` find MacOSX.sdk
+                // without spawning slow `xcrun` / `xcodebuild` shims!
+                for sdk in [
+                    "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+                    "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+                ] {
+                    if std::path::Path::new(sdk).exists() {
+                        env.insert("SDKROOT".into(), sdk.into());
+                        break;
+                    }
+                }
+            }
             #[cfg(all(unix, not(target_os = "macos")))]
             env.insert("PATH".into(), "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".into());
             #[cfg(windows)]

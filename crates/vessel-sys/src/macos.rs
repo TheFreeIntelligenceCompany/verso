@@ -214,7 +214,7 @@ pub fn generate_sbpl_profile(
             "/System",
             "/Library/Frameworks",
             "/Library/Developer",
-            "/Applications/Xcode.app/Contents/Developer",
+            "/Applications/Xcode.app",
             "/opt/homebrew",
             "/private/etc",
             "/private/var/db",
