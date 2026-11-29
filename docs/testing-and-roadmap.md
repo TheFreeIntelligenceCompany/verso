@@ -22,7 +22,7 @@ RUSTFLAGS="-D warnings" cargo build --release
 | `vessel-net` | 3 | Anti-SSRF CIDRs (IPv4, IPv6, `::ffff:`, NAT64), scoped secret injection + path enforcement, TLS gateway auth (`407`) + domain (`403`) + SSRF (`403`) + absolute-form routing |
 | `vessel-sys` | 1 | Native backend allowed write, blocked host `/tmp` write, blocked `~/.ssh` read, blocked outbound `1.1.1.1` |
 | `vessel-runtime` (`tests/redteam.rs`) | 14 (macOS) / 14 (Linux) | 15 total test functions: `redteam_01..04`, `redteam_05` (macOS Mach lookup), `redteam_06..09`, `integration_10` (decoupled `typo` binary via `$TYPO_BIN`), `redteam_11..12`, `integration_13` (`vessel rpc` E2E), `integration_14` (cross-sandbox `$VESSEL_BUS_URL` + ACL), `redteam_15` (Linux Seccomp-BPF + Landlock ABI v6) |
-| `vessel-cli` (`tests/cli_help.rs`) | 4 | Cross-platform: global & per-subcommand `--help` / `vessel help <cmd>` on `stdout`, `--version`/`-V`/`version`, actionable missing-value & unknown-flag errors, non-panicking `vessel-worker --help`/`--version` |
+| `vessel-cli` (`tests/cli_help.rs`) | 6 | Cross-platform: global & per-subcommand `--help` / `vessel help <cmd>` on `stdout`, `--version`/`-V`/`version`, actionable missing-value/range/domain/URL errors, non-panicking `vessel-worker`, and adversarial RPC `id`-preservation/non-UTF8/VFS split-brain regression checks |
 
 ### Running the Decoupled `typo` Integration Test
 `integration_10_decoupled_external_typo_binary_runs_confined_in_vessel` has zero Cargo dependency on Typo and skips cleanly if `TYPO_BIN` is unset. To run it against a standalone `typo` binary:

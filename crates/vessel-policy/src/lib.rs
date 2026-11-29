@@ -445,11 +445,13 @@ impl SandboxPolicy {
         env.insert("TMP".into(), tmp_dir.display().to_string());
         env.insert("LANG".into(), "C.UTF-8".into());
         env.insert("TERM".into(), "dumb".into());
-        env.insert("VESSEL_SANDBOX".into(), "1".into());
 
         for (k, v) in &self.env {
             env.insert(k.clone(), v.clone());
         }
+
+        // Always enforce VESSEL_SANDBOX=1 (cannot be spoofed via user env).
+        env.insert("VESSEL_SANDBOX".into(), "1".into());
 
         // Expose ONLY secret placeholders inside the sandbox (NEVER real secrets!)
         for rule in &self.network.secret_rules {

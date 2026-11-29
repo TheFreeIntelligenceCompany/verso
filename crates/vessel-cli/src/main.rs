@@ -88,16 +88,20 @@ OPTIONS:
   --env <KEY=VAL>           Set an explicit environment variable inside the sandbox (repeatable)
   --env-pass <KEY>          Forward an existing host environment variable by name (repeatable)
   --timeout <MS>            Wall-clock command timeout in milliseconds (default: 30000; exit 124)
-  --memory <MIB>            Memory limit in MiB (default: 512; RLIMIT_DATA on Linux, Job limit
-                            on Windows; not enforced via rlimit on macOS)
+  --memory <MIB>            Memory limit in MiB (default: 512; 0 = unlimited; RLIMIT_DATA on
+                            Linux, Job limit on Windows; not enforced via rlimit on macOS)
   --max-pids <N>            Process limit (default: 64; enforced via Windows Job ACTIVE_PROCESS;
                             Unix uses timeout + host watchdog + killpg)
-  --strip-ansi              Strip ANSI/CSI/OSC (incl. OSC 52) escape sequences from stdout/stderr
+  --strip-ansi              Strip ANSI/CSI/OSC (incl. OSC 52) and C0 control bytes (incl. NUL)
+                            from stdout/stderr before printing
   --diff                    Print changed file paths, kinds (Created/Modified/Deleted), and byte
                             sizes to stderr after execution
   --commit                  Atomically & symlink-safely commit overlay changes back to --dir on
-                            exit code 0 (rejects symlinks and deferred-exec traps like .git/hooks)
+                            exit code 0 (requires --dir; blocks/skips symlinks & .git/hooks)
   -h, --help                Print this help message
+
+OUTPUT LIMITS:
+  Captured stdout and stderr are bounded by default (1 MiB stdout + 1 MiB stderr = 2 MiB total).
 
 SANDBOX ENVIRONMENT VARIABLES:
   VESSEL_SANDBOX=1          Always set inside confined processes
@@ -152,17 +156,20 @@ OPERATIONS (15) & RESULT SHAPES:
   stats      -> RuntimeStats object (active_sandboxes, total_execs, unique_blobs, ...)
   create     -> {{"sandbox_id": "sb-1", "virtual_mount": null|"<path>"}}
                 Optional request fields (omit `base_dir` for empty VFS; default `fs_mode`:
-                `"hybrid_cow"`):
+                `"hybrid_cow"`, default `timeout_ms`: `30000`):
                   base_dir (string), fs_mode ("hybrid_cow"|"virtual_mount"|"virtual_only"|"eager_cow"),
                   timeout_ms (u64), allowed_domains ([string]), allow_private_ips (bool),
-                  bus_channels ([string]), sender_id (string), read_only_paths ([string]),
+                  bus_channels ([string]), sender_id (string),
+                  read_only_paths ([string], host paths exposed read-only inside sandbox),
                   env ({{"K": "V"}}), secrets ([{{"env_var","host","path_prefix"?,"value"?}}])
   fork       -> {{"sandbox_id": "sb-2"}}  (req: `sandbox_id`; O(1) CoW fork; child inherits
                 `bus_channels` and receives a fresh internal egress token & default sender_id)
-  destroy    -> {{"destroyed": bool}}     (req: `sandbox_id`; revokes egress lease)
-  read       -> {{"content": "<utf8>"}}   (req: `sandbox_id`, `path`)
+  destroy    -> {{"destroyed": bool}}     (req: `sandbox_id`; idempotent — returns `false` if
+                already destroyed/missing; revokes egress lease)
+  read       -> {{"content": "<utf8>"}}   (req: `sandbox_id`, `path`; lossy UTF-8 for binaries)
   write      -> {{"written": true}}       (req: `sandbox_id`, `path`, `content`)
-  edit       -> {{"edited": true}}        (req: `sandbox_id`, `path`, `old_text`, `new_text`)
+  edit       -> {{"edited": true}}        (req: `sandbox_id`, `path`, `old_text`, `new_text`;
+                rejects empty `old_text`, non-UTF-8 binary files, or 0/>1 matches)
   ls         -> [{{"name","path","file_type","size"}}]  (req: `sandbox_id`, optional `path`)
   grep       -> [{{"path","line_number","line"}}]       (req: `sandbox_id`, `pattern`, opt `path`; cap 200)
   find       -> ["<path>", ...]                         (req: `sandbox_id`, `pattern`; cap 500)
@@ -174,7 +181,8 @@ OPERATIONS (15) & RESULT SHAPES:
   exec       -> [Concurrent] same result shape as `bash` (req: `sandbox_id`, `program`, opt `args`)
 
 INTER-SANDBOX MESSAGE BUS:
-  Pass `"bus_channels": ["swarm"]` (and optional `"sender_id": "coder"`) to `create`.
+  Pass `"bus_channels": ["swarm"]` (and optional `"sender_id": "coder"`) to `create`
+  (omitting or passing `[]` leaves `$VESSEL_BUS_URL` unset).
   Sandboxes receive `$VESSEL_BUS_URL` (token embedded in URL; no auth header or
   `allow_private_ips` needed):
     POST $VESSEL_BUS_URL/<channel>
@@ -182,7 +190,8 @@ INTER-SANDBOX MESSAGE BUS:
       200 JSON: {{"seq": 1, "from": "coder", "channel": "swarm", "ts_ms": ..., "body": "..."}}
     GET  $VESSEL_BUS_URL/<channel>?after=0&wait_ms=5000
       `seq` is 1-based (`after=0` reads from start); `wait_ms` capped at 30000 ms.
-      200 JSON: array of message objects `[...]` (returns `[]` on timeout; 403 if unauthorized).
+      200 JSON: array of message objects `[...]` (returns `[]` on timeout).
+    Errors: 400 (bad channel/query), 403 (unauthorized channel), 405 (method), 407 (bad/revoked token), 413 (>64 KiB).
 
 EXAMPLE:
   printf '{{"id":1,"op":"create"}}\n{{"id":2,"op":"write","sandbox_id":"sb-1","path":"hi.txt","content":"hello\\n"}}\n{{"id":3,"op":"bash","sandbox_id":"sb-1","command":"cat hi.txt"}}\n' | vessel rpc"#
@@ -263,6 +272,13 @@ Compose profiles in `vessel run` with `--profile rust,typo` or repeatable `--pro
 }
 
 fn cmd_help(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args.len() > 1 {
+        return Err(format!(
+            "unexpected extra argument '{}' for `vessel help` (usage: `vessel help [COMMAND]`)",
+            args[1]
+        )
+        .into());
+    }
     let stdout = io::stdout();
     match args.first().map(String::as_str) {
         None | Some("-h") | Some("--help") => write_global_help(stdout)?,
@@ -290,15 +306,41 @@ fn cmd_help(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn cmd_version(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                writeln!(io::stdout(), "vessel version - Print the installed vessel version")?;
+                return Ok(());
+            }
+            other => {
+                return Err(format!(
+                    "unknown version option '{other}' (run `vessel version --help`)"
+                )
+                .into());
+            }
+        }
+    }
+    println!("vessel {VERSION}");
+    Ok(())
+}
+
 fn next_arg<'a>(
     args: &'a [String],
     idx: usize,
     flag: &str,
     subcmd: &str,
 ) -> Result<&'a str, Box<dyn std::error::Error>> {
-    args.get(idx + 1).map(String::as_str).ok_or_else(|| {
-        format!("option '{flag}' requires a value (run `vessel {subcmd} --help`)").into()
-    })
+    let val = args.get(idx + 1).map(String::as_str).ok_or_else(|| {
+        format!("option '{flag}' requires a value (run `vessel {subcmd} --help`)")
+    })?;
+    if val.starts_with("--") {
+        return Err(format!(
+            "option '{flag}' requires a value, got flag '{val}' (run `vessel {subcmd} --help`)"
+        )
+        .into());
+    }
+    Ok(val)
 }
 
 fn parse_uint_arg<T: std::str::FromStr>(
@@ -307,28 +349,58 @@ fn parse_uint_arg<T: std::str::FromStr>(
     flag: &str,
     subcmd: &str,
     min: usize,
+    max: usize,
 ) -> Result<T, Box<dyn std::error::Error>>
 where
     T: Copy + TryInto<usize>,
 {
-    let raw = next_arg(args, idx, flag, subcmd)?;
-    if raw.starts_with('-') {
-        return Err(
-            format!("option '{flag}' requires a numeric value, got flag '{raw}' (run `vessel {subcmd} --help`)").into(),
-        );
+    let raw = args.get(idx + 1).map(String::as_str).ok_or_else(|| {
+        format!("option '{flag}' requires a numeric value (run `vessel {subcmd} --help`)")
+    })?;
+    let is_negative_number = raw
+        .strip_prefix('-')
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()));
+    if raw.starts_with('-') && !is_negative_number {
+        return Err(format!(
+            "option '{flag}' requires a numeric value, got flag '{raw}' (run `vessel {subcmd} --help`)"
+        )
+        .into());
     }
     let val = raw.parse::<T>().map_err(|_| {
-        format!("invalid value '{raw}' for '{flag}' (expected integer >= {min}; run `vessel {subcmd} --help`)")
+        format!(
+            "invalid value '{raw}' for '{flag}' (expected integer in {min}..={max}; run `vessel {subcmd} --help`)"
+        )
     })?;
-    if let Ok(as_usize) = val.try_into()
-        && as_usize < min
-    {
+    let as_usize = val.try_into().map_err(|_| {
+        format!(
+            "value '{raw}' for '{flag}' exceeds maximum {max} (run `vessel {subcmd} --help`)"
+        )
+    })?;
+    if as_usize < min || as_usize > max {
         return Err(format!(
-            "value '{raw}' for '{flag}' must be >= {min} (run `vessel {subcmd} --help`)"
+            "value '{raw}' for '{flag}' out of range (expected integer in {min}..={max}; run `vessel {subcmd} --help`)"
         )
         .into());
     }
     Ok(val)
+}
+
+fn validate_cli_domain(raw: &str, flag: &str) -> Result<String, String> {
+    let d = raw.trim();
+    if d.is_empty() {
+        return Err(format!("{flag} domain must not be empty"));
+    }
+    if d.contains("://") {
+        return Err(format!(
+            "invalid {flag} '{raw}': pass a bare hostname (e.g. 'api.openai.com'), not a URL"
+        ));
+    }
+    if d.contains('/') || d.contains('\0') || d.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "invalid {flag} '{raw}': must be a bare hostname without paths or whitespace"
+        ));
+    }
+    Ok(d.to_string())
 }
 
 fn main() {
@@ -345,8 +417,9 @@ fn main() {
         "rpc" => cmd_rpc(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         "help" => cmd_help(&args[2..]),
+        "version" => cmd_version(&args[2..]),
         "-h" | "--help" => write_global_help(io::stdout()).map_err(Into::into),
-        "-V" | "--version" | "version" => {
+        "-V" | "--version" => {
             println!("vessel {VERSION}");
             Ok(())
         }
@@ -392,16 +465,26 @@ fn parse_secret_spec(raw: &str) -> Result<SecretSpec, String> {
         (left.to_string(), val)
     };
 
+    if right.contains("://") {
+        return Err(format!(
+            "invalid --secret '{raw}': pass bare DOMAIN[/PATH] (e.g. 'api.openai.com/v1'), not a URL"
+        ));
+    }
+
     let (host, path_prefix) = match right.find('/') {
         Some(idx) => {
             let h = &right[..idx];
             let p = &right[idx..];
+            if p.contains("..") || p.contains('\0') {
+                return Err(format!("invalid path prefix '{p}' in --secret '{raw}'"));
+            }
             (h.to_string(), Some(p.to_string()))
         }
         None => (right.to_string(), None),
     };
-    if host.is_empty() {
-        return Err(format!("missing domain in --secret '{raw}'"));
+    let host = validate_cli_domain(&host, "--secret")?;
+    if env_var.contains('\0') || env_var.chars().any(char::is_whitespace) {
+        return Err(format!("invalid env var name '{env_var}' in --secret '{raw}'"));
     }
 
     Ok(SecretSpec {
@@ -711,11 +794,19 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             "--profile" => {
                 let raw = next_arg(args, i, "--profile", "run")?;
+                let mut added = 0usize;
                 for p in raw.split(',') {
                     let trimmed = p.trim();
                     if !trimmed.is_empty() {
                         profiles.push(trimmed.to_string());
+                        added += 1;
                     }
+                }
+                if added == 0 {
+                    return Err(
+                        "--profile must not be empty (expected: rust, node, python, go, dev, llm, typo)"
+                            .into(),
+                    );
                 }
                 i += 2;
             }
@@ -728,7 +819,8 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 i += 2;
             }
             "--allow-domain" => {
-                allow_domains.push(next_arg(args, i, "--allow-domain", "run")?.to_string());
+                let d = validate_cli_domain(next_arg(args, i, "--allow-domain", "run")?, "--allow-domain")?;
+                allow_domains.push(d);
                 i += 2;
             }
             "--allow-private-ips" => {
@@ -740,6 +832,9 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 let (k, v) = kv
                     .split_once('=')
                     .ok_or_else(|| format!("--env expects KEY=VAL, got '{kv}'"))?;
+                if k.is_empty() || k.contains('\0') {
+                    return Err(format!("--env expects non-empty KEY in KEY=VAL, got '{kv}'").into());
+                }
                 extra_env.push((k.to_string(), v.to_string()));
                 i += 2;
             }
@@ -752,15 +847,15 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 i += 2;
             }
             "--timeout" => {
-                timeout_ms = parse_uint_arg(args, i, "--timeout", "run", 1)?;
+                timeout_ms = parse_uint_arg(args, i, "--timeout", "run", 1, 86_400_000)?;
                 i += 2;
             }
             "--memory" => {
-                max_memory_mib = Some(parse_uint_arg(args, i, "--memory", "run", 0)?);
+                max_memory_mib = Some(parse_uint_arg(args, i, "--memory", "run", 0, 1_048_576)?);
                 i += 2;
             }
             "--max-pids" => {
-                max_pids = Some(parse_uint_arg(args, i, "--max-pids", "run", 1)?);
+                max_pids = Some(parse_uint_arg(args, i, "--max-pids", "run", 1, 65_536)?);
                 i += 2;
             }
             "--strip-ansi" => {
@@ -788,6 +883,9 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if commit && dir.is_none() {
+        return Err("--commit requires --dir <PATH> (run `vessel run --help`)".into());
+    }
     let start = cmd_start.ok_or("missing command to run (pass -- <cmd> ...)")?;
     if start >= args.len() {
         return Err("missing command after --".into());
@@ -857,11 +955,15 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut sb = match &dir {
-        Some(d) => rt.create_from_dir(d, policy)?,
+        Some(d) => rt
+            .create_from_dir(d, policy)
+            .map_err(|e| format!("failed to open --dir '{}': {e}", d.display()))?,
         None => rt.create_empty(policy)?,
     };
 
-    let out = sb.exec(program, &prog_args, None)?;
+    let out = sb
+        .exec(program, &prog_args, None)
+        .map_err(|e| format!("failed to execute '{program}': {e}"))?;
     io::stdout().write_all(&out.stdout)?;
     io::stderr().write_all(&out.stderr)?;
 
@@ -899,12 +1001,12 @@ fn cmd_rpc(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--warm-pool" => {
-                cfg.warm_pool_size = parse_uint_arg(args, i, "--warm-pool", "rpc", 0)?;
+                cfg.warm_pool_size = parse_uint_arg(args, i, "--warm-pool", "rpc", 0, 256)?;
                 i += 2;
             }
             "--max-concurrent" => {
                 cfg.max_concurrent_execs =
-                    Some(parse_uint_arg(args, i, "--max-concurrent", "rpc", 1)?);
+                    Some(parse_uint_arg(args, i, "--max-concurrent", "rpc", 1, 4_096)?);
                 i += 2;
             }
             other => {
@@ -972,11 +1074,11 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--sandboxes" => {
-                num_sandboxes = parse_uint_arg(args, i, "--sandboxes", "bench", 1)?;
+                num_sandboxes = parse_uint_arg(args, i, "--sandboxes", "bench", 1, 10_000_000)?;
                 i += 2;
             }
             "--execs" => {
-                num_execs = parse_uint_arg(args, i, "--execs", "bench", 1)?;
+                num_execs = parse_uint_arg(args, i, "--execs", "bench", 1, 1_000_000)?;
                 i += 2;
             }
             "--dir" => {
@@ -988,11 +1090,12 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 i += 1;
             }
             "--prove-scale" => {
-                prove_scale = Some(parse_uint_arg(args, i, "--prove-scale", "bench", 1)?);
+                prove_scale = Some(parse_uint_arg(args, i, "--prove-scale", "bench", 1, 10_000_000)?);
                 i += 2;
             }
             "--payload-bytes" => {
-                payload_bytes = parse_uint_arg(args, i, "--payload-bytes", "bench", 1)?;
+                payload_bytes =
+                    parse_uint_arg(args, i, "--payload-bytes", "bench", 1, 64 * 1024 * 1024)?;
                 i += 2;
             }
             "--with-egress" => {
@@ -1000,7 +1103,7 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 i += 1;
             }
             "--concurrent-procs" => {
-                concurrent_procs = Some(parse_uint_arg(args, i, "--concurrent-procs", "bench", 1)?);
+                concurrent_procs = Some(parse_uint_arg(args, i, "--concurrent-procs", "bench", 1, 4_096)?);
                 i += 2;
             }
             other => {
@@ -1049,7 +1152,9 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // [1] High-Density Sandbox Fleet (1,000 Simultaneous Live Sandboxes)
     // ------------------------------------------------------------------
     let root = match &base_dir {
-        Some(d) => rt.create_from_dir(d, SandboxPolicy::strict())?,
+        Some(d) => rt
+            .create_from_dir(d, SandboxPolicy::strict())
+            .map_err(|e| format!("failed to open --dir '{}': {e}", d.display()))?,
         None => {
             let sb = rt.create_empty(SandboxPolicy::strict())?;
             sb.write_file("src/main.rs", b"fn main() { println!(\"hello vessel\"); }\n")?;
@@ -1429,7 +1534,9 @@ fn run_prove_scale(
     }
 
     let root_sb = match base_dir {
-        Some(d) => rt.create_from_dir(d, policy.clone())?,
+        Some(d) => rt
+            .create_from_dir(d, policy.clone())
+            .map_err(|e| format!("failed to open --dir '{}': {e}", d.display()))?,
         None => rt.create_empty(policy.clone())?,
     };
 

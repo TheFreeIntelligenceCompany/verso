@@ -47,6 +47,8 @@ pub enum VfsError {
     EditFailed(String),
     #[error("invalid regex: {0}")]
     InvalidRegex(String),
+    #[error("invalid glob pattern: {0}")]
+    InvalidGlob(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -547,12 +549,31 @@ impl VirtualFs {
         mode: u32,
     ) -> VfsResult<()> {
         let norm = normalize_vpath(path)?;
-        if norm.is_empty() {
-            return Err(VfsError::IsADirectory("/".into()));
+        if norm.is_empty() || path.trim_end().ends_with('/') {
+            return Err(VfsError::IsADirectory(if norm.is_empty() {
+                "/".into()
+            } else {
+                norm
+            }));
+        }
+        let slice = data.as_ref();
+        if (slice.len() as u64) > MAX_VFS_FILE_BYTES {
+            return Err(VfsError::Io(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                format!(
+                    "write size {} exceeds MAX_VFS_FILE_BYTES ({MAX_VFS_FILE_BYTES})",
+                    slice.len()
+                ),
+            )));
         }
         self.check_deferred_exec_write(&norm)?;
+        if let Ok(existing) = self.metadata(&norm)
+            && existing.file_type == FileType::Directory
+        {
+            return Err(VfsError::IsADirectory(norm));
+        }
         self.ensure_parents(&norm)?;
-        let (hash, len) = self.store.put(data);
+        let (hash, len) = self.store.put(slice);
         self.record_overlay(
             norm,
             OverlayEntry::File {
@@ -631,9 +652,15 @@ impl VirtualFs {
     }
 
     pub fn edit_file(&mut self, path: &str, old_text: &str, new_text: &str) -> VfsResult<()> {
+        if old_text.is_empty() {
+            return Err(VfsError::EditFailed("old_text must not be empty".into()));
+        }
         let norm = normalize_vpath(path)?;
         self.check_deferred_exec_write(&norm)?;
-        let content = self.read_to_string(&norm)?;
+        let raw = self.read_bytes(&norm)?;
+        let content = std::str::from_utf8(&raw).map_err(|_| {
+            VfsError::EditFailed(format!("cannot edit non-UTF-8 binary file '{path}'"))
+        })?;
         let count = content.matches(old_text).count();
         if count == 0 {
             return Err(VfsError::EditFailed(format!("old_text not found in {path}")));
@@ -845,7 +872,7 @@ impl VirtualFs {
     }
 
     pub fn find_glob(&self, pattern: &str, max_results: usize) -> VfsResult<Vec<String>> {
-        let pat = Pattern::new(pattern).map_err(|e| VfsError::InvalidPath(e.to_string()))?;
+        let pat = Pattern::new(pattern).map_err(|e| VfsError::InvalidGlob(e.to_string()))?;
         let mut results = Vec::new();
         self.walk_paths("", &mut |entry| {
             if results.len() >= max_results {

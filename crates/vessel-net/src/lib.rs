@@ -813,9 +813,9 @@ fn handle_broker_client<S: BrokerStream>(
         let key = k.trim().to_string();
         let val = v.trim().to_string();
         if key.eq_ignore_ascii_case("content-length") {
-            let parsed = val
-                .parse::<usize>()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad content-length"))?;
+            let Ok(parsed) = val.parse::<usize>() else {
+                return send_error(&mut client, 400, "Bad Request", "invalid Content-Length header");
+            };
             content_lengths.push(parsed);
         }
         headers.push((key, val));
@@ -840,7 +840,11 @@ fn handle_broker_client<S: BrokerStream>(
 
     // Check for capability-scoped Inter-Sandbox Message Bus route:
     //   `/__vessel_bus__/<token>/<channel>[?after=<seq>&wait_ms=<ms>]`
-    if let Some(bus_route) = parse_bus_target(target) {
+    if let Some(bus_res) = parse_bus_target(target) {
+        let bus_route = match bus_res {
+            Ok(r) => r,
+            Err(msg) => return send_error(&mut client, 400, "Bad Request", msg),
+        };
         let policy_owned: NetworkPolicy;
         let policy: &NetworkPolicy = if let Some(p) = fixed_policy {
             p
@@ -873,7 +877,9 @@ fn handle_broker_client<S: BrokerStream>(
         if method.eq_ignore_ascii_case("POST") {
             let body = match read_request_body(&mut reader, &content_lengths, is_chunked) {
                 Ok(b) if b.len() <= MAX_BUS_BODY_BYTES => b,
-                Ok(_) => return send_error(&mut client, 413, "Payload Too Large", "bus message too large"),
+                Ok(_) | Err(413) => {
+                    return send_error(&mut client, 413, "Payload Too Large", "bus message too large");
+                }
                 Err(code) => return send_error(&mut client, code, "Bad Request", "invalid bus body"),
             };
             let sender = policy
@@ -945,6 +951,9 @@ fn handle_broker_client<S: BrokerStream>(
 
         let body = match read_request_body(&mut reader, &content_lengths, is_chunked) {
             Ok(b) => b,
+            Err(413) => {
+                return send_error(&mut client, 413, "Payload Too Large", "request body too large");
+            }
             Err(code) => {
                 return send_error(&mut client, code, "Bad Request", "invalid or oversized request body");
             }
@@ -1186,7 +1195,7 @@ struct BusRoute {
     wait_ms: u64,
 }
 
-fn parse_bus_target(target: &str) -> Option<BusRoute> {
+fn parse_bus_target(target: &str) -> Option<Result<BusRoute, &'static str>> {
     let raw_path = if target.starts_with(BUS_GATEWAY_PREFIX) {
         target
     } else if let Some(rest) = target.strip_prefix("http://") {
@@ -1200,38 +1209,56 @@ fn parse_bus_target(target: &str) -> Option<BusRoute> {
         return None;
     };
 
-    let after = raw_path.strip_prefix(BUS_GATEWAY_PREFIX)?;
-    let (token, rest) = after.split_once('/')?;
-    if token.is_empty() || rest.is_empty() {
-        return None;
+    let Some(after) = raw_path.strip_prefix(BUS_GATEWAY_PREFIX) else {
+        return Some(Err("malformed bus URL"));
+    };
+    let Some((token, rest)) = after.split_once('/') else {
+        return Some(Err("missing bus channel in URL"));
+    };
+    if token.is_empty() {
+        return Some(Err("missing bus token in URL"));
     }
     let (channel_raw, query) = match rest.split_once('?') {
         Some((c, q)) => (c, Some(q)),
         None => (rest, None),
     };
     let channel = channel_raw.trim_matches('/');
-    if channel.is_empty() || channel.contains("..") || channel.contains('\0') {
-        return None;
+    if channel.is_empty()
+        || channel.contains("..")
+        || channel.contains('\0')
+        || channel.contains('#')
+        || channel.chars().any(char::is_whitespace)
+    {
+        return Some(Err("invalid bus channel name"));
     }
     let mut after_seq = 0u64;
     let mut wait_ms = 0u64;
     if let Some(q) = query {
         for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
             if let Some((k, v)) = pair.split_once('=') {
                 if k == "after" {
-                    after_seq = v.parse().unwrap_or(0);
+                    after_seq = match v.parse::<u64>() {
+                        Ok(n) => n,
+                        Err(_) => return Some(Err("invalid 'after' query parameter (expected u64)")),
+                    };
                 } else if k == "wait_ms" {
-                    wait_ms = v.parse().unwrap_or(0);
+                    wait_ms = match v.parse::<u64>() {
+                        Ok(n) => n,
+                        Err(_) => return Some(Err("invalid 'wait_ms' query parameter (expected u64)")),
+                    };
                 }
             }
         }
     }
-    Some(BusRoute {
+    Some(Ok(BusRoute {
         token: token.to_string(),
         channel: channel.to_string(),
         after_seq,
         wait_ms,
-    })
+    }))
 }
 
 struct TlsGatewayRoute {

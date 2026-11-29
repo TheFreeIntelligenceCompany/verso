@@ -250,7 +250,21 @@ fn run_request(workspace: &PathBuf, req: WorkerExecRequest) -> WorkerExecRespons
     let cwd = if req.rel_cwd.is_empty() {
         workspace.clone()
     } else {
-        workspace.join(&req.rel_cwd)
+        match vessel_vfs::normalize_vpath(&req.rel_cwd) {
+            Ok(norm) if norm.is_empty() => workspace.clone(),
+            Ok(norm) => workspace.join(norm),
+            Err(e) => {
+                return WorkerExecResponse {
+                    exit_code: -1,
+                    timed_out: false,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    duration_us: started.elapsed().as_micros() as u64,
+                    truncated: false,
+                    error: Some(format!("invalid rel_cwd: {e}")),
+                };
+            }
+        }
     };
 
     let mut cmd = Command::new(&req.program);

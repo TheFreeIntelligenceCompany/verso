@@ -118,7 +118,7 @@ fn generate_rpc_placeholder(env_var: &str, idx: usize) -> String {
 /// and communicate over `$VESSEL_BUS_URL` simultaneously without head-of-line blocking!
 pub fn serve_jsonl_rpc<R: BufRead, W: Write + Send>(
     runtime: Arc<VesselRuntime>,
-    reader: R,
+    mut reader: R,
     writer: W,
 ) -> std::io::Result<()> {
     let sandboxes: Mutex<HashMap<String, Arc<RpcSandboxEntry>>> = Mutex::new(HashMap::new());
@@ -126,14 +126,35 @@ pub fn serve_jsonl_rpc<R: BufRead, W: Write + Send>(
     let inflight = Arc::new(AtomicUsize::new(0));
 
     thread::scope(|scope| -> std::io::Result<()> {
-        for line in reader.lines() {
-            let line = line?;
+        let mut raw_line = Vec::with_capacity(1024);
+        loop {
+            raw_line.clear();
+            let n = reader.read_until(b'\n', &mut raw_line)?;
+            if n == 0 {
+                break;
+            }
+            let line = match std::str::from_utf8(&raw_line) {
+                Ok(s) => s,
+                Err(_) => {
+                    write_response(
+                        &writer,
+                        &RpcResponse {
+                            id: None,
+                            ok: false,
+                            result: None,
+                            error: Some("invalid UTF-8 on RPC stdin".into()),
+                        },
+                    );
+                    continue;
+                }
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let req: RpcRequest = match serde_json::from_str(trimmed) {
-                Ok(r) => r,
+            // Parse untyped JSON first so `"id"` is ALWAYS preserved on typed schema errors!
+            let raw_val: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
                 Err(e) => {
                     write_response(
                         &writer,
@@ -142,6 +163,34 @@ pub fn serve_jsonl_rpc<R: BufRead, W: Write + Send>(
                             ok: false,
                             result: None,
                             error: Some(format!("invalid JSON request: {e}")),
+                        },
+                    );
+                    continue;
+                }
+            };
+            let preserved_id = raw_val.get("id").cloned();
+            if !raw_val.is_object() {
+                write_response(
+                    &writer,
+                    &RpcResponse {
+                        id: None,
+                        ok: false,
+                        result: None,
+                        error: Some("invalid JSON request: expected JSON object".into()),
+                    },
+                );
+                continue;
+            }
+            let req: RpcRequest = match serde_json::from_value(raw_val) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_response(
+                        &writer,
+                        &RpcResponse {
+                            id: preserved_id,
+                            ok: false,
+                            result: None,
+                            error: Some(format!("invalid RPC request: {e}")),
                         },
                     );
                     continue;
@@ -295,11 +344,13 @@ fn handle_fast_request(
             }
             if let Some(domains) = req.allowed_domains {
                 for d in domains {
+                    validate_domain_pattern(&d)?;
                     pol = pol.allow_domain(d);
                 }
             }
             if let Some(channels) = req.bus_channels {
                 for ch in channels {
+                    validate_bus_channel(&ch)?;
                     pol = pol.allow_bus_channel(ch);
                 }
             }
@@ -313,17 +364,46 @@ fn handle_fast_request(
             }
             if let Some(env_map) = req.env {
                 for (k, v) in env_map {
+                    if k.is_empty() || k.contains('=') || k.contains('\0') {
+                        return Err(format!("invalid env var name '{k}'"));
+                    }
                     pol = pol.with_env(k, v);
                 }
             }
             if let Some(secs) = req.secrets {
                 for (idx, sec) in secs.into_iter().enumerate() {
+                    if sec.env_var.is_empty()
+                        || sec.env_var.contains('=')
+                        || sec.env_var.contains('\0')
+                    {
+                        return Err(format!("invalid secret env_var '{}'", sec.env_var));
+                    }
+                    validate_domain_pattern(&sec.host)?;
+                    if let Some(ref pp) = sec.path_prefix
+                        && (!pp.starts_with('/') || pp.contains("..") || pp.contains('\0'))
+                    {
+                        return Err(format!(
+                            "invalid secret path_prefix '{pp}' (must start with '/' and not contain '..')"
+                        ));
+                    }
                     let real = match sec.value {
-                        Some(v) => v,
+                        Some(v) if !v.is_empty() => v,
+                        Some(_) => {
+                            return Err(format!(
+                                "secret '{}' value must not be empty",
+                                sec.env_var
+                            ));
+                        }
                         None => std::env::var(&sec.env_var).map_err(|_| {
                             format!("secret env var '{}' not set on host", sec.env_var)
                         })?,
                     };
+                    if real.is_empty() {
+                        return Err(format!(
+                            "host secret env var '{}' is empty",
+                            sec.env_var
+                        ));
+                    }
                     let placeholder = generate_rpc_placeholder(&sec.env_var, idx);
                     let paths = sec.path_prefix.into_iter().collect();
                     pol = pol.inject_secret_scoped(
@@ -542,4 +622,41 @@ fn handle_fast_request(
         }
         other => Err(format!("unknown op '{other}'")),
     }
+}
+
+fn validate_domain_pattern(raw: &str) -> Result<(), String> {
+    let d = raw.trim();
+    if d.is_empty() {
+        return Err("domain must not be empty".into());
+    }
+    if d.contains("://") {
+        return Err(format!(
+            "invalid domain '{raw}': pass a bare hostname (e.g. 'api.openai.com'), not a URL"
+        ));
+    }
+    if d.contains('/') || d.contains('\0') || d.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "invalid domain '{raw}': must be a bare hostname without paths or whitespace"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_bus_channel(raw: &str) -> Result<(), String> {
+    if raw == "*" {
+        return Ok(());
+    }
+    let ch = raw.trim_matches('/');
+    if ch.is_empty()
+        || ch.contains("..")
+        || ch.contains('?')
+        || ch.contains('#')
+        || ch.contains('\0')
+        || ch.chars().any(char::is_whitespace)
+    {
+        return Err(format!(
+            "invalid bus channel '{raw}' (must be non-empty without '..', '?', '#', or whitespace)"
+        ));
+    }
+    Ok(())
 }

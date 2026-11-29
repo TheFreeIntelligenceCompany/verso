@@ -104,7 +104,9 @@ fn missing_option_values_and_unknown_flags_report_actionable_errors() {
     assert_eq!(zero_scale.status.code(), Some(1));
     let zero_err = String::from_utf8_lossy(&zero_scale.stderr);
     assert!(
-        zero_err.contains("--prove-scale") && zero_err.contains(">= 1") && !zero_err.contains("panicked"),
+        zero_err.contains("--prove-scale")
+            && zero_err.contains("out of range")
+            && !zero_err.contains("panicked"),
         "expected clean range error for --prove-scale 0, got: {zero_err}"
     );
 
@@ -129,6 +131,130 @@ fn missing_option_values_and_unknown_flags_report_actionable_errors() {
         greedy_err.contains("--prove-scale") && greedy_err.contains("requires a numeric value"),
         "expected flag-instead-of-value error, got: {greedy_err}"
     );
+}
+
+#[test]
+fn adversarial_cli_bounds_and_validation_never_panic() {
+    let huge = "18446744073709551615";
+    let must_fail_cleanly: &[(&[&str], &str)] = &[
+        (&["bench", "--prove-scale", "1", "--payload-bytes", huge], "out of range"),
+        (&["bench", "--sandboxes", huge, "--execs", "1"], "out of range"),
+        (&["bench", "--prove-scale", huge], "out of range"),
+        (&["bench", "--concurrent-procs", huge], "out of range"),
+        (&["bench", "--sandboxes", "1", "--execs", huge], "out of range"),
+        (&["rpc", "--max-concurrent", huge], "out of range"),
+        (&["run", "--timeout", "-5", "--", "/bin/true"], "invalid value '-5'"),
+        (&["run", "--allow-domain", "https://api.github.com", "--", "/bin/true"], "bare hostname"),
+        (&["run", "--secret", "A=val@https://api.openai.com/v1", "--", "/bin/true"], "not a URL"),
+        (&["run", "--allow-domain", "--diff", "--", "/bin/true"], "got flag '--diff'"),
+        (&["run", "--dir", "--diff", "--", "/bin/true"], "got flag '--diff'"),
+        (&["run", "--env", "=val", "--", "/bin/true"], "non-empty KEY"),
+        (&["run", "--commit", "--", "/bin/true"], "--commit requires --dir"),
+        (&["run", "--profile", "", "--", "/bin/true"], "must not be empty"),
+        (&["version", "--bogus"], "unknown version option"),
+        (&["help", "run", "extra"], "unexpected extra argument"),
+    ];
+
+    for (args, expected) in must_fail_cleanly {
+        let out = Command::new(vessel_bin())
+            .args(*args)
+            .output()
+            .expect("spawn vessel");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "args={args:?} should exit 1 (not panic!), got {:?} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("panicked") && stderr.contains(expected),
+            "args={args:?} expected '{expected}' without panic, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn adversarial_rpc_preserves_id_handles_non_utf8_and_prevents_vfs_split_brain() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = Command::new(vessel_bin())
+        .arg("rpc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn vessel rpc");
+
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        // 1. Missing `op` with id=101 -> MUST echo id=101!
+        stdin.write_all(b"{\"id\":101}\n").unwrap();
+        // 2. Bad `fs_mode` with id="bad-mode" -> MUST echo id="bad-mode"!
+        stdin
+            .write_all(b"{\"id\":\"bad-mode\",\"op\":\"create\",\"fs_mode\":\"bogus\"}\n")
+            .unwrap();
+        // 3. Invalid UTF-8 line -> MUST emit error and KEEP SERVING subsequent requests!
+        stdin.write_all(b"\xff\xfe\xfd\n").unwrap();
+        // 4. Valid create + write dir1/sub.txt + write over dir1 -> MUST fail with is a directory!
+        stdin.write_all(b"{\"id\":200,\"op\":\"create\"}\n").unwrap();
+        stdin
+            .write_all(b"{\"id\":201,\"op\":\"write\",\"sandbox_id\":\"sb-1\",\"path\":\"dir1/sub.txt\",\"content\":\"ok\"}\n")
+            .unwrap();
+        stdin
+            .write_all(b"{\"id\":202,\"op\":\"write\",\"sandbox_id\":\"sb-1\",\"path\":\"dir1\",\"content\":\"overwrite\"}\n")
+            .unwrap();
+        // 5. Edit with empty old_text -> MUST fail!
+        stdin
+            .write_all(b"{\"id\":203,\"op\":\"edit\",\"sandbox_id\":\"sb-1\",\"path\":\"dir1/sub.txt\",\"old_text\":\"\",\"new_text\":\"x\"}\n")
+            .unwrap();
+        // 6. Invalid bus channel on create -> MUST fail!
+        stdin
+            .write_all(b"{\"id\":204,\"op\":\"create\",\"bus_channels\":[\"../escape\"]}\n")
+            .unwrap();
+        // 7. Invalid glob in find -> MUST say invalid glob pattern (not escapes sandbox root)!
+        stdin
+            .write_all(b"{\"id\":205,\"op\":\"find\",\"sandbox_id\":\"sb-1\",\"pattern\":\"[unclosed\"}\n")
+            .unwrap();
+    }
+
+    let out = child.wait_with_output().expect("wait rpc");
+    assert!(
+        out.status.success(),
+        "rpc exited {:?} stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<serde_json::Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("every stdout line must be valid JSON"))
+        .collect();
+    assert_eq!(lines.len(), 9, "expected 9 responses, got {lines:?}");
+
+    assert_eq!(lines[0]["id"], 101);
+    assert_eq!(lines[0]["ok"], false);
+    assert_eq!(lines[1]["id"], "bad-mode");
+    assert_eq!(lines[1]["ok"], false);
+    assert_eq!(lines[2]["ok"], false);
+    assert!(lines[2]["error"].as_str().unwrap().contains("UTF-8"));
+    assert_eq!(lines[3]["id"], 200);
+    assert_eq!(lines[3]["ok"], true);
+    assert_eq!(lines[4]["id"], 201);
+    assert_eq!(lines[4]["ok"], true);
+    assert_eq!(lines[5]["id"], 202);
+    assert_eq!(lines[5]["ok"], false);
+    assert!(lines[5]["error"].as_str().unwrap().contains("is a directory"));
+    assert_eq!(lines[6]["id"], 203);
+    assert_eq!(lines[6]["ok"], false);
+    assert!(lines[6]["error"].as_str().unwrap().contains("must not be empty"));
+    assert_eq!(lines[7]["id"], 204);
+    assert_eq!(lines[7]["ok"], false);
+    assert_eq!(lines[8]["id"], 205);
+    assert_eq!(lines[8]["ok"], false);
+    assert!(lines[8]["error"].as_str().unwrap().contains("invalid glob"));
 }
 
 #[test]
