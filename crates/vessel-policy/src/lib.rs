@@ -105,6 +105,8 @@ pub fn default_sensitive_deny_paths() -> Vec<PathBuf> {
             ".pypirc",
             ".netrc",
             ".git-credentials",
+            ".cargo/credentials",
+            ".cargo/credentials.toml",
             "Library/Keychains",
             "Library/Application Support/Google/Chrome",
             "Library/Cookies",
@@ -118,34 +120,95 @@ pub fn default_sensitive_deny_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// Fold a virtual path into canonical ASCII-normalized lowercase for security checks
+/// so case-insensitive / Unicode-case-folding filesystems (macOS APFS, Windows NTFS)
+/// cannot bypass deferred-exec guards using Kelvin sign (`\u{212A}` → `k`),
+/// long s (`\u{017F}` → `s`), fullwidth ASCII, or invisible format characters.
+fn fold_path_for_security_check(norm_vpath: &str) -> String {
+    let mut out = String::with_capacity(norm_vpath.len());
+    for ch in norm_vpath.trim_start_matches('/').chars() {
+        // Strip Unicode zero-width / soft-hyphen / BOM / format / variation selectors
+        if matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+        ) {
+            continue;
+        }
+        match ch {
+            // Explicit APFS / Unicode case-folding ASCII equivalents
+            '\u{212A}' => out.push('k'), // KELVIN SIGN -> k
+            '\u{017F}' => out.push('s'), // LATIN SMALL LETTER LONG S -> s
+            // Fullwidth ASCII forms (！..～) -> ASCII
+            '\u{FF01}'..='\u{FF5E}' => {
+                if let Some(ascii) = char::from_u32(ch as u32 - 0xFEE0) {
+                    out.push(ascii.to_ascii_lowercase());
+                }
+            }
+            other => {
+                for lc in other.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    // Also normalize Windows-style trailing dots/spaces on each segment
+    out.split('/')
+        .map(|seg| seg.trim_end_matches(['.', ' ']))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// Returns `true` if a normalized relative virtual path targets a deferred host-execution
-/// trap (e.g. `.git/hooks/*`, `.git/config`, `.vscode/tasks.json`, shell init files)
+/// trap (e.g. `.git` indirection files, `.git/hooks/*`, `.git/config*`, `.git/commondir`,
+/// `.git/modules/**`, `.git/worktrees/**`, `.vscode/tasks.json`, shell init files)
 /// that could execute arbitrary code unsandboxed on the host if later committed or opened.
 pub fn is_deferred_exec_path(norm_vpath: &str) -> bool {
-    let lower = norm_vpath.trim_start_matches('/').to_ascii_lowercase();
+    let lower = fold_path_for_security_check(norm_vpath);
     if lower.is_empty() {
         return false;
     }
 
-    // Check path segments for nested git/vscode traps too
-    if lower == ".git/config"
+    // Check path segments for root or nested git/vscode/direnv traps
+    if lower == ".git"
+        || lower.ends_with("/.git")
+        || lower == ".git/config"
         || lower.ends_with("/.git/config")
+        || lower == ".git/config.worktree"
+        || lower.ends_with("/.git/config.worktree")
+        || lower == ".git/commondir"
+        || lower.ends_with("/.git/commondir")
         || lower == ".git/hooks"
         || lower.starts_with(".git/hooks/")
+        || lower.ends_with("/.git/hooks")
         || lower.contains("/.git/hooks/")
+        || lower == ".git/modules"
+        || lower.starts_with(".git/modules/")
+        || lower.ends_with("/.git/modules")
+        || lower.contains("/.git/modules/")
+        || lower == ".git/worktrees"
+        || lower.starts_with(".git/worktrees/")
+        || lower.ends_with("/.git/worktrees")
+        || lower.contains("/.git/worktrees/")
         || lower == ".gitmodules"
         || lower.ends_with("/.gitmodules")
         || lower == ".vscode/tasks.json"
         || lower.ends_with("/.vscode/tasks.json")
         || lower == ".vscode/settings.json"
         || lower.ends_with("/.vscode/settings.json")
+        || lower == ".vscode/launch.json"
+        || lower.ends_with("/.vscode/launch.json")
         || lower == ".envrc"
         || lower.ends_with("/.envrc")
     {
         return true;
     }
 
-    // Top-level shell init rc files
+    // Top-level shell init & git config files
     matches!(
         lower.as_str(),
         ".bashrc"
@@ -532,14 +595,42 @@ pub fn strip_ansi_escapes(input: &[u8]) -> Vec<u8> {
                     i += 1;
                 }
             }
-        } else if b == 0x9b {
-            // 8-bit CSI
-            i += 1;
-            while i < input.len() {
-                let c = input[i];
-                i += 1;
-                if (0x40..=0x7E).contains(&c) {
-                    break;
+        } else if b == 0xC2 && i + 1 < input.len() && (0x80..=0x9F).contains(&input[i + 1]) {
+            // UTF-8 encoded C1 control characters (U+0080..=U+009F) without corrupting
+            // multi-byte UTF-8 letters whose continuation byte happens to be 0x9B (e.g. `ś` = C5 9B).
+            let c1 = input[i + 1];
+            i += 2;
+            match c1 {
+                0x9B => {
+                    // C1 CSI (U+009B): consume params/intermediates until final byte 0x40..=0x7E
+                    while i < input.len() {
+                        let c = input[i];
+                        i += 1;
+                        if (0x40..=0x7E).contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                0x9D | 0x90 | 0x98 | 0x9E | 0x9F => {
+                    // C1 OSC / DCS / SOS / PM / APC: terminated by BEL, ESC \, or C1 ST (C2 9C)
+                    while i < input.len() {
+                        if input[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if input[i] == 0x1b && i + 1 < input.len() && input[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        if input[i] == 0xC2 && i + 1 < input.len() && input[i + 1] == 0x9C {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    // Drop other C1 control characters
                 }
             }
         } else if b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t') {
@@ -569,12 +660,25 @@ mod tests {
 
     #[test]
     fn deferred_exec_paths_detected() {
+        assert!(is_deferred_exec_path(".git"));
+        assert!(is_deferred_exec_path("sub/.git"));
         assert!(is_deferred_exec_path(".git/hooks/pre-commit"));
         assert!(is_deferred_exec_path("sub/.git/hooks/post-checkout"));
         assert!(is_deferred_exec_path(".git/config"));
+        assert!(is_deferred_exec_path(".git/config.worktree"));
+        assert!(is_deferred_exec_path(".git/commondir"));
+        assert!(is_deferred_exec_path(".git/modules/sub/config"));
+        assert!(is_deferred_exec_path(".git/worktrees/wt1/gitdir"));
+        // APFS / Unicode case-folding & invisible format character bypasses
+        assert!(is_deferred_exec_path(".git/hoo\u{212A}s/pre-commit"));
+        assert!(is_deferred_exec_path(".v\u{017F}code/tasks.json"));
+        assert!(is_deferred_exec_path(".git/\u{200B}config"));
         assert!(is_deferred_exec_path(".vscode/tasks.json"));
         assert!(is_deferred_exec_path(".bashrc"));
         assert!(is_deferred_exec_path(".envrc"));
+        // Normal git working paths inside an existing repo remain allowed
+        assert!(!is_deferred_exec_path(".git/index"));
+        assert!(!is_deferred_exec_path(".git/HEAD"));
         assert!(!is_deferred_exec_path("src/main.rs"));
         assert!(!is_deferred_exec_path("README.md"));
     }
@@ -583,6 +687,12 @@ mod tests {
     fn ansi_escape_stripper_removes_csi_and_osc_payloads() {
         let malicious = b"ok \x1b[31mred\x1b[0m \x1b]52;c;ZWF2aWw=\x07done\n";
         assert_eq!(strip_ansi_escapes(malicious), b"ok red done\n");
+        // UTF-8 `ś` (C5 9B) MUST be preserved while UTF-8 C1 CSI (C2 9B) and OSC (C2 9D..C2 9C) are stripped!
+        let utf8_and_c1 = "cześć \u{009B}31mred\u{009B}0m \u{009D}52;c;bad\u{009C}ok".as_bytes();
+        assert_eq!(
+            String::from_utf8(strip_ansi_escapes(utf8_and_c1)).unwrap(),
+            "cześć red ok"
+        );
     }
 
     #[test]

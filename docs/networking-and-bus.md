@@ -11,17 +11,16 @@ Vessel defaults to **kernel-enforced air-gap** (zero outbound TCP/UDP). When out
 - **TCP listener:** `127.0.0.1:<ephemeral_port>` on all platforms.
 - **Unix domain socket (Linux only):** `<scratch_root>/egress.sock` (permissions `0600`), bridged into each egress-enabled sandbox's private `CLONE_NEWNET` by `vessel-worker`.
 - **Per-sandbox `EgressLease`:** `broker.register(policy)` issues a **128-bit OS-random bearer token** (`vsl_<32 hex chars>` from `/dev/urandom`, with timestamp/seq fallback) and inserts the sandbox's `NetworkPolicy` into a `RwLock<HashMap<String, NetworkPolicy>>`. Dropping the `Sandbox` drops its `EgressLease`, immediately revoking the token (`HTTP 407`).
-- **Connection cap & timeouts:** `MAX_BROKER_CONNS = 512` simultaneous client connections (`HTTP 503` when full). Client socket read/write timeouts are `35 s`; upstream connect timeout is `10 s` (TLS gateway upstream read timeout `120 s`, write `60 s`; CONNECT tunnel read/write `60 s`).
+- **Connection cap & timeouts:** `MAX_BROKER_CONNS = 512` simultaneous client connections (`HTTP 503` when full). Client header/request read/write timeouts are `35 s` (raised to `120 s` once a `CONNECT` tunnel is established); upstream connect timeout is `10 s` (plain HTTP upstream read/write `60 s`; TLS gateway upstream read `120 s`, write `60 s`; `CONNECT` tunnel read/write `120 s`).
 - **Bind-before-spawn:** Both TCP and Unix listeners bind before spawning accept threads, preventing leaked threads on bind errors.
 
 ### HTTP Framing & Anti-Smuggling Defenses
 Every incoming request passes through bounded parsers before authentication:
 - Request line bounded to **`8,192` bytes** (`HTTP 414 URI Too Long` on newline-free floods).
-- Total headers bounded to **`MAX_HEADER_BYTES = 64 KiB`** (`HTTP 431 Request Header Fields Too Large`).
-- Request body bounded to **`MAX_BODY_BYTES = 16 MiB`** (`HTTP 413 Payload Too Large`), supporting both `Content-Length` and `Transfer-Encoding: chunked`.
-- Rejects conflicting duplicate `Content-Length` headers (`HTTP 400`).
-- Rejects combined `Content-Length` + `Transfer-Encoding: chunked` (`HTTP 400`, CL+TE smuggling defense).
-- On plain HTTP forward requests, verifies the `Host` header matches the request URI authority (`HTTP 400` on mismatch).
+- Total headers bounded to **`MAX_HEADER_BYTES = 64 KiB`** (`HTTP 431 Request Header Fields Too Large`); incomplete/truncated headers without `\r\n\r\n` return `HTTP 400`.
+- Request body bounded to **`MAX_BODY_BYTES = 16 MiB`** (`HTTP 413 Payload Too Large`), supporting strict RFC 9110 `Content-Length` (`1*DIGIT`) and strict single-coding `Transfer-Encoding: chunked` (rejecting multi-coding TE, invalid chunk sizes, missing CRLFs, and truncated trailers with `HTTP 400`).
+- Rejects conflicting duplicate `Content-Length` headers and combined `Content-Length` + `Transfer-Encoding` (`HTTP 400`).
+- On plain HTTP forward requests, rejects duplicate `Host` headers, verifies `Host` (host + port) matches the request URI authority (`HTTP 400`), and emits one canonical `Host` header.
 - Strips `Proxy-Authorization` and `Proxy-Connection` before forwarding upstream.
 
 ---
@@ -38,7 +37,7 @@ Unless `NetworkPolicy::allow_private_ips` is explicitly `true` (`--allow-private
 
 Blocked IP ranges (`crates/vessel-net/src/lib.rs:70-114`):
 - **IPv4:** `0.0.0.0/8` (unspecified), `127.0.0.0/8` (loopback), `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` (RFC1918 private), `169.254.0.0/16` (link-local & AWS/GCP/Azure metadata `169.254.169.254`), `255.255.255.255` (broadcast), `224.0.0.0/4` (multicast), `100.64.0.0/10` (CGNAT), `192.0.0.0/24` (IETF protocol), `192.0.2.0/24` (TEST-NET-1), `198.18.0.0/15` (benchmark), `240.0.0.0/4` (reserved).
-- **IPv6:** `::` (unspecified), `::1` (loopback), `ff00::/8` (multicast), `fc00::/7` (unique local), `fe80::/10` (link-local), **IPv4-mapped `::ffff:0:0/96`** (recursively checks embedded IPv4), and **NAT64 `64:ff9b::/96` / `64:ff9b:1::/48`** (recursively checks embedded IPv4).
+- **IPv6:** `::` (unspecified), `::1` (loopback), `ff00::/8` (multicast), `fc00::/7` (unique local), `fe80::/10` (link-local), **IPv4-mapped `::ffff:0:0/96`**, **deprecated IPv4-compatible `::/96`**, **6to4 `2002::/16`** (recursively checks embedded IPv4), **Teredo `2001:0000::/32`**, and **NAT64 `64:ff9b::/96` / `64:ff9b:1::/48`** (recursively checks embedded IPv4).
 
 ---
 
@@ -54,7 +53,7 @@ https_proxy=http://vessel:<token>@127.0.0.1:<port>
 ```
 
 - **HTTPS (`CONNECT host:port`):** Authenticates `Proxy-Authorization: Basic base64("vessel:<token>")`, checks `allowed_domains`, runs `resolve_and_validate`, opens an opaque TCP tunnel to the pinned IP, and returns `HTTP/1.1 200 Connection Established`. Because `CONNECT` is an opaque TLS tunnel, the broker cannot inspect or rewrite headers inside it — use the **TLS 1.3 Secret Gateway** below for secret injection over HTTPS.
-- **Plain HTTP (`GET http://host/path`):** Authenticates token, validates authority + domain + anti-SSRF, applies scoped secret substitution inside allowed credential headers, forwards upstream, and streams the response back.
+- **Plain HTTP (`GET http://host/path`):** Authenticates token, validates authority + domain + anti-SSRF, forwards upstream, and streams the response back. **Security:** Real secrets are **NEVER** injected over unencrypted plaintext HTTP to external internet hosts (or on `TRACE`/`CONNECT`); plaintext injection is restricted strictly to loopback targets with `allow_private_ips = true` (local test servers). Use the **TLS 1.3 Secret Gateway** below for all external API credentials.
 
 ---
 

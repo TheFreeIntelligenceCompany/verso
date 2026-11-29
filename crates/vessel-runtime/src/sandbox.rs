@@ -18,7 +18,7 @@ use crate::worker_protocol::WorkerExecRequest;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use thiserror::Error;
 use vessel_net::{EgressBroker, EgressLease};
@@ -273,6 +273,7 @@ impl VesselRuntime {
             policy.fs.allow_deferred_exec_paths,
             policy.fs.reject_symlink_writes,
         );
+        vfs.set_deny_paths(policy.fs.deny_paths.clone());
         self.wrap_sandbox(vfs, policy)
     }
 
@@ -292,6 +293,7 @@ impl VesselRuntime {
             policy.fs.allow_deferred_exec_paths,
             policy.fs.reject_symlink_writes,
         );
+        vfs.set_deny_paths(policy.fs.deny_paths.clone());
         self.wrap_sandbox(vfs, policy)
     }
 
@@ -364,6 +366,8 @@ impl VesselRuntime {
             policy,
             egress_lease,
             eager_ws,
+            eager_needs_rematerialize: AtomicBool::new(false),
+            eager_vfs_dirty: AtomicBool::new(false),
             nfs_mount,
         })
     }
@@ -375,7 +379,7 @@ impl Drop for VesselRuntime {
         self.warm_pool = None;
         self.egress_broker.shutdown();
         self.mux_nfs = None;
-        let _ = fs::remove_dir_all(&self.scratch_root);
+        let _ = vessel_vfs::safe_fs::safe_remove_tree_nofollow(&self.scratch_root);
     }
 }
 
@@ -388,7 +392,19 @@ pub struct Sandbox {
     policy: SandboxPolicy,
     egress_lease: Option<EgressLease>,
     eager_ws: Option<MaterializedWorkspace>,
+    eager_needs_rematerialize: AtomicBool,
+    eager_vfs_dirty: AtomicBool,
     nfs_mount: Option<NfsMount>,
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        self.nfs_mount = None;
+        self.eager_ws = None;
+        let sb_dir = self.runtime.scratch_root.join(&self.id);
+        let _ = vessel_vfs::safe_fs::safe_remove_tree_nofollow(&sb_dir);
+        self.runtime.governor.record_sandbox_dropped();
+    }
 }
 
 impl Sandbox {
@@ -440,6 +456,10 @@ impl Sandbox {
     pub fn restore(&self, name: &str) -> RuntimeResult<()> {
         self.runtime.governor.record_vfs_op();
         self.vfs.write().unwrap().restore(name)?;
+        self.eager_needs_rematerialize.store(true, Ordering::Release);
+        if let Some(ref mount) = self.nfs_mount {
+            mount.reset_inodes();
+        }
         Ok(())
     }
 
@@ -466,6 +486,7 @@ impl Sandbox {
     pub fn write_file(&self, path: &str, content: impl AsRef<[u8]>) -> RuntimeResult<()> {
         self.runtime.governor.record_vfs_op();
         self.vfs.write().unwrap().write_bytes(path, content)?;
+        self.eager_vfs_dirty.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -475,18 +496,21 @@ impl Sandbox {
             .write()
             .unwrap()
             .edit_file(path, old_text, new_text)?;
+        self.eager_vfs_dirty.store(true, Ordering::Release);
         Ok(())
     }
 
     pub fn delete(&self, path: &str) -> RuntimeResult<()> {
         self.runtime.governor.record_vfs_op();
         self.vfs.write().unwrap().remove(path)?;
+        self.eager_needs_rematerialize.store(true, Ordering::Release);
         Ok(())
     }
 
     pub fn mkdir_p(&self, path: &str) -> RuntimeResult<()> {
         self.runtime.governor.record_vfs_op();
         self.vfs.write().unwrap().mkdir_p(path)?;
+        self.eager_vfs_dirty.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -543,7 +567,13 @@ impl Sandbox {
         // Path 1: Dedicated per-sandbox Virtual Mount (`FsBridgeMode::VirtualMount`)
         if let Some(ref mount) = self.nfs_mount {
             self.runtime.governor.record_cold_exec();
-            let tmp_dir = self.runtime.scratch_root.join(&self.id).join("tmp");
+            let seq = self.runtime.next_id.fetch_add(1, Ordering::Relaxed);
+            let tmp_dir = self
+                .runtime
+                .scratch_root
+                .join(&self.id)
+                .join(format!("tmp-{seq}"));
+            let _tmp_guard = TempTreeGuard(tmp_dir.clone());
             fs::create_dir_all(&tmp_dir)?;
             return Ok(self.runtime.backend.exec(&ExecSpec {
                 program: program.to_string(),
@@ -561,9 +591,20 @@ impl Sandbox {
             self.runtime.governor.record_cold_exec();
             {
                 let g = self.vfs.read().unwrap();
-                ws.sync_from_vfs(&g)?;
+                if self.eager_needs_rematerialize.swap(false, Ordering::AcqRel) {
+                    self.eager_vfs_dirty.store(false, Ordering::Release);
+                    ws.reset_from_vfs(&g)?;
+                } else if self.eager_vfs_dirty.swap(false, Ordering::AcqRel) {
+                    ws.sync_from_vfs(&g)?;
+                }
             }
-            let tmp_dir = self.runtime.scratch_root.join(&self.id).join("tmp");
+            let seq = self.runtime.next_id.fetch_add(1, Ordering::Relaxed);
+            let tmp_dir = self
+                .runtime
+                .scratch_root
+                .join(&self.id)
+                .join(format!("tmp-{seq}"));
+            let _tmp_guard = TempTreeGuard(tmp_dir.clone());
             fs::create_dir_all(&tmp_dir)?;
             let out = exec_via_runtime(
                 &self.runtime,
@@ -586,9 +627,9 @@ impl Sandbox {
 
         // Path 3A: Zero-Repo-Walk Precompiled Seatbelt Bucket Fast-Path (macOS Multiplexed NFSv3!)
         // - Exclusive bucket `s{i}` -> ONE cached precompiled Seatbelt bytecode handle (~0.3 ms apply!)
-        // - Unique never-reused lease `L{seq}` -> ZERO stale NFS dentry cache, ZERO repo walk on 100k files!
-        // - RAII `BucketLeaseGuard` guarantees unbind + tmp cleanup even on error/panic, and
-        //   quarantines a bucket if cleanup ever fails!
+        // - Unique never-reused lease `L_<hex>` -> ZERO stale NFS dentry cache, ZERO repo walk on 100k files!
+        // - Unique never-reused per-lease `tmp/<lease_name>` granted via Seatbelt extension -> ZERO cross-tenant
+        //   tmp reuse (blocks `setsid` survivor tampering) + `O_NOFOLLOW` teardown (blocks `$TMPDIR` symlink delete)!
         if self.policy.fs_mode == FsBridgeMode::HybridCow
             && let Some(ref mux) = self.runtime.mux_nfs
         {
@@ -599,7 +640,7 @@ impl Sandbox {
             let (bucket_path, lease_path) =
                 mux.bind_lease(&bucket, &lease_name, Arc::clone(&self.vfs));
 
-            let tmp_dir = self.runtime.scratch_root.join("tmp").join(&bucket);
+            let tmp_dir = self.runtime.scratch_root.join("tmp").join(&lease_name);
             let _guard = BucketLeaseGuard {
                 runtime: &self.runtime,
                 mux,
@@ -622,12 +663,22 @@ impl Sandbox {
         }
 
         // Path 3B: Pristine Disposable Warm Pool (Linux / Windows / non-NFS fallback)
+        // Only eligible when EVERY kernel-enforced confinement/limit setting matches `SandboxPolicy::strict()`
+        // so custom memory/CPU/open-files/deny_paths/toolchain policies are NEVER silently weakened!
+        let strict_ref = SandboxPolicy::strict();
         let warm_eligible = self.policy.fs_mode == FsBridgeMode::HybridCow
             && self.egress_lease.is_none()
             && !self.policy.network.allow_direct_network
             && !self.policy.network.allow_loopback
             && self.policy.fs.read_only_paths.is_empty()
-            && self.policy.fs.read_write_paths.is_empty();
+            && self.policy.fs.read_write_paths.is_empty()
+            && self.policy.fs.allow_system_toolchain == strict_ref.fs.allow_system_toolchain
+            && self.policy.fs.deny_paths == strict_ref.fs.deny_paths
+            && self.policy.limits.max_memory_mib == strict_ref.limits.max_memory_mib
+            && self.policy.limits.max_cpu_secs == strict_ref.limits.max_cpu_secs
+            && self.policy.limits.max_open_files == strict_ref.limits.max_open_files
+            && self.policy.limits.max_pids == strict_ref.limits.max_pids
+            && self.policy.limits.background_qos == strict_ref.limits.background_qos;
 
         if warm_eligible
             && let Some(ref pool) = self.runtime.warm_pool
@@ -664,6 +715,7 @@ impl Sandbox {
         self.runtime.governor.record_cold_exec();
         let seq = self.runtime.next_id.fetch_add(1, Ordering::Relaxed);
         let run_dir = self.runtime.scratch_root.join(format!("{}-exec-{seq}", self.id));
+        let _run_guard = TempTreeGuard(run_dir.clone());
         let tmp_dir = run_dir.join("tmp");
         fs::create_dir_all(&tmp_dir)?;
 
@@ -689,7 +741,6 @@ impl Sandbox {
             mat.sync_back_to_vfs(&mut g)?;
         }
         drop(mat);
-        let _ = fs::remove_dir_all(&run_dir);
         Ok(out)
     }
 }
@@ -723,6 +774,14 @@ fn exec_via_runtime(runtime: &VesselRuntime, spec: ExecSpec) -> RuntimeResult<Ex
     Ok(runtime.backend.exec(&spec)?)
 }
 
+struct TempTreeGuard(PathBuf);
+
+impl Drop for TempTreeGuard {
+    fn drop(&mut self) {
+        let _ = vessel_vfs::safe_fs::safe_remove_tree_nofollow(&self.0);
+    }
+}
+
 struct BucketLeaseGuard<'a> {
     runtime: &'a VesselRuntime,
     mux: &'a MultiplexedNfsMount,
@@ -736,8 +795,8 @@ impl Drop for BucketLeaseGuard<'_> {
         if let Some(bucket) = self.bucket.take() {
             // 1. Immediately invalidate all NFSv3 handles for this lease (-> NFS3ERR_STALE)
             self.mux.unbind_lease(&bucket, &self.lease_name);
-            // 2. Clean bucket tmp; if cleanup fails, quarantine bucket (replace with fresh ID!)
-            if clear_dir(&self.tmp_dir).is_ok() {
+            // 2. Clean per-lease tmp using O_NOFOLLOW (never follows a symlink to host!)
+            if vessel_vfs::safe_fs::safe_remove_tree_nofollow(&self.tmp_dir).is_ok() {
                 self.runtime.buckets.release(bucket);
             } else {
                 let fresh_id = self.runtime.next_id.fetch_add(1, Ordering::Relaxed);
@@ -764,26 +823,4 @@ fn random_lease_name(seq: u64) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
-}
-
-fn clear_dir(dir: &Path) -> std::io::Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let p = entry.path();
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(&p)?;
-        } else {
-            fs::remove_file(&p)?;
-        }
-    }
-    Ok(())
-}
-
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        self.runtime.governor.record_sandbox_dropped();
-    }
 }

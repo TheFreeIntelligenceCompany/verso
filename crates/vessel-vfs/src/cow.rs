@@ -10,7 +10,7 @@
 //! - Windows: ReFS / fallback CoW.
 
 use crate::safe_fs;
-use crate::vfs::{OverlayEntry, VfsResult, VirtualFs};
+use crate::vfs::{OverlayEntry, VfsError, VfsResult, VirtualFs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ use std::time::UNIX_EPOCH;
 struct DiskStamp {
     size: u64,
     mtime_nanos: u128,
+    mode: u32,
     is_dir: bool,
     is_symlink: bool,
 }
@@ -39,33 +40,35 @@ impl MaterializedWorkspace {
         cleanup_on_drop: bool,
     ) -> VfsResult<Self> {
         let root = workspace_root.into();
+        // Reject symlinked workspace roots up front (confused-deputy defense!)
+        if let Ok(meta) = fs::symlink_metadata(&root)
+            && meta.file_type().is_symlink()
+        {
+            return Err(VfsError::SymlinkEscape(root.display().to_string()));
+        }
         // Preserve `root`'s directory inode when it already exists (critical for Linux
         // Landlock pre-confined warm workers whose `PATH_BENEATH` rule binds to the inode!).
         if root.is_dir() {
             for entry in fs::read_dir(&root)? {
                 let p = entry?.path();
-                let ft = fs::symlink_metadata(&p)?.file_type();
-                if ft.is_dir() {
-                    fs::remove_dir_all(&p)?;
-                } else {
-                    fs::remove_file(&p)?;
-                }
+                safe_fs::safe_remove_tree_nofollow(&p)?;
             }
         } else {
-            if root.exists() {
+            if fs::symlink_metadata(&root).is_ok() {
                 fs::remove_file(&root)?;
             }
             fs::create_dir_all(&root)?;
         }
 
         if let Some(base) = vfs.base_host_dir() {
-            cow_clone_selective(base, &root, vfs.skip_dirs())?;
+            cow_clone_selective_filtered(base, &root, vfs.skip_dirs(), vfs.deny_paths())?;
         }
 
         apply_overlay(vfs, &root)?;
 
         let mut baseline = BTreeMap::new();
-        scan_stamps(&root, &root, vfs.skip_dirs(), &mut baseline)?;
+        let mut unreadable = BTreeSet::new();
+        scan_stamps(&root, &root, vfs.skip_dirs(), &mut baseline, &mut unreadable)?;
 
         Ok(Self {
             root,
@@ -82,24 +85,101 @@ impl MaterializedWorkspace {
     pub fn sync_from_vfs(&mut self, vfs: &VirtualFs) -> VfsResult<()> {
         apply_overlay(vfs, &self.root)?;
         self.baseline.clear();
-        scan_stamps(&self.root, &self.root, &self.skip_dirs, &mut self.baseline)?;
+        let mut unreadable = BTreeSet::new();
+        scan_stamps(
+            &self.root,
+            &self.root,
+            &self.skip_dirs,
+            &mut self.baseline,
+            &mut unreadable,
+        )?;
+        Ok(())
+    }
+
+    /// Fully reset this materialized workspace to match `vfs` (used after `snapshot`/`restore`).
+    pub fn reset_from_vfs(&mut self, vfs: &VirtualFs) -> VfsResult<()> {
+        if let Ok(meta) = fs::symlink_metadata(&self.root)
+            && meta.file_type().is_symlink()
+        {
+            return Err(VfsError::SymlinkEscape(self.root.display().to_string()));
+        }
+        if self.root.is_dir() {
+            for entry in fs::read_dir(&self.root)? {
+                let p = entry?.path();
+                safe_fs::safe_remove_tree_nofollow(&p)?;
+            }
+        } else {
+            fs::create_dir_all(&self.root)?;
+        }
+        if let Some(base) = vfs.base_host_dir() {
+            cow_clone_selective_filtered(base, &self.root, vfs.skip_dirs(), vfs.deny_paths())?;
+        }
+        apply_overlay(vfs, &self.root)?;
+        self.baseline.clear();
+        let mut unreadable = BTreeSet::new();
+        scan_stamps(
+            &self.root,
+            &self.root,
+            &self.skip_dirs,
+            &mut self.baseline,
+            &mut unreadable,
+        )?;
         Ok(())
     }
 
     /// Capture files created, modified, or deleted by an OS process back into `vfs`.
     ///
-    /// **Confused-deputy defense:** Reads strictly via `safe_fs::safe_read_file`
-    /// (`openat` + `O_NOFOLLOW`), skipping/rejecting any symlinks planted by the sandbox!
+    /// **Confused-deputy defense:** Rejects symlinked `root`, reads strictly via
+    /// `safe_fs::safe_read_file` (`openat` + `O_NOFOLLOW`), preserves entries inside
+    /// unreadable (`chmod 000`) directories, and never lets a sandbox-planted symlink
+    /// silently delete a host directory or exfiltrate host files!
     pub fn sync_back_to_vfs(&mut self, vfs: &mut VirtualFs) -> VfsResult<usize> {
         let mut current = BTreeMap::new();
-        scan_stamps(&self.root, &self.root, &self.skip_dirs, &mut current)?;
+        let mut unreadable_dirs = BTreeSet::new();
+        scan_stamps(
+            &self.root,
+            &self.root,
+            &self.skip_dirs,
+            &mut current,
+            &mut unreadable_dirs,
+        )?;
+
+        let is_under_unreadable = |rel: &str| -> bool {
+            unreadable_dirs
+                .iter()
+                .any(|u| rel == u || rel.starts_with(&format!("{u}/")))
+        };
 
         let mut synced = 0usize;
 
+        // 1. Apply deletions first (skipping anything under an unreadable `chmod 000` dir!).
         for rel in self.baseline.keys() {
-            if !current.contains_key(rel) {
+            if !current.contains_key(rel) && !is_under_unreadable(rel) {
                 let _ = vfs.remove(rel);
                 synced += 1;
+            }
+        }
+
+        // 2. Handle type replacements (file <-> dir) by removing the old entry first.
+        //    For symlink replacements, ONLY replace if recording the symlink itself succeeds
+        //    so a rejected symlink can NEVER silently delete a host file/dir on `--commit`!
+        for (rel, stamp) in &current {
+            if let Some(prev) = self.baseline.get(rel)
+                && (prev.is_dir != stamp.is_dir || prev.is_symlink != stamp.is_symlink)
+            {
+                if stamp.is_symlink {
+                    continue;
+                }
+                let _ = vfs.remove(rel);
+            }
+        }
+
+        // 3. Apply creations, modifications, symlinks, and mode-only changes (`chmod +x` / `-x`).
+        let mut next_baseline = current.clone();
+        // Preserve baseline stamps for unreadable subtrees so they aren't lost on next sync
+        for (rel, prev) in &self.baseline {
+            if !next_baseline.contains_key(rel) && is_under_unreadable(rel) {
+                next_baseline.insert(rel.clone(), prev.clone());
             }
         }
 
@@ -107,34 +187,60 @@ impl MaterializedWorkspace {
             if self.baseline.get(rel) == Some(stamp) {
                 continue;
             }
-            // NEVER follow a sandbox-planted symlink during host reverse-sync!
             if stamp.is_symlink {
+                // Record relative symlinks in VFS so `commit_to_host` fails closed consistently
+                // across `cow` and `hybrid` modes; NEVER follow symlinks or delete host entries!
+                if let Ok(target) = fs::read_link(self.root.join(rel)) {
+                    let target_s = target.to_string_lossy().into_owned();
+                    if !target_s.starts_with('/') && !target_s.contains("..") {
+                        let _ = vfs.remove(rel);
+                        let _ = vfs.symlink(rel, target_s);
+                        synced += 1;
+                    }
+                }
                 continue;
             }
             if stamp.is_dir {
-                let _ = vfs.mkdir_p(rel);
+                if vfs.mkdir_p(rel).is_err() {
+                    if let Some(prev) = self.baseline.get(rel) {
+                        next_baseline.insert(rel.clone(), prev.clone());
+                    } else {
+                        next_baseline.remove(rel);
+                    }
+                    continue;
+                }
+                if let Some(prev) = self.baseline.get(rel)
+                    && prev.is_dir
+                    && prev.mode != stamp.mode
+                {
+                    let _ = vfs.chmod(rel, stamp.mode);
+                }
             } else {
                 // Descriptor-relative no-follow read guarantees zero TOCTOU symlink escape!
                 let bytes = match safe_fs::safe_read_file(&self.root, rel) {
                     Ok(b) => b,
-                    Err(_) => continue,
+                    Err(_) => {
+                        if let Some(prev) = self.baseline.get(rel) {
+                            next_baseline.insert(rel.clone(), prev.clone());
+                        } else {
+                            next_baseline.remove(rel);
+                        }
+                        continue;
+                    }
                 };
-                #[cfg(unix)]
-                let mode = {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::symlink_metadata(self.root.join(rel))
-                        .map(|m| m.permissions().mode() & 0o7777)
-                        .unwrap_or(0o644)
-                };
-                #[cfg(not(unix))]
-                let mode = 0o644;
-                // Propagate policy errors (like deferred-exec trap) without silently swallowing!
-                let _ = vfs.write_bytes_with_mode(rel, bytes, mode);
+                if vfs.write_bytes_with_mode(rel, bytes, stamp.mode).is_err() {
+                    if let Some(prev) = self.baseline.get(rel) {
+                        next_baseline.insert(rel.clone(), prev.clone());
+                    } else {
+                        next_baseline.remove(rel);
+                    }
+                    continue;
+                }
             }
             synced += 1;
         }
 
-        self.baseline = current;
+        self.baseline = next_baseline;
         Ok(synced)
     }
 }
@@ -142,7 +248,7 @@ impl MaterializedWorkspace {
 impl Drop for MaterializedWorkspace {
     fn drop(&mut self) {
         if self.cleanup_on_drop {
-            let _ = fs::remove_dir_all(&self.root);
+            let _ = safe_fs::safe_remove_tree_nofollow(&self.root);
         }
     }
 }
@@ -156,7 +262,10 @@ fn apply_overlay(vfs: &VirtualFs, root: &Path) -> VfsResult<()> {
             OverlayEntry::Whiteout => {
                 let _ = safe_fs::safe_remove_entry(root, rel);
             }
-            OverlayEntry::Dir { .. } => {
+            OverlayEntry::Dir { opaque, .. } => {
+                if *opaque {
+                    let _ = safe_fs::safe_remove_entry(root, rel);
+                }
                 safe_fs::safe_mkdir_all(root, rel)?;
             }
             OverlayEntry::File { hash, mode, .. } => {
@@ -186,6 +295,15 @@ pub fn cow_clone_selective(
     dst_dir: &Path,
     skip_dirs: &BTreeSet<String>,
 ) -> VfsResult<()> {
+    cow_clone_selective_filtered(src_dir, dst_dir, skip_dirs, &[])
+}
+
+pub fn cow_clone_selective_filtered(
+    src_dir: &Path,
+    dst_dir: &Path,
+    skip_dirs: &BTreeSet<String>,
+    deny_paths: &[PathBuf],
+) -> VfsResult<()> {
     fs::create_dir_all(dst_dir)?;
     for entry in fs::read_dir(src_dir)? {
         let entry = entry?;
@@ -195,12 +313,15 @@ pub fn cow_clone_selective(
             continue;
         }
         let src_path = entry.path();
+        if deny_paths.iter().any(|d| src_path.starts_with(d)) {
+            continue;
+        }
         let dst_path = dst_dir.join(&name);
         let ft = entry.file_type()?;
 
         if ft.is_dir() {
-            if dir_directly_contains_skip(&src_path, skip_dirs) {
-                cow_clone_selective(&src_path, &dst_path, skip_dirs)?;
+            if dir_contains_skip_or_deny(&src_path, skip_dirs, deny_paths, 0) {
+                cow_clone_selective_filtered(&src_path, &dst_path, skip_dirs, deny_paths)?;
             } else {
                 cow_clone_entry(&src_path, &dst_path)?;
             }
@@ -211,11 +332,37 @@ pub fn cow_clone_selective(
     Ok(())
 }
 
-fn dir_directly_contains_skip(dir: &Path, skip_dirs: &BTreeSet<String>) -> bool {
-    if skip_dirs.is_empty() {
+fn dir_contains_skip_or_deny(
+    dir: &Path,
+    skip_dirs: &BTreeSet<String>,
+    deny_paths: &[PathBuf],
+    depth: u8,
+) -> bool {
+    if skip_dirs.is_empty() && deny_paths.is_empty() {
         return false;
     }
-    skip_dirs.iter().any(|skip| dir.join(skip).exists())
+    // Check if any deny_path lives beneath `dir`
+    if deny_paths.iter().any(|d| d.starts_with(dir)) {
+        return true;
+    }
+    if skip_dirs.iter().any(|skip| dir.join(skip).exists()) {
+        return true;
+    }
+    if depth >= 6 {
+        return false;
+    }
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            if let Ok(ft) = entry.file_type()
+                && ft.is_dir()
+                && !ft.is_symlink()
+                && dir_contains_skip_or_deny(&entry.path(), skip_dirs, deny_paths, depth + 1)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn cow_clone_entry(src: &Path, dst: &Path) -> VfsResult<()> {
@@ -319,9 +466,24 @@ fn scan_stamps(
     dir: &Path,
     skip_dirs: &BTreeSet<String>,
     out: &mut BTreeMap<String, DiskStamp>,
+    unreadable_dirs: &mut BTreeSet<String>,
 ) -> VfsResult<()> {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Ok(());
+    // Reject symlinked root or dir (never follow a workspace root replaced with a symlink!)
+    let dmeta = fs::symlink_metadata(dir)?;
+    if dmeta.file_type().is_symlink() {
+        return Err(VfsError::SymlinkEscape(dir.display().to_string()));
+    }
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => {
+            if let Ok(rel_os) = dir.strip_prefix(root) {
+                let rel = rel_os.to_string_lossy().replace('\\', "/");
+                if !rel.is_empty() {
+                    unreadable_dirs.insert(rel);
+                }
+            }
+            return Ok(());
+        }
     };
     for entry in rd.flatten() {
         let name = entry.file_name();
@@ -345,17 +507,25 @@ fn scan_stamps(
             .unwrap_or(0);
         let is_symlink = meta.file_type().is_symlink();
         let is_dir = !is_symlink && meta.is_dir();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o7777
+        };
+        #[cfg(not(unix))]
+        let mode = if is_dir { 0o755 } else { 0o644 };
         out.insert(
             rel,
             DiskStamp {
                 size: meta.len(),
                 mtime_nanos,
+                mode,
                 is_dir,
                 is_symlink,
             },
         );
         if is_dir {
-            scan_stamps(root, &path, skip_dirs, out)?;
+            scan_stamps(root, &path, skip_dirs, out, unreadable_dirs)?;
         }
     }
     Ok(())

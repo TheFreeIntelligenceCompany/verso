@@ -97,7 +97,7 @@ OPTIONS:
   --diff                    Print changed file paths, kinds (Created/Modified/Deleted), and byte
                             sizes to stderr after execution
   --commit                  Atomically & symlink-safely commit overlay changes back to --dir on
-                            exit code 0 (requires --dir; blocks/skips symlinks & .git/hooks)
+                            exit code 0 (requires --dir; rejects symlinks & deferred-exec paths)
   -h, --help                Print this help message
 
 OUTPUT LIMITS:
@@ -442,17 +442,31 @@ struct SecretSpec {
     path_prefix: Option<String>,
 }
 
+fn redact_secret_spec(raw: &str) -> String {
+    if let Some((left, right)) = raw.rsplit_once('@') {
+        if let Some((k, _)) = left.split_once('=') {
+            return format!("{k}=<REDACTED>@{right}");
+        }
+        return format!("{left}@{right}");
+    }
+    if let Some((k, _)) = raw.split_once('=') {
+        return format!("{k}=<REDACTED>");
+    }
+    raw.to_string()
+}
+
 fn parse_secret_spec(raw: &str) -> Result<SecretSpec, String> {
-    let (left, right) = raw.split_once('@').ok_or_else(|| {
-        format!("--secret expects ENV_VAR@DOMAIN[/PATH] or ENV_VAR=VAL@DOMAIN[/PATH], got '{raw}'")
+    let safe = redact_secret_spec(raw);
+    let (left, right) = raw.rsplit_once('@').ok_or_else(|| {
+        format!("--secret expects ENV_VAR@DOMAIN[/PATH] or ENV_VAR=VAL@DOMAIN[/PATH], got '{safe}'")
     })?;
     if left.is_empty() || right.is_empty() {
-        return Err(format!("invalid --secret spec '{raw}'"));
+        return Err(format!("invalid --secret spec '{safe}'"));
     }
 
     let (env_var, real_value) = if let Some((k, v)) = left.split_once('=') {
         if k.is_empty() || v.is_empty() {
-            return Err(format!("invalid KEY=VAL in --secret '{raw}'"));
+            return Err(format!("invalid KEY=VAL in --secret '{safe}'"));
         }
         (k.to_string(), v.to_string())
     } else {
@@ -467,7 +481,7 @@ fn parse_secret_spec(raw: &str) -> Result<SecretSpec, String> {
 
     if right.contains("://") {
         return Err(format!(
-            "invalid --secret '{raw}': pass bare DOMAIN[/PATH] (e.g. 'api.openai.com/v1'), not a URL"
+            "invalid --secret '{safe}': pass bare DOMAIN[/PATH] (e.g. 'api.openai.com/v1'), not a URL"
         ));
     }
 
@@ -476,7 +490,7 @@ fn parse_secret_spec(raw: &str) -> Result<SecretSpec, String> {
             let h = &right[..idx];
             let p = &right[idx..];
             if p.contains("..") || p.contains('\0') {
-                return Err(format!("invalid path prefix '{p}' in --secret '{raw}'"));
+                return Err(format!("invalid path prefix '{p}' in --secret '{safe}'"));
             }
             (h.to_string(), Some(p.to_string()))
         }
@@ -484,7 +498,7 @@ fn parse_secret_spec(raw: &str) -> Result<SecretSpec, String> {
     };
     let host = validate_cli_domain(&host, "--secret")?;
     if env_var.contains('\0') || env_var.chars().any(char::is_whitespace) {
-        return Err(format!("invalid env var name '{env_var}' in --secret '{raw}'"));
+        return Err(format!("invalid env var name '{env_var}' in --secret '{safe}'"));
     }
 
     Ok(SecretSpec {
@@ -576,9 +590,16 @@ fn apply_profile(
                 let bin = c.join("bin");
                 if bin.exists() {
                     push_path_dir(extra_path_dirs, bin.display().to_string());
+                    push_ro(policy, bin);
+                }
+                // Expose only non-sensitive Cargo caches/toolchains — NEVER `$CARGO_HOME/credentials*`!
+                for sub in ["registry", "git", "config.toml"] {
+                    let p = c.join(sub);
+                    if p.exists() {
+                        push_ro(policy, p);
+                    }
                 }
                 policy.env.insert("CARGO_HOME".into(), c.display().to_string());
-                push_ro(policy, c);
             }
         }
         "node" => {
@@ -954,6 +975,9 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         policy = policy.with_env(k, v);
     }
 
+    #[cfg(unix)]
+    install_run_signal_handlers();
+
     let mut sb = match &dir {
         Some(d) => rt
             .create_from_dir(d, policy)
@@ -971,12 +995,19 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let changes = sb.diff();
         eprintln!("\n[vessel diff: {} changes]", changes.len());
         for c in &changes {
-            eprintln!("  {:?} {} ({} bytes)", c.kind, c.path, c.size);
+            let display_path = if strip_ansi {
+                String::from_utf8_lossy(&vessel_policy::strip_ansi_escapes(c.path.as_bytes()))
+                    .into_owned()
+            } else {
+                c.path.clone()
+            };
+            eprintln!("  {:?} {} ({} bytes)", c.kind, display_path, c.size);
         }
     }
 
     if commit
         && out.success()
+        && !vessel_sys::process::is_interrupted()
         && let Some(ref target) = dir
     {
         let n = sb.commit_to_host(target)?;
@@ -989,6 +1020,23 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     drop(sb);
     drop(rt);
     std::process::exit(exit_code);
+}
+
+#[cfg(unix)]
+extern "C" fn handle_run_signal(_sig: libc::c_int) {
+    vessel_sys::process::request_interrupt();
+}
+
+#[cfg(unix)]
+fn install_run_signal_handlers() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_run_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+    }
 }
 
 fn cmd_rpc(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {

@@ -60,10 +60,12 @@ type CompileStringFn = unsafe extern "C" fn(
     *mut *mut libc::c_char,
 ) -> *mut libc::c_void;
 type ApplyFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
+type FreeProfileFn = unsafe extern "C" fn(*mut libc::c_void);
 
 struct LibSandboxApi {
     compile_string: CompileStringFn,
     apply: ApplyFn,
+    free_profile: Option<FreeProfileFn>,
 }
 
 unsafe impl Send for LibSandboxApi {}
@@ -79,14 +81,22 @@ fn libsandbox_api() -> Option<&'static LibSandboxApi> {
         }
         let s_compile = CString::new("sandbox_compile_string").ok()?;
         let s_apply = CString::new("sandbox_apply").ok()?;
+        let s_free = CString::new("sandbox_free_profile").ok()?;
         let p_compile = libc::dlsym(handle, s_compile.as_ptr());
         let p_apply = libc::dlsym(handle, s_apply.as_ptr());
+        let p_free = libc::dlsym(handle, s_free.as_ptr());
         if p_compile.is_null() || p_apply.is_null() {
             return None;
         }
+        let free_profile = if p_free.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut libc::c_void, FreeProfileFn>(p_free))
+        };
         Some(LibSandboxApi {
             compile_string: std::mem::transmute::<*mut libc::c_void, CompileStringFn>(p_compile),
             apply: std::mem::transmute::<*mut libc::c_void, ApplyFn>(p_apply),
+            free_profile,
         })
     })
     .as_ref()
@@ -94,15 +104,20 @@ fn libsandbox_api() -> Option<&'static LibSandboxApi> {
 
 /// Process-wide cache of precompiled Seatbelt bytecode handles (`sandbox_compile_string`).
 /// Compiled handles live for the duration of the process so `sandbox_apply` takes ~0.3 ms!
+/// Once the 128-entry cap is reached, returns `None` so callers fall back to `sandbox_init`
+/// cleanly without ever leaking compiled handles.
 fn compiled_profile_handle(profile: &str) -> Option<usize> {
     static CACHE: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
     let api = libsandbox_api()?;
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 
-    if let Ok(g) = cache.lock()
-        && let Some(&ptr) = g.get(profile)
-    {
-        return Some(ptr);
+    if let Ok(g) = cache.lock() {
+        if let Some(&ptr) = g.get(profile) {
+            return Some(ptr);
+        }
+        if g.len() >= 128 {
+            return None;
+        }
     }
 
     let c_prof = CString::new(profile).ok()?;
@@ -116,12 +131,22 @@ fn compiled_profile_handle(profile: &str) -> Option<usize> {
     }
     let addr = compiled as usize;
     if let Ok(mut g) = cache.lock() {
-        // Bound cache size so dynamic per-policy profiles can never grow unbounded in RAM
+        if let Some(&existing) = g.get(profile) {
+            if let Some(free_fn) = api.free_profile {
+                unsafe { free_fn(compiled) };
+            }
+            return Some(existing);
+        }
         if g.len() < 128 {
             g.insert(profile.to_string(), addr);
+            return Some(addr);
         }
     }
-    Some(addr)
+    // Cache filled while we were compiling: free and fall back to `sandbox_init`
+    if let Some(free_fn) = api.free_profile {
+        unsafe { free_fn(compiled) };
+    }
+    None
 }
 
 fn canonical_or_raw(path: &Path) -> PathBuf {
@@ -180,14 +205,57 @@ pub fn generate_sbpl_profile(
     sb.push_str("(version 1)\n");
     sb.push_str("(deny default)\n");
 
-    // Process primitives (strictly same-sandbox signals; cross-sandbox signals DENIED!)
+    // Process primitives (strictly same-sandbox signals & process-info; cross-sandbox DENIED!)
+    // Blocking `process-info*` for `(target others)` is REQUIRED on macOS XNU to block
+    // `sysctl(KERN_PROCARGS2)` / `proc_pidinfo` from scraping host & sibling argv/env/secrets!
     sb.push_str("(allow process-exec)\n");
     sb.push_str("(allow process-fork)\n");
     sb.push_str("(allow signal (target same-sandbox))\n");
     sb.push_str("(deny signal (target others))\n");
+    sb.push_str("(deny process-info*)\n");
+    sb.push_str("(allow process-info* (target same-sandbox))\n");
     sb.push_str("(deny iokit-open)\n");
-    sb.push_str("(allow sysctl-read)\n");
-    sb.push_str("(allow file-ioctl (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n");
+    // Minimal safe sysctl-read allowlist: permits hardware/OS/runtime queries needed by
+    // dyld/libSystem/Python/Git/Rust/Node while EXPLICITLY BLOCKING `kern.proc*` /
+    // `KERN_PROCARGS2` (which would otherwise expose host & sibling process argv/env/secrets!).
+    sb.push_str(
+        "(allow sysctl-read\n\
+           (sysctl-name-prefix \"hw.\")\n\
+           (sysctl-name-prefix \"machdep.\")\n\
+           (sysctl-name-prefix \"vm.\")\n\
+           (sysctl-name-prefix \"user.\")\n\
+           (sysctl-name-prefix \"kern.os\")\n\
+           (sysctl-name-prefix \"kern.max\")\n\
+           (sysctl-name-prefix \"kern.sysv.\")\n\
+           (sysctl-name-prefix \"security.mac.sandbox\")\n\
+           (sysctl-name \"kern.argmax\")\n\
+           (sysctl-name \"kern.boottime\")\n\
+           (sysctl-name \"kern.clockrate\")\n\
+           (sysctl-name \"kern.hostname\")\n\
+           (sysctl-name \"kern.hostid\")\n\
+           (sysctl-name \"kern.ngroups\")\n\
+           (sysctl-name \"kern.nisdomainname\")\n\
+           (sysctl-name \"kern.posix1version\")\n\
+           (sysctl-name \"kern.saved_ids\")\n\
+           (sysctl-name \"kern.secure_kernel\")\n\
+           (sysctl-name \"kern.usrstack\")\n\
+           (sysctl-name \"kern.usrstack64\")\n\
+           (sysctl-name \"kern.version\")\n\
+           (sysctl-name \"kern.willshutdown\")\n\
+           (sysctl-name \"kern.monotonicclock_usecs\")\n\
+           (sysctl-name \"kern.waketime\")\n\
+           (sysctl-name \"kern.hv_vmm_present\")\n\
+           (sysctl-name \"kern.tcsm_available\")\n\
+           (sysctl-name \"kern.tcsm_enable\")\n\
+           (sysctl-name \"kern.thread_groups_supported\")\n\
+           (sysctl-name \"kern.safeboot\")\n\
+           (sysctl-name \"kern.singleuser\")\n\
+           (sysctl-name \"kern.bootargs\")\n\
+         )\n",
+    );
+    sb.push_str("(deny sysctl-read (sysctl-name-prefix \"kern.proc\"))\n");
+    // Do NOT allow `/dev/tty` ioctl or write (blocks TIOCSTI host terminal injection!)
+    sb.push_str("(allow file-ioctl (literal \"/dev/null\") (literal \"/dev/dtracehelper\"))\n");
 
     // Minimal empirically verified Mach service allowlist!
     // Explicitly EXCLUDES LaunchServices (open), Pasteboard (pbcopy/pbpaste),
@@ -259,12 +327,16 @@ pub fn generate_sbpl_profile(
         let esc = escape_sbpl(&p.to_string_lossy());
         sb.push_str(&format!("(allow file-read* (subpath \"{esc}\"))\n"));
         sb.push_str(&format!("(allow file-write* (subpath \"{esc}\"))\n"));
+        sb.push_str(&format!("(deny file-write-unlink (literal \"{esc}\"))\n"));
+        sb.push_str(&format!("(deny file-write-create (literal \"{esc}\"))\n"));
     }
     if let Some(tmp) = tmp_dir {
         let p = canonical_or_raw(tmp);
         let esc = escape_sbpl(&p.to_string_lossy());
         sb.push_str(&format!("(allow file-read* (subpath \"{esc}\"))\n"));
         sb.push_str(&format!("(allow file-write* (subpath \"{esc}\"))\n"));
+        sb.push_str(&format!("(deny file-write-unlink (literal \"{esc}\"))\n"));
+        sb.push_str(&format!("(deny file-write-create (literal \"{esc}\"))\n"));
     }
 
     for rw in policy
@@ -279,7 +351,7 @@ pub fn generate_sbpl_profile(
         sb.push_str(&format!("(allow file-write* (subpath \"{esc}\"))\n"));
     }
 
-    sb.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n");
+    sb.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\"))\n");
 
     // High-priority explicit deny list for sensitive host directories (last-match wins in Seatbelt!)
     for deny in &policy.fs.deny_paths {
@@ -333,18 +405,37 @@ pub fn apply_resource_limits(policy: &SandboxPolicy) {
     }
 }
 
+/// Inspect `/dev/fd` in the parent (before `fork()`) to determine the highest open FD,
+/// adding headroom for concurrent threads while avoiding blind scans past `4096` or
+/// missing high-numbered FDs when `RLIMIT_NOFILE > 4096`.
+fn compute_max_fd_to_scan() -> i32 {
+    let mut highest: i32 = 1024;
+    if let Ok(entries) = fs::read_dir("/dev/fd") {
+        for entry in entries.flatten() {
+            if let Some(s) = entry.file_name().to_str()
+                && let Ok(fd) = s.parse::<i32>()
+                && fd > highest
+            {
+                highest = fd;
+            }
+        }
+    }
+    let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
+    let rlim_cap = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0 {
+        (rlim.rlim_cur as i32).clamp(1024, 65_536)
+    } else {
+        4096
+    };
+    highest.saturating_add(256).min(rlim_cap).max(1024)
+}
+
 /// Close any extra inheritable file descriptors >= 3 before running tenant code,
 /// preserving `FD_CLOEXEC` descriptors (such as Rust `std::process`'s internal
 /// exec-error reporting pipe so confinement failures are never masked!).
-fn close_extra_fds() {
+/// Async-signal-safe (zero heap allocations).
+fn close_extra_fds(max_fd: i32) {
     unsafe {
-        let mut rlim: libc::rlimit = std::mem::zeroed();
-        let max_fd = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 {
-            (rlim.rlim_cur as i32).clamp(3, 4096)
-        } else {
-            1024
-        };
-        for fd in 3..max_fd {
+        for fd in 3..=max_fd {
             let flags = libc::fcntl(fd, libc::F_GETFD);
             if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
                 let _ = libc::close(fd);
@@ -423,9 +514,30 @@ impl IsolationBackend for MacOsSeatbeltBackend {
                 .map(is_network_fs)
                 .unwrap_or(false);
         if !is_nfs_mount {
+            if let Ok(meta) = fs::symlink_metadata(&spec.workspace_root)
+                && meta.file_type().is_symlink()
+            {
+                return Err(SysError::ConfinementFailed(format!(
+                    "refusing symlink workspace_root: {}",
+                    spec.workspace_root.display()
+                )));
+            }
             fs::create_dir_all(&spec.workspace_root)?;
         }
+        if let Ok(meta) = fs::symlink_metadata(&spec.tmp_dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(SysError::ConfinementFailed(format!(
+                "refusing symlink tmp_dir: {}",
+                spec.tmp_dir.display()
+            )));
+        }
         fs::create_dir_all(&spec.tmp_dir)?;
+
+        // Precompiled Seatbelt plan:
+        // - Non-NFS: ONE generic bytecode profile + sandbox extensions for BOTH workspace_root & tmp_dir.
+        // - NFS mount (bucket `s{i}`): ONE per-bucket cached bytecode profile for workspace_root +
+        //   per-lease sandbox extension for fresh local `tmp_dir` (zero per-exec compile & zero tmp reuse!).
         let ext_plan = if !is_nfs_mount {
             let base_prof = generate_sbpl_profile(None, None, &spec.policy, &[], true);
             match (
@@ -435,12 +547,21 @@ impl IsolationBackend for MacOsSeatbeltBackend {
                 issue_rw_extension(&spec.tmp_dir),
             ) {
                 (Some(api), Some(handle), Some(ws_tok), Some(tmp_tok)) => {
-                    Some((api, handle, ws_tok, tmp_tok))
+                    Some((api, handle, Some(ws_tok), tmp_tok))
                 }
                 _ => None,
             }
         } else {
-            None
+            let nfs_prof =
+                generate_sbpl_profile(Some(&spec.workspace_root), None, &spec.policy, &[], true);
+            match (
+                libsandbox_api(),
+                compiled_profile_handle(&nfs_prof),
+                issue_rw_extension(&spec.tmp_dir),
+            ) {
+                (Some(api), Some(handle), Some(tmp_tok)) => Some((api, handle, None, tmp_tok)),
+                _ => None,
+            }
         };
 
         let fallback_profile = if ext_plan.is_none() {
@@ -460,15 +581,16 @@ impl IsolationBackend for MacOsSeatbeltBackend {
             None
         };
 
-        let mut env = spec
-            .policy
-            .build_child_env(&spec.workspace_root, &spec.tmp_dir);
+        // Use `&spec.cwd` for HOME (which equals the writable lease dir on multiplexed NFS,
+        // and equals `workspace_root` on all other paths) so tools writing `$HOME/.cache` succeed.
+        let mut env = spec.policy.build_child_env(&spec.cwd, &spec.tmp_dir);
         // Point Apple xcrun cache inside sandbox tmp so `/usr/bin/git` and `/usr/bin/python3` work!
         env.insert(
             "XCRUN_CACHE_PATH".into(),
             spec.tmp_dir.join("xcrun_db").display().to_string(),
         );
         let policy_clone = spec.policy.clone();
+        let max_fd = compute_max_fd_to_scan();
 
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
@@ -485,8 +607,12 @@ impl IsolationBackend for MacOsSeatbeltBackend {
 
         unsafe {
             cmd.pre_exec(move || {
-                let _ = libc::setpgid(0, 0);
-                close_extra_fds();
+                // Start a new session + process group so the child has NO controlling TTY
+                // (blocks `/dev/tty` / TIOCSTI) and can be cleanly reaped via `killpg(-pid)`.
+                if libc::setsid() < 0 {
+                    let _ = libc::setpgid(0, 0);
+                }
+                close_extra_fds(max_fd);
                 apply_resource_limits(&policy_clone);
 
                 if let Some((api, handle, ref ws_tok, ref tmp_tok)) = ext_plan {
@@ -497,12 +623,18 @@ impl IsolationBackend for MacOsSeatbeltBackend {
                             "precompiled sandbox_apply failed",
                         ));
                     }
-                    if sandbox_extension_consume(ws_tok.as_ptr()) < 0
-                        || sandbox_extension_consume(tmp_tok.as_ptr()) < 0
+                    if let Some(ws) = ws_tok
+                        && sandbox_extension_consume(ws.as_ptr()) < 0
                     {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::PermissionDenied,
-                            "sandbox_extension_consume failed",
+                            "sandbox_extension_consume(workspace) failed",
+                        ));
+                    }
+                    if sandbox_extension_consume(tmp_tok.as_ptr()) < 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "sandbox_extension_consume(tmp) failed",
                         ));
                     }
                     return Ok(());
@@ -531,19 +663,29 @@ impl IsolationBackend for MacOsSeatbeltBackend {
         }
 
         let mut child = cmd.spawn()?;
-        if let Some(ref input) = spec.stdin
+        let stdin_writer = if let Some(ref input) = spec.stdin
             && let Some(mut stdin_pipe) = child.stdin.take()
         {
-            let _ = stdin_pipe.write_all(input);
-        }
+            let data = input.clone();
+            Some(std::thread::spawn(move || {
+                let _ = stdin_pipe.write_all(&data);
+                drop(stdin_pipe);
+            }))
+        } else {
+            None
+        };
 
-        wait_with_limits(
+        let out = wait_with_limits(
             child,
             Duration::from_millis(spec.policy.limits.timeout_ms),
             spec.policy.limits.max_output_bytes,
             spec.policy.limits.strip_ansi_output,
             started,
-        )
+        );
+        if let Some(t) = stdin_writer {
+            let _ = t.join();
+        }
+        out
     }
 }
 

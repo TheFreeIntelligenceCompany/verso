@@ -124,14 +124,50 @@ pub fn serve_jsonl_rpc<R: BufRead, W: Write + Send>(
     let sandboxes: Mutex<HashMap<String, Arc<RpcSandboxEntry>>> = Mutex::new(HashMap::new());
     let writer = Mutex::new(writer);
     let inflight = Arc::new(AtomicUsize::new(0));
+    const MAX_RPC_LINE_BYTES: usize = 80 * 1024 * 1024;
 
     thread::scope(|scope| -> std::io::Result<()> {
         let mut raw_line = Vec::with_capacity(1024);
         loop {
             raw_line.clear();
-            let n = reader.read_until(b'\n', &mut raw_line)?;
+            let n = {
+                use std::io::Read;
+                (&mut reader)
+                    .take((MAX_RPC_LINE_BYTES + 1) as u64)
+                    .read_until(b'\n', &mut raw_line)?
+            };
             if n == 0 {
                 break;
+            }
+            if raw_line.len() > MAX_RPC_LINE_BYTES && !raw_line.ends_with(b"\n") {
+                // Drain remainder of the oversized line until '\n' or EOF without buffering it in RAM
+                let mut discard = [0u8; 8192];
+                loop {
+                    let avail = reader.fill_buf()?;
+                    if avail.is_empty() {
+                        break;
+                    }
+                    if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                        reader.consume(pos + 1);
+                        break;
+                    }
+                    let len = avail.len();
+                    reader.consume(len);
+                    let _ = &mut discard;
+                }
+                write_response(
+                    &writer,
+                    &RpcResponse {
+                        id: None,
+                        ok: false,
+                        result: None,
+                        error: Some(format!(
+                            "RPC request line exceeds {} MiB limit",
+                            MAX_RPC_LINE_BYTES / (1024 * 1024)
+                        )),
+                    },
+                );
+                continue;
             }
             let line = match std::str::from_utf8(&raw_line) {
                 Ok(s) => s,
@@ -261,6 +297,67 @@ pub fn serve_jsonl_rpc<R: BufRead, W: Write + Send>(
                     }
                     let _g = InflightGuard(inflight_c);
                     let outcome = run_exec_request(&entry_arc, req);
+                    let resp = match outcome {
+                        Ok(val) => RpcResponse {
+                            id,
+                            ok: true,
+                            result: Some(val),
+                            error: None,
+                        },
+                        Err(err) => RpcResponse {
+                            id,
+                            ok: false,
+                            result: None,
+                            error: Some(err),
+                        },
+                    };
+                    write_response(w_ref, &resp);
+                });
+                continue;
+            }
+
+            // Avoid head-of-line blocking the single RPC reader thread if a fast VFS op targets
+            // a sandbox whose mutex is currently held by a running `bash`/`exec`!
+            let target_contended = if req.op != "destroy"
+                && let Some(ref sid) = req.sandbox_id
+                && let Some(entry) = sandboxes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(sid)
+                    .cloned()
+            {
+                matches!(entry.sb.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+            } else {
+                false
+            };
+
+            if target_contended {
+                if inflight.fetch_add(1, Ordering::AcqRel) >= MAX_RPC_INFLIGHT_EXECS {
+                    inflight.fetch_sub(1, Ordering::AcqRel);
+                    write_response(
+                        &writer,
+                        &RpcResponse {
+                            id,
+                            ok: false,
+                            result: None,
+                            error: Some("max inflight RPC operations reached".into()),
+                        },
+                    );
+                    continue;
+                }
+                let rt_ref = &runtime;
+                let sb_ref = &sandboxes;
+                let w_ref = &writer;
+                let inflight_c = Arc::clone(&inflight);
+                scope.spawn(move || {
+                    struct InflightGuard(Arc<AtomicUsize>);
+                    impl Drop for InflightGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _g = InflightGuard(inflight_c);
+                    let outcome = handle_fast_request(rt_ref, sb_ref, req);
                     let resp = match outcome {
                         Ok(val) => RpcResponse {
                             id,
@@ -648,14 +745,16 @@ fn validate_bus_channel(raw: &str) -> Result<(), String> {
     }
     let ch = raw.trim_matches('/');
     if ch.is_empty()
+        || ch.len() > 128
         || ch.contains("..")
+        || ch.contains('\\')
         || ch.contains('?')
         || ch.contains('#')
         || ch.contains('\0')
         || ch.chars().any(char::is_whitespace)
     {
         return Err(format!(
-            "invalid bus channel '{raw}' (must be non-empty without '..', '?', '#', or whitespace)"
+            "invalid bus channel '{raw}' (must be 1..=128 chars without '..', '\\', '?', '#', or whitespace)"
         ));
     }
     Ok(())

@@ -102,10 +102,10 @@ const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
 
-fn blocked_syscalls() -> &'static [u32] {
+fn blocked_syscalls() -> Option<&'static [u32]> {
     #[cfg(target_arch = "x86_64")]
     {
-        &[
+        Some(&[
             libc::SYS_ptrace as u32,
             libc::SYS_mount as u32,
             libc::SYS_umount2 as u32,
@@ -131,11 +131,11 @@ fn blocked_syscalls() -> &'static [u32] {
             426, // io_uring_enter
             427, // io_uring_register
             438, // pidfd_getfd
-        ]
+        ])
     }
     #[cfg(target_arch = "aarch64")]
     {
-        &[
+        Some(&[
             libc::SYS_ptrace as u32,
             libc::SYS_mount as u32,
             libc::SYS_umount2 as u32,
@@ -161,11 +161,11 @@ fn blocked_syscalls() -> &'static [u32] {
             426, // io_uring_enter
             427, // io_uring_register
             438, // pidfd_getfd
-        ]
+        ])
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        &[libc::SYS_ptrace as u32, libc::SYS_mount as u32]
+        None
     }
 }
 
@@ -200,31 +200,40 @@ fn expected_audit_arch() -> Option<u32> {
     }
 }
 
-fn install_seccomp_bpf() -> std::io::Result<()> {
-    let blocked = blocked_syscalls();
+fn build_seccomp_bpf() -> std::io::Result<Vec<SockFilter>> {
+    let Some(blocked) = blocked_syscalls() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Linux seccomp-BPF denylist is only implemented for x86_64 and aarch64 (fail-closed)",
+        ));
+    };
+    let Some(arch) = expected_audit_arch() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Linux seccomp-BPF architecture audit check unsupported (fail-closed)",
+        ));
+    };
     let mut prog = Vec::with_capacity(blocked.len() + 6);
 
     // 1. Validate seccomp_data.arch (offset 4) first to defeat compat/x32 ABI bypasses!
-    if let Some(arch) = expected_audit_arch() {
-        prog.push(SockFilter {
-            code: BPF_LD | BPF_W | BPF_ABS,
-            jt: 0,
-            jf: 0,
-            k: 4, // offsetof(seccomp_data, arch)
-        });
-        prog.push(SockFilter {
-            code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt: 1,
-            jf: 0,
-            k: arch,
-        });
-        prog.push(SockFilter {
-            code: BPF_RET | BPF_K,
-            jt: 0,
-            jf: 0,
-            k: SECCOMP_RET_ERRNO | (libc::EPERM as u32),
-        });
-    }
+    prog.push(SockFilter {
+        code: BPF_LD | BPF_W | BPF_ABS,
+        jt: 0,
+        jf: 0,
+        k: 4, // offsetof(seccomp_data, arch)
+    });
+    prog.push(SockFilter {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt: 1,
+        jf: 0,
+        k: arch,
+    });
+    prog.push(SockFilter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ERRNO | (libc::EPERM as u32),
+    });
 
     // 2. Load seccomp_data.nr (offset 0)
     prog.push(SockFilter {
@@ -267,7 +276,11 @@ fn install_seccomp_bpf() -> std::io::Result<()> {
         jf: 0,
         k: SECCOMP_RET_ERRNO | (libc::EPERM as u32),
     });
+    Ok(prog)
+}
 
+/// Async-signal-safe seccomp-BPF installation from a prebuilt program slice (zero allocations!).
+fn install_precomputed_seccomp_bpf(prog: &[SockFilter]) -> std::io::Result<()> {
     let fprog = SockFprog {
         len: prog.len() as u16,
         filter: prog.as_ptr(),
@@ -285,32 +298,144 @@ fn install_seccomp_bpf() -> std::io::Result<()> {
     Ok(())
 }
 
-fn add_landlock_path(
-    ruleset_fd: i32,
+struct PrecomputedLandlockPath {
+    cpath: CString,
+    is_dir: bool,
+    is_rw: bool,
+}
+
+struct PrecomputedLinuxPlan {
+    enter_netns: bool,
+    uid_map: Vec<u8>,
+    gid_map: Vec<u8>,
+    paths: Vec<PrecomputedLandlockPath>,
+    allow_direct_network: bool,
+    proxy_port: Option<u16>,
+    has_proxy_socket: bool,
+    seccomp_prog: Vec<SockFilter>,
+    max_fd: i32,
+}
+
+fn push_precomputed_path(
+    out: &mut Vec<PrecomputedLandlockPath>,
     path: &Path,
-    access: u64,
-    handled_fs: u64,
+    is_rw: bool,
 ) -> std::io::Result<()> {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(_) => return Ok(()),
     };
-    // Landlock rejects READ_DIR / dir-only rights on non-directory files (e.g. /dev/null),
-    // and rejects any bit not declared in the ruleset's handled_access_fs!
-    let effective_access = if meta.is_dir() {
-        access & handled_fs
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))?;
+    out.push(PrecomputedLandlockPath {
+        cpath,
+        is_dir: meta.is_dir(),
+        is_rw,
+    });
+    Ok(())
+}
+
+fn precompute_linux_plan(
+    workspace_root: &Path,
+    tmp_dir: &Path,
+    policy: &SandboxPolicy,
+    extra_rw: &[PathBuf],
+) -> std::io::Result<PrecomputedLinuxPlan> {
+    // Enter private network/user/IPC/UTS namespaces whenever direct network is denied
+    // AND we are not relying on host-loopback TCP proxy_port (so both airgapped AND
+    // allow_loopback-only AND Unix-socket proxy policies run in an isolated netns!).
+    let enter_netns = !policy.network.allow_direct_network
+        && (policy.network.proxy_socket_path.is_some() || policy.network.proxy_port.is_none());
+
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    let uid_map = format!("{uid} {uid} 1\n").into_bytes();
+    let gid_map = format!("{gid} {gid} 1\n").into_bytes();
+
+    let mut paths = Vec::new();
+    if policy.fs.allow_system_toolchain {
+        for p in [
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/etc",
+            "/dev/zero",
+            "/dev/urandom",
+            "/dev/random",
+            "/proc",
+        ] {
+            push_precomputed_path(&mut paths, Path::new(p), false)?;
+        }
+        push_precomputed_path(&mut paths, Path::new("/dev/null"), true)?;
+    }
+    for ro in &policy.fs.read_only_paths {
+        push_precomputed_path(&mut paths, ro, false)?;
+    }
+    push_precomputed_path(&mut paths, workspace_root, true)?;
+    push_precomputed_path(&mut paths, tmp_dir, true)?;
+    for rw in policy.fs.read_write_paths.iter().chain(extra_rw.iter()) {
+        push_precomputed_path(&mut paths, rw, true)?;
+    }
+    if let Some(ref sock) = policy.network.proxy_socket_path {
+        push_precomputed_path(&mut paths, sock, true)?;
+    }
+
+    let seccomp_prog = build_seccomp_bpf()?;
+    let max_fd = compute_max_fd_to_scan();
+
+    Ok(PrecomputedLinuxPlan {
+        enter_netns,
+        uid_map,
+        gid_map,
+        paths,
+        allow_direct_network: policy.network.allow_direct_network,
+        proxy_port: policy.network.proxy_port,
+        has_proxy_socket: policy.network.proxy_socket_path.is_some(),
+        seccomp_prog,
+        max_fd,
+    })
+}
+
+fn write_proc_raw(path_nul: &[u8], data: &[u8]) -> std::io::Result<()> {
+    unsafe {
+        let fd = libc::open(
+            path_nul.as_ptr() as *const libc::c_char,
+            libc::O_WRONLY | libc::O_CLOEXEC,
+        );
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let n = libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+        let saved = std::io::Error::last_os_error();
+        libc::close(fd);
+        if n != data.len() as isize {
+            return Err(saved);
+        }
+        Ok(())
+    }
+}
+
+fn add_landlock_precomputed(
+    ruleset_fd: i32,
+    entry: &PrecomputedLandlockPath,
+    rw_access: u64,
+    handled_fs: u64,
+) -> std::io::Result<()> {
+    let base_access = if entry.is_rw { rw_access } else { RO_FS };
+    let effective_access = if entry.is_dir {
+        base_access & handled_fs
     } else {
-        access
+        base_access
             & handled_fs
             & (RO_FILE_FS | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE)
     };
     if effective_access == 0 {
         return Ok(());
     }
-    let cpath = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))?;
     unsafe {
-        let fd = libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+        let fd = libc::open(entry.cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -334,12 +459,23 @@ fn add_landlock_path(
     Ok(())
 }
 
-fn apply_landlock_fail_closed(
-    workspace_root: &Path,
-    tmp_dir: &Path,
-    policy: &SandboxPolicy,
-    extra_rw: &[PathBuf],
-) -> std::io::Result<()> {
+/// Async-signal-safe application of namespaces + Landlock + seccomp-BPF (zero allocations!).
+fn apply_precomputed_plan(plan: &PrecomputedLinuxPlan) -> std::io::Result<()> {
+    if plan.enter_netns {
+        unsafe {
+            if libc::unshare(
+                libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        write_proc_raw(b"/proc/self/setgroups\0", b"deny\n")?;
+        write_proc_raw(b"/proc/self/uid_map\0", &plan.uid_map)?;
+        write_proc_raw(b"/proc/self/gid_map\0", &plan.gid_map)?;
+        bring_up_loopback();
+    }
+
     unsafe {
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
             return Err(std::io::Error::last_os_error());
@@ -351,10 +487,15 @@ fn apply_landlock_fail_closed(
             LANDLOCK_CREATE_RULESET_VERSION,
         );
         if abi < 1 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "Linux kernel Landlock LSM is unavailable (fail-closed)",
-            ));
+            return Err(std::io::Error::from_raw_os_error(libc::ENOSYS));
+        }
+
+        // Fail closed if TCP proxy port confinement is required without a private netns
+        // and the kernel lacks Landlock ABI v4 (otherwise outbound TCP would be unrestricted!).
+        let need_tcp_proxy_port =
+            !plan.allow_direct_network && plan.proxy_port.is_some() && !plan.has_proxy_socket;
+        if need_tcp_proxy_port && abi < 4 {
+            return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
         }
 
         let mut handled_fs = ALL_FS_V1;
@@ -373,17 +514,9 @@ fn apply_landlock_fail_closed(
             0
         };
 
-        // Restrict Landlock TCP connect ONLY when NOT already isolated in a private CLONE_NEWNET
-        // (when `proxy_socket_path` is set, the process enters `CLONE_NEWNET` with a private `lo`
-        // so it can run local HTTP test servers on 127.0.0.1:* while remaining physically isolated
-        // from the internet and host localhost!).
-        let restrict_tcp_to_proxy = !policy.network.allow_direct_network
-            && policy.network.proxy_port.is_some()
-            && policy.network.proxy_socket_path.is_none()
-            && abi >= 4;
         let attr = LandlockRulesetAttr {
             handled_access_fs: handled_fs,
-            handled_access_net: if restrict_tcp_to_proxy {
+            handled_access_net: if need_tcp_proxy_port {
                 LANDLOCK_ACCESS_NET_CONNECT_TCP
             } else {
                 0
@@ -417,37 +550,11 @@ fn apply_landlock_fail_closed(
         }
 
         let res = (|| -> std::io::Result<()> {
-            if policy.fs.allow_system_toolchain {
-                for p in [
-                    "/usr",
-                    "/bin",
-                    "/sbin",
-                    "/lib",
-                    "/lib64",
-                    "/etc",
-                    "/dev/zero",
-                    "/dev/urandom",
-                    "/dev/random",
-                    "/proc",
-                ] {
-                    add_landlock_path(ruleset_fd, Path::new(p), RO_FS, handled_fs)?;
-                }
-                // `/dev/null` must be writable so standard shell redirections (`2>/dev/null`) work!
-                add_landlock_path(ruleset_fd, Path::new("/dev/null"), rw_access, handled_fs)?;
+            for entry in &plan.paths {
+                add_landlock_precomputed(ruleset_fd, entry, rw_access, handled_fs)?;
             }
-            for ro in &policy.fs.read_only_paths {
-                add_landlock_path(ruleset_fd, ro, RO_FS, handled_fs)?;
-            }
-            add_landlock_path(ruleset_fd, workspace_root, rw_access, handled_fs)?;
-            add_landlock_path(ruleset_fd, tmp_dir, rw_access, handled_fs)?;
-            for rw in policy.fs.read_write_paths.iter().chain(extra_rw.iter()) {
-                add_landlock_path(ruleset_fd, rw, rw_access, handled_fs)?;
-            }
-            if let Some(ref sock) = policy.network.proxy_socket_path {
-                add_landlock_path(ruleset_fd, sock, rw_access, handled_fs)?;
-            }
-            if restrict_tcp_to_proxy
-                && let Some(port) = policy.network.proxy_port
+            if need_tcp_proxy_port
+                && let Some(port) = plan.proxy_port
             {
                 let net_attr = LandlockNetPortAttr {
                     allowed_access: LANDLOCK_ACCESS_NET_CONNECT_TCP,
@@ -471,8 +578,10 @@ fn apply_landlock_fail_closed(
         })();
 
         libc::close(ruleset_fd);
-        res
+        res?;
     }
+
+    install_precomputed_seccomp_bpf(&plan.seccomp_prog)
 }
 
 fn bring_up_loopback() {
@@ -491,40 +600,31 @@ fn bring_up_loopback() {
     }
 }
 
-fn apply_namespaces_fail_closed(policy: &SandboxPolicy) -> std::io::Result<()> {
-    let airgapped = !policy.network.allow_direct_network
-        && !policy.network.allow_loopback
-        && policy.network.proxy_port.is_none()
-        && policy.network.proxy_socket_path.is_none();
-    let private_netns_via_unix_bridge =
-        !policy.network.allow_direct_network && policy.network.proxy_socket_path.is_some();
-
-    if airgapped || private_netns_via_unix_bridge {
-        unsafe {
-            let uid = libc::geteuid();
-            let gid = libc::getegid();
-            if libc::unshare(
-                libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS,
-            ) != 0
+fn compute_max_fd_to_scan() -> i32 {
+    let mut highest: i32 = 1024;
+    if let Ok(entries) = fs::read_dir("/proc/self/fd") {
+        for entry in entries.flatten() {
+            if let Some(s) = entry.file_name().to_str()
+                && let Ok(fd) = s.parse::<i32>()
+                && fd > highest
             {
-                return Err(std::io::Error::last_os_error());
+                highest = fd;
             }
-            fs::write("/proc/self/setgroups", "deny\n")?;
-            fs::write("/proc/self/uid_map", format!("{uid} {uid} 1\n"))?;
-            fs::write("/proc/self/gid_map", format!("{gid} {gid} 1\n"))?;
         }
-        // Enable the isolated private `lo` interface (`127.0.0.1`) inside this netns so
-        // sandboxed test suites (`node --test`, `pytest`, `cargo test`) can bind & fetch
-        // ephemeral localhost servers with ZERO access to host localhost or the internet!
-        bring_up_loopback();
     }
-    Ok(())
+    let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
+    let rlim_cap = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0 {
+        (rlim.rlim_cur as i32).clamp(1024, 65_536)
+    } else {
+        4096
+    };
+    highest.saturating_add(256).min(rlim_cap).max(1024)
 }
 
-fn close_extra_fds() {
+fn close_extra_fds(max_fd: i32) {
     unsafe {
         // Preserve FD_CLOEXEC descriptors (such as Rust std's internal exec-error pipe!)
-        for fd in 3..4096 {
+        for fd in 3..=max_fd {
             let flags = libc::fcntl(fd, libc::F_GETFD);
             if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
                 let _ = libc::close(fd);
@@ -577,13 +677,11 @@ pub fn confine_current_process(
     policy: &SandboxPolicy,
     extra_rw_paths: &[PathBuf],
 ) -> SysResult<()> {
+    let plan = precompute_linux_plan(workspace_root, tmp_dir, policy, extra_rw_paths)
+        .map_err(|e| SysError::ConfinementFailed(format!("linux confinement plan failed: {e}")))?;
     apply_resource_limits(policy);
-    apply_namespaces_fail_closed(policy)
-        .map_err(|e| SysError::ConfinementFailed(format!("unshare failed: {e}")))?;
-    apply_landlock_fail_closed(workspace_root, tmp_dir, policy, extra_rw_paths)
-        .map_err(|e| SysError::ConfinementFailed(format!("landlock failed: {e}")))?;
-    install_seccomp_bpf()
-        .map_err(|e| SysError::ConfinementFailed(format!("seccomp-bpf failed: {e}")))?;
+    apply_precomputed_plan(&plan)
+        .map_err(|e| SysError::ConfinementFailed(format!("linux confinement failed: {e}")))?;
     Ok(())
 }
 
@@ -605,14 +703,30 @@ impl IsolationBackend for LinuxKernelBackend {
             .validate()
             .map_err(|e| SysError::ConfinementFailed(e.to_string()))?;
 
+        if let Ok(meta) = fs::symlink_metadata(&spec.workspace_root)
+            && meta.file_type().is_symlink()
+        {
+            return Err(SysError::ConfinementFailed(format!(
+                "refusing symlink workspace_root: {}",
+                spec.workspace_root.display()
+            )));
+        }
+        if let Ok(meta) = fs::symlink_metadata(&spec.tmp_dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(SysError::ConfinementFailed(format!(
+                "refusing symlink tmp_dir: {}",
+                spec.tmp_dir.display()
+            )));
+        }
         fs::create_dir_all(&spec.workspace_root)?;
         fs::create_dir_all(&spec.tmp_dir)?;
 
         let env = spec
             .policy
-            .build_child_env(&spec.workspace_root, &spec.tmp_dir);
-        let ws = spec.workspace_root.clone();
-        let tmp = spec.tmp_dir.clone();
+            .build_child_env(&spec.cwd, &spec.tmp_dir);
+        let plan = precompute_linux_plan(&spec.workspace_root, &spec.tmp_dir, &spec.policy, &[])
+            .map_err(|e| SysError::ConfinementFailed(format!("linux confinement plan failed: {e}")))?;
         let policy = spec.policy.clone();
 
         let mut cmd = Command::new(&spec.program);
@@ -630,29 +744,40 @@ impl IsolationBackend for LinuxKernelBackend {
 
         unsafe {
             cmd.pre_exec(move || {
-                let _ = libc::setpgid(0, 0);
-                close_extra_fds();
+                // Async-signal-safe confinement: ZERO heap allocations after fork()!
+                if libc::setsid() < 0 {
+                    let _ = libc::setpgid(0, 0);
+                }
+                close_extra_fds(plan.max_fd);
                 apply_resource_limits(&policy);
-                apply_namespaces_fail_closed(&policy)?;
-                apply_landlock_fail_closed(&ws, &tmp, &policy, &[])?;
-                install_seccomp_bpf()?;
+                apply_precomputed_plan(&plan)?;
                 Ok(())
             });
         }
 
         let mut child = cmd.spawn()?;
-        if let Some(ref input) = spec.stdin
+        let stdin_writer = if let Some(ref input) = spec.stdin
             && let Some(mut stdin_pipe) = child.stdin.take()
         {
-            let _ = stdin_pipe.write_all(input);
-        }
+            let data = input.clone();
+            Some(std::thread::spawn(move || {
+                let _ = stdin_pipe.write_all(&data);
+                drop(stdin_pipe);
+            }))
+        } else {
+            None
+        };
 
-        wait_with_limits(
+        let out = wait_with_limits(
             child,
             Duration::from_millis(spec.policy.limits.timeout_ms),
             spec.policy.limits.max_output_bytes,
             spec.policy.limits.strip_ansi_output,
             started,
-        )
+        );
+        if let Some(t) = stdin_writer {
+            let _ = t.join();
+        }
+        out
     }
 }

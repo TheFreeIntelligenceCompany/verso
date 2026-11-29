@@ -4,50 +4,72 @@
 use crate::{ExecOutput, SysError, SysResult};
 use std::io::Read;
 use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use vessel_policy::strip_ansi_escapes;
 
-fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
-    let mut out = Vec::new();
-    let mut truncated = false;
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// Async-signal-safe hook for CLI `SIGINT`/`SIGTERM` handlers to abort active child
+/// waits cleanly so `Drop` runs (unmounting NFS and cleaning up scratch dirs).
+pub fn request_interrupt() {
+    INTERRUPTED.store(true, Ordering::Release);
+}
+
+/// Returns `true` if `request_interrupt()` has been triggered.
+pub fn is_interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Acquire)
+}
+
+fn read_bounded<R: Read>(mut reader: R, max_bytes: usize, shared: Arc<Mutex<(Vec<u8>, bool)>>) {
     let mut buf = [0u8; 8192];
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if out.len() < max_bytes {
-                    let remaining = max_bytes - out.len();
-                    let take = n.min(remaining);
-                    out.extend_from_slice(&buf[..take]);
-                    if take < n {
-                        truncated = true;
+                if let Ok(mut guard) = shared.lock() {
+                    let (ref mut out, ref mut truncated) = *guard;
+                    if out.len() < max_bytes {
+                        let remaining = max_bytes - out.len();
+                        let take = n.min(remaining);
+                        out.extend_from_slice(&buf[..take]);
+                        if take < n {
+                            *truncated = true;
+                        }
+                    } else {
+                        *truncated = true;
                     }
-                } else {
-                    truncated = true;
                 }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    (out, truncated)
 }
 
 /// Join a pipe-reader thread up to `grace`; prevents an escaped `setsid` grandchild
-/// holding stdout/stderr open from hanging the host runtime or leaking a governor permit!
+/// holding stdout/stderr open from hanging the host runtime or leaking a governor permit,
+/// while STILL preserving all output captured before the grace deadline!
 fn join_with_timeout(
-    handle: thread::JoinHandle<(Vec<u8>, bool)>,
+    handle: thread::JoinHandle<()>,
+    shared: Arc<Mutex<(Vec<u8>, bool)>>,
     grace: Duration,
 ) -> (Vec<u8>, bool) {
     let deadline = Instant::now() + grace;
     while !handle.is_finished() {
         if Instant::now() >= deadline {
-            return (Vec::new(), true);
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let out = std::mem::take(&mut guard.0);
+            return (out, true);
         }
         thread::sleep(Duration::from_millis(1));
     }
-    handle.join().unwrap_or_default()
+    let _ = handle.join();
+    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+    let out = std::mem::take(&mut guard.0);
+    (out, guard.1)
 }
 
 /// Kill an entire process group cleanly (`SIGKILL` to `-pgid` on Unix, `child.kill()` fallback).
@@ -76,24 +98,37 @@ pub fn wait_with_limits(
 ) -> SysResult<ExecOutput> {
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let half_cap = (max_output_bytes / 2).max(4096);
+    let stdout_cap = max_output_bytes / 2;
+    let stderr_cap = max_output_bytes - stdout_cap;
+
+    let out_buf = Arc::new(Mutex::new((Vec::new(), false)));
+    let err_buf = Arc::new(Mutex::new((Vec::new(), false)));
+    let out_shared = Arc::clone(&out_buf);
+    let err_shared = Arc::clone(&err_buf);
 
     let out_handle = thread::spawn(move || {
-        stdout_pipe
-            .map(|r| read_bounded(r, half_cap))
-            .unwrap_or_default()
+        if let Some(r) = stdout_pipe {
+            read_bounded(r, stdout_cap, out_shared);
+        }
     });
     let err_handle = thread::spawn(move || {
-        stderr_pipe
-            .map(|r| read_bounded(r, half_cap))
-            .unwrap_or_default()
+        if let Some(r) = stderr_pipe {
+            read_bounded(r, stderr_cap, err_shared);
+        }
     });
 
     let mut timed_out = false;
+    let mut interrupted = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
+                if INTERRUPTED.load(Ordering::Acquire) {
+                    interrupted = true;
+                    kill_process_tree(&mut child);
+                    let _ = child.wait();
+                    break None;
+                }
                 if started.elapsed() >= timeout {
                     timed_out = true;
                     kill_process_tree(&mut child);
@@ -123,8 +158,8 @@ pub fn wait_with_limits(
         }
     }
 
-    let (raw_stdout, out_trunc) = join_with_timeout(out_handle, Duration::from_millis(150));
-    let (raw_stderr, err_trunc) = join_with_timeout(err_handle, Duration::from_millis(150));
+    let (raw_stdout, out_trunc) = join_with_timeout(out_handle, out_buf, Duration::from_millis(150));
+    let (raw_stderr, err_trunc) = join_with_timeout(err_handle, err_buf, Duration::from_millis(150));
 
     let stdout = if strip_ansi {
         strip_ansi_escapes(&raw_stdout)
@@ -137,7 +172,9 @@ pub fn wait_with_limits(
         raw_stderr
     };
 
-    let exit_code = if timed_out {
+    let exit_code = if interrupted {
+        130
+    } else if timed_out {
         124
     } else if let Some(st) = status {
         st.code().unwrap_or_else(|| {

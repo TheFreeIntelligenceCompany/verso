@@ -701,6 +701,110 @@ PY"#
     );
 }
 
+#[test]
+#[cfg(target_os = "macos")]
+fn redteam_15_macos_sysctl_procargs_dev_tty_and_tmpdir_symlink_blocked() {
+    let rt = make_test_runtime("macos-hardening");
+    let victim = std::env::temp_dir().join(format!("vessel-victim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&victim);
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("keep.txt"), "precious-host-data").unwrap();
+
+    let host_pid = std::process::id();
+    let mut sb = rt.create_empty(SandboxPolicy::strict()).unwrap();
+
+    // 1. KERN_PROCARGS2 sysctl against host PID must return EPERM (blocks scraping host env/--secret!)
+    // 2. Writing /dev/tty must fail (blocks TIOCSTI host terminal injection!)
+    // 3. Replacing $TMPDIR with a symlink to `victim` must NEVER delete `victim/keep.txt`!
+    let script = format!(
+        r#"python3 - <<'PY'
+import ctypes, errno, os
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+mib = (ctypes.c_int * 3)(1, 49, {host_pid}) # CTL_KERN=1, KERN_PROCARGS2=49
+size = ctypes.c_size_t(0)
+rc = libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0)
+e = ctypes.get_errno()
+assert rc == -1 and e == errno.EPERM, f"KERN_PROCARGS2 must fail with EPERM, got rc={{rc}} errno={{e}}"
+try:
+    open("/dev/tty", "wb")
+    raise AssertionError("/dev/tty open for write must be blocked!")
+except OSError:
+    pass
+print("MACOS_SYSCTL_AND_TTY_BLOCKED")
+PY
+rm -rf "$TMPDIR" 2>/dev/null || true
+ln -s "{victim}" "$TMPDIR" 2>/dev/null || true
+"#,
+        victim = victim.display()
+    );
+    let out = sb.bash(&script).unwrap();
+    assert!(
+        out.success() && out.stdout_str().contains("MACOS_SYSCTL_AND_TTY_BLOCKED"),
+        "stdout={} stderr={}",
+        out.stdout_str(),
+        out.stderr_str()
+    );
+    drop(sb);
+    drop(rt);
+    assert_eq!(
+        std::fs::read_to_string(victim.join("keep.txt")).unwrap(),
+        "precious-host-data",
+        "host victim directory MUST survive $TMPDIR symlink replacement!"
+    );
+    let _ = std::fs::remove_dir_all(&victim);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn redteam_16_virtual_mount_rejects_unauthenticated_mount_and_git_indirection_blocked() {
+    let rt = make_test_runtime("vmount-auth");
+    let sb = rt
+        .create_empty(SandboxPolicy::strict().with_fs_mode(FsBridgeMode::VirtualMount))
+        .unwrap();
+
+    // Deferred-exec Git indirection files & Unicode case-folding must be blocked on VFS
+    for trap in [
+        ".git",
+        "sub/.git",
+        ".git/commondir",
+        ".git/config.worktree",
+        ".git/modules/sub/config",
+        ".git/hoo\u{212A}s/pre-commit",
+    ] {
+        assert!(
+            sb.write_file(trap, b"gitdir: evil").is_err(),
+            "deferred-exec trap '{trap}' must be blocked!"
+        );
+    }
+
+    // Verify dedicated VirtualMount server rejects unauthenticated MOUNT("/") with NFS3ERR_ACCES
+    let vfs = std::sync::Arc::new(std::sync::RwLock::new(vessel_vfs::VirtualFs::empty(
+        std::sync::Arc::new(vessel_vfs::BlobStore::new()),
+    )));
+    let srv = vessel_vfs::LoopbackNfsServer::start(vfs).unwrap();
+    let mut sock = std::net::TcpStream::connect(srv.addr()).unwrap();
+    // Construct minimal ONC-RPC CALL: xid=1, call=0, rpcvers=2, prog=MOUNT(100005), vers=3, proc=MNT(1),
+    // cred=AUTH_NONE(0,0), verf=AUTH_NONE(0,0), dirpath="/" (len=1, '/', 3 pad)
+    let mut body = Vec::new();
+    for w in [1u32, 0, 2, 100005, 3, 1, 0, 0, 0, 0, 1] {
+        body.extend_from_slice(&w.to_be_bytes());
+    }
+    body.extend_from_slice(b"/\0\0\0");
+    let hdr = 0x8000_0000u32 | (body.len() as u32);
+    sock.write_all(&hdr.to_be_bytes()).unwrap();
+    sock.write_all(&body).unwrap();
+    let mut rhdr = [0u8; 4];
+    sock.read_exact(&mut rhdr).unwrap();
+    let rlen = (u32::from_be_bytes(rhdr) & 0x7fff_ffff) as usize;
+    let mut reply = vec![0u8; rlen];
+    sock.read_exact(&mut reply).unwrap();
+    // Last 4 bytes of mount status (offset 24: xid, msg_type, reply_stat, verf_flav, verf_len, accept_stat, mount_status)
+    let mount_status = u32::from_be_bytes(reply[24..28].try_into().unwrap());
+    assert_eq!(mount_status, 13, "unauthenticated MOUNT('/') must return NFS3ERR_ACCES (13), got {mount_status}");
+    drop(sb);
+    drop(rt);
+}
+
 fn base64_encode(input: &str) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes = input.as_bytes();

@@ -100,6 +100,31 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_forbidden_v4(v4);
     }
+    // Deprecated IPv4-compatible ::/96 (::a.b.c.d) -> validate embedded IPv4!
+    if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0
+    {
+        let embedded = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_forbidden_v4(embedded);
+    }
+    // 6to4 (2002::/16) -> validate embedded IPv4 (segs[1..3])
+    if segs[0] == 0x2002 {
+        let embedded = Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            (segs[1] & 0xff) as u8,
+            (segs[2] >> 8) as u8,
+            (segs[2] & 0xff) as u8,
+        );
+        return is_forbidden_v4(embedded);
+    }
+    // Teredo (2001:0000::/32) -> block tunneling mechanism
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return true;
+    }
     // NAT64 well-known prefix 64:ff9b::/96 or local-use 64:ff9b:1::/48
     if segs[0] == 0x0064 && segs[1] == 0xff9b {
         let embedded = Ipv4Addr::new(
@@ -183,12 +208,30 @@ pub struct MessageBus {
 
 impl MessageBus {
     pub fn publish(&self, channel: &str, from: String, body: String) -> Result<BusMessage, &'static str> {
+        let body_len = body.len();
+        if body_len > MAX_BUS_BODY_BYTES {
+            return Err("bus message exceeds maximum size");
+        }
         let mut st_guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let st = &mut *st_guard;
-        if !st.channels.contains_key(channel) && st.channels.len() >= MAX_BUS_CHANNELS {
-            return Err("maximum bus channel count reached");
+        // If at channel cap, evict the stalest idle channel (lowest latest seq) so
+        // creating 256 channels cannot permanently wedge the broker!
+        while !st.channels.contains_key(channel) && st.channels.len() >= MAX_BUS_CHANNELS {
+            let stalest = st
+                .channels
+                .iter()
+                .map(|(k, q)| (k.clone(), q.back().map(|m| m.seq).unwrap_or(0)))
+                .min_by_key(|(_, seq)| *seq)
+                .map(|(k, _)| k);
+            let Some(evict_key) = stalest else {
+                return Err("maximum bus channel count reached");
+            };
+            if let Some(evicted_q) = st.channels.remove(&evict_key) {
+                for m in evicted_q {
+                    st.total_bytes = st.total_bytes.saturating_sub(m.body.len());
+                }
+            }
         }
-        let body_len = body.len();
         // Evict oldest messages across channels if global memory cap would be exceeded
         while st.total_bytes.saturating_add(body_len) > MAX_BUS_TOTAL_BYTES {
             let oldest_ch = st
@@ -655,6 +698,7 @@ fn is_host_allowed(policy: &NetworkPolicy, host: &str) -> bool {
 trait BrokerStream: Read + Write + Send + Sized + 'static {
     fn try_clone_stream(&self) -> io::Result<Self>;
     fn shutdown_write(&self);
+    fn set_tunnel_timeouts(&self, dur: Option<Duration>);
 }
 
 impl BrokerStream for TcpStream {
@@ -663,6 +707,10 @@ impl BrokerStream for TcpStream {
     }
     fn shutdown_write(&self) {
         let _ = self.shutdown(std::net::Shutdown::Write);
+    }
+    fn set_tunnel_timeouts(&self, dur: Option<Duration>) {
+        let _ = self.set_read_timeout(dur);
+        let _ = self.set_write_timeout(dur);
     }
 }
 
@@ -673,6 +721,10 @@ impl BrokerStream for std::os::unix::net::UnixStream {
     }
     fn shutdown_write(&self) {
         let _ = self.shutdown(std::net::Shutdown::Write);
+    }
+    fn set_tunnel_timeouts(&self, dur: Option<Duration>) {
+        let _ = self.set_read_timeout(dur);
+        let _ = self.set_write_timeout(dur);
     }
 }
 
@@ -743,7 +795,7 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, max_len: usize) -> io::Result<O
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
-/// Reject path-traversal attempts (`/v1/../admin`, `/v1/%2e%2e/admin`, backslashes)
+/// Reject path-traversal attempts (`/v1/../admin`, `/v1/%2e%2e/admin`, `/v1/..#`, backslashes)
 /// before matching `allowed_path_prefixes`.
 fn is_safe_canonical_path(path: &str) -> bool {
     if !path.starts_with('/') || path.contains('\\') || path.contains('\0') {
@@ -753,7 +805,10 @@ fn is_safe_canonical_path(path: &str) -> bool {
     if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
         return false;
     }
-    let path_only = lower.split('?').next().unwrap_or(&lower);
+    let path_only = lower
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(&lower);
     !path_only.split('/').any(|seg| seg == ".." || seg == ".")
 }
 
@@ -790,6 +845,7 @@ fn handle_broker_client<S: BrokerStream>(
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut total_hdr_bytes = request_line.len();
     let mut content_lengths: Vec<usize> = Vec::new();
+    let mut headers_complete = false;
 
     loop {
         let remaining = MAX_HEADER_BYTES.saturating_sub(total_hdr_bytes);
@@ -804,6 +860,7 @@ fn handle_broker_client<S: BrokerStream>(
             }
         };
         if line == "\r\n" || line == "\n" {
+            headers_complete = true;
             break;
         }
         total_hdr_bytes += line.len();
@@ -813,6 +870,10 @@ fn handle_broker_client<S: BrokerStream>(
         let key = k.trim().to_string();
         let val = v.trim().to_string();
         if key.eq_ignore_ascii_case("content-length") {
+            // RFC 9110 §8.6: Content-Length = 1*DIGIT (reject signed "+2", spaces, etc.)
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return send_error(&mut client, 400, "Bad Request", "invalid Content-Length header");
+            }
             let Ok(parsed) = val.parse::<usize>() else {
                 return send_error(&mut client, 400, "Bad Request", "invalid Content-Length header");
             };
@@ -821,14 +882,31 @@ fn handle_broker_client<S: BrokerStream>(
         headers.push((key, val));
     }
 
-    // Reject duplicate conflicting Content-Length headers and CL+TE smuggling
+    if !headers_complete {
+        return send_error(&mut client, 400, "Bad Request", "incomplete HTTP headers");
+    }
+
+    // Reject duplicate conflicting Content-Length headers, unsupported Transfer-Encoding, and CL+TE smuggling
     if content_lengths.len() > 1 && content_lengths.iter().any(|&v| v != content_lengths[0]) {
         return send_error(&mut client, 400, "Bad Request", "conflicting Content-Length headers");
     }
-    let is_chunked = headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("transfer-encoding")
-            && v.to_ascii_lowercase().contains("chunked")
-    });
+    let te_values: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+        .map(|(_, v)| v.trim())
+        .collect();
+    let is_chunked = if te_values.is_empty() {
+        false
+    } else if te_values.len() == 1 && te_values[0].eq_ignore_ascii_case("chunked") {
+        true
+    } else {
+        return send_error(
+            &mut client,
+            400,
+            "Bad Request",
+            "unsupported or ambiguous Transfer-Encoding header",
+        );
+    };
     if is_chunked && !content_lengths.is_empty() {
         return send_error(
             &mut client,
@@ -917,7 +995,11 @@ fn handle_broker_client<S: BrokerStream>(
     // Check for zero-exposure TLS-Upgrading Secret Gateway route:
     //   `/__vessel_tls__/<token>/<host>[:<port>][/<path>]`
     // (accepted in both origin-form and absolute-form if client routes via HTTP_PROXY).
-    if let Some(tls_route) = parse_tls_gateway_target(target) {
+    if let Some(tls_res) = parse_tls_gateway_target(target) {
+        let tls_route = match tls_res {
+            Ok(r) => r,
+            Err(msg) => return send_error(&mut client, 400, "Bad Request", msg),
+        };
         let policy_owned: NetworkPolicy;
         let policy: &NetworkPolicy = if let Some(p) = fixed_policy {
             p
@@ -1079,7 +1161,10 @@ fn handle_broker_client<S: BrokerStream>(
     };
 
     if method.eq_ignore_ascii_case("CONNECT") {
-        let (host, port) = split_host_port(target, 443);
+        let (host, port) = match split_host_port(target, 443) {
+            Ok(hp) => hp,
+            Err(msg) => return send_error(&mut client, 400, "Bad Request", msg),
+        };
         if !is_host_allowed(policy, &host) {
             return send_error(
                 &mut client,
@@ -1097,8 +1182,11 @@ fn handle_broker_client<S: BrokerStream>(
             Ok(s) => s,
             Err(e) => return send_error(&mut client, 502, "Bad Gateway", &e.to_string()),
         };
-        let _ = upstream.set_read_timeout(Some(Duration::from_secs(60)));
-        let _ = upstream.set_write_timeout(Some(Duration::from_secs(60)));
+        let _ = upstream.set_read_timeout(Some(Duration::from_secs(120)));
+        let _ = upstream.set_write_timeout(Some(Duration::from_secs(120)));
+        // Raise client tunnel timeout from the 35 s header deadline so long-lived streaming
+        // responses (e.g. LLM SSE over CONNECT) do not prematurely half-close while client is quiet!
+        client.set_tunnel_timeouts(Some(Duration::from_secs(120)));
         client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
         client.flush()?;
 
@@ -1114,16 +1202,30 @@ fn handle_broker_client<S: BrokerStream>(
         return Ok(());
     }
 
-    // Plain HTTP forward proxy with canonical authority verification, anti-SSRF, & scoped secret injection
-    let (host, port, path) = parse_http_url(target, &headers);
+    // Plain HTTP forward proxy with canonical authority verification, anti-SSRF, & loopback-only secret injection
+    let (host, port, path) = match parse_http_url(target, &headers) {
+        Ok(v) => v,
+        Err(msg) => return send_error(&mut client, 400, "Bad Request", msg),
+    };
     if host.is_empty() {
         return send_error(&mut client, 400, "Bad Request", "missing target host");
     }
 
-    // Verify Host header matches URI authority (anti-smuggling / authority confusion!)
-    if let Some((_, hdr_host)) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")) {
-        let (hh, _) = split_host_port(hdr_host, port);
-        if !hh.eq_ignore_ascii_case(&host) {
+    // Reject duplicate Host headers and verify Host (host + port) matches URI authority!
+    let host_headers: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    if host_headers.len() > 1 {
+        return send_error(&mut client, 400, "Bad Request", "duplicate Host headers");
+    }
+    if let Some(&hdr_host) = host_headers.first() {
+        let (hh, hp) = match split_host_port(hdr_host, port) {
+            Ok(hp) => hp,
+            Err(msg) => return send_error(&mut client, 400, "Bad Request", msg),
+        };
+        if !hh.eq_ignore_ascii_case(&host) || hp != port {
             return send_error(
                 &mut client,
                 400,
@@ -1158,19 +1260,36 @@ fn handle_broker_client<S: BrokerStream>(
         Ok(s) => s,
         Err(e) => return send_error(&mut client, 502, "Bad Gateway", &e.to_string()),
     };
+    let _ = upstream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = upstream.set_write_timeout(Some(Duration::from_secs(60)));
 
-    let mut out = format!("{method} {path} {version}\r\n");
+    // Security: NEVER inject real secrets over unencrypted plaintext HTTP to external hosts!
+    // External API credentials MUST use the verified TLS 1.3 gateway (`$VESSEL_HTTPS_GATEWAY`).
+    // Plaintext injection is permitted ONLY for explicit local loopback test targets (`allow_private_ips`).
+    let allow_plain_http_secret = policy.allow_private_ips && pinned_addr.ip().is_loopback();
+
+    let canonical_host = if port == 80 {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut out = format!("{method} {path} {version}\r\nHost: {canonical_host}\r\n");
     let safe_path = is_safe_canonical_path(&path);
     for (k, v) in &headers {
-        // Never leak internal proxy credentials upstream!
-        if k.eq_ignore_ascii_case("proxy-connection")
+        // Never leak internal proxy credentials or conflicting raw Host headers upstream!
+        if k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("proxy-connection")
             || k.eq_ignore_ascii_case("proxy-authorization")
             || (is_chunked && k.eq_ignore_ascii_case("transfer-encoding"))
             || (is_chunked && k.eq_ignore_ascii_case("content-length"))
         {
             continue;
         }
-        let val = apply_secret_rules(policy, k, v, &host, method, &path, safe_path);
+        let val = if allow_plain_http_secret {
+            apply_secret_rules(policy, k, v, &host, method, &path, safe_path)
+        } else {
+            v.clone()
+        };
         out.push_str(&format!("{k}: {val}\r\n"));
     }
     if is_chunked {
@@ -1224,7 +1343,9 @@ fn parse_bus_target(target: &str) -> Option<Result<BusRoute, &'static str>> {
     };
     let channel = channel_raw.trim_matches('/');
     if channel.is_empty()
+        || channel.len() > 128
         || channel.contains("..")
+        || channel.contains('\\')
         || channel.contains('\0')
         || channel.contains('#')
         || channel.chars().any(char::is_whitespace)
@@ -1268,7 +1389,7 @@ struct TlsGatewayRoute {
     path: String,
 }
 
-fn parse_tls_gateway_target(target: &str) -> Option<TlsGatewayRoute> {
+fn parse_tls_gateway_target(target: &str) -> Option<Result<TlsGatewayRoute, &'static str>> {
     let raw_path = if target.starts_with(TLS_GATEWAY_PREFIX) {
         target
     } else if let Some(rest) = target.strip_prefix("http://") {
@@ -1282,25 +1403,38 @@ fn parse_tls_gateway_target(target: &str) -> Option<TlsGatewayRoute> {
         return None;
     };
 
-    let after = raw_path.strip_prefix(TLS_GATEWAY_PREFIX)?;
-    let (token, rest) = after.split_once('/')?;
-    if token.is_empty() || rest.is_empty() {
-        return None;
+    let Some(after) = raw_path.strip_prefix(TLS_GATEWAY_PREFIX) else {
+        return Some(Err("malformed TLS gateway URL"));
+    };
+    let Some((token, rest)) = after.split_once('/') else {
+        return Some(Err("missing upstream host in TLS gateway URL"));
+    };
+    if token.is_empty() {
+        return Some(Err("missing token in TLS gateway URL"));
+    }
+    if rest.is_empty() || rest.starts_with('/') {
+        return Some(Err("missing upstream host in TLS gateway URL"));
     }
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
-        None => (rest, "/".to_string()),
+        None => match rest.find('?') {
+            Some(qidx) => (&rest[..qidx], format!("/{}", &rest[qidx..])),
+            None => (rest, "/".to_string()),
+        },
     };
-    let (host, port) = split_host_port(authority, 443);
+    let (host, port) = match split_host_port(authority, 443) {
+        Ok(hp) => hp,
+        Err(msg) => return Some(Err(msg)),
+    };
     if host.is_empty() {
-        return None;
+        return Some(Err("missing upstream host in TLS gateway URL"));
     }
-    Some(TlsGatewayRoute {
+    Some(Ok(TlsGatewayRoute {
         token: token.to_string(),
         host,
         port,
         path,
-    })
+    }))
 }
 
 fn apply_secret_rules(
@@ -1313,6 +1447,10 @@ fn apply_secret_rules(
     safe_path: bool,
 ) -> String {
     let mut val = header_val.to_string();
+    // RFC 9110 §9.3.8: NEVER send credentials on TRACE (reflection risk) or CONNECT
+    if method.eq_ignore_ascii_case("TRACE") || method.eq_ignore_ascii_case("CONNECT") {
+        return val;
+    }
     if is_secret_header_allowed(header_name) {
         for rule in &policy.secret_rules {
             let host_ok = rule.allowed_hosts.iter().any(|h| domain_matches(h, host));
@@ -1347,15 +1485,23 @@ fn read_request_body<R: BufRead>(
                 Ok(Some(l)) => l,
                 _ => return Err(400),
             };
-            let size_hex = line.trim().split(';').next().unwrap_or("").trim();
-            let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| 400u16)?;
+            let raw_no_eol = line.trim_end_matches(&['\r', '\n'][..]);
+            let size_part = raw_no_eol.split(';').next().unwrap_or("");
+            // RFC 9112 §7.1: chunk-size = 1*HEXDIG (forbid leading whitespace or non-hex!)
+            if size_part.is_empty()
+                || size_part.starts_with(char::is_whitespace)
+                || !size_part.trim_end().bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(400);
+            }
+            let chunk_len = usize::from_str_radix(size_part.trim_end(), 16).map_err(|_| 400u16)?;
             if chunk_len == 0 {
-                // Consume trailing headers/CRLF
+                // Consume trailing headers up to the mandatory terminating blank line
                 loop {
                     match read_line_bounded(reader, 1024) {
                         Ok(Some(l)) if l == "\r\n" || l == "\n" => break,
                         Ok(Some(_)) => continue,
-                        _ => break,
+                        _ => return Err(400),
                     }
                 }
                 break;
@@ -1366,9 +1512,12 @@ fn read_request_body<R: BufRead>(
             let start = out.len();
             out.resize(start + chunk_len, 0);
             reader.read_exact(&mut out[start..]).map_err(|_| 400u16)?;
-            // Consume CRLF after chunk payload
+            // Assert mandatory CRLF after chunk payload
             let mut crlf = [0u8; 2];
             reader.read_exact(&mut crlf).map_err(|_| 400u16)?;
+            if crlf != *b"\r\n" {
+                return Err(400);
+            }
         }
         return Ok(out);
     }
@@ -1384,41 +1533,71 @@ fn read_request_body<R: BufRead>(
     Ok(body)
 }
 
-fn split_host_port(raw: &str, default_port: u16) -> (String, u16) {
+fn split_host_port(raw: &str, default_port: u16) -> Result<(String, u16), &'static str> {
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("missing host");
+    }
     if let Some(rest) = trimmed.strip_prefix('[') {
-        if let Some((ip6, tail)) = rest.split_once(']') {
-            let port = tail
-                .strip_prefix(':')
-                .and_then(|p| p.parse::<u16>().ok())
-                .unwrap_or(default_port);
-            return (ip6.to_string(), port);
+        let Some((ip6, tail)) = rest.split_once(']') else {
+            return Err("malformed IPv6 host bracket");
+        };
+        if ip6.is_empty() {
+            return Err("empty IPv6 host");
         }
+        if tail.is_empty() {
+            return Ok((ip6.to_string(), default_port));
+        }
+        let Some(p_str) = tail.strip_prefix(':') else {
+            return Err("malformed IPv6 authority");
+        };
+        let port = parse_valid_port(p_str)?;
+        return Ok((ip6.to_string(), port));
     }
-    if let Some((h, p)) = trimmed.rsplit_once(':')
-        && let Ok(port) = p.parse::<u16>()
-    {
-        return (h.to_string(), port);
+    if let Some((h, p_str)) = trimmed.rsplit_once(':') {
+        if h.is_empty() {
+            return Err("missing host before port");
+        }
+        // Reject unbracketed IPv6 or malformed port strings cleanly
+        if h.contains(':') {
+            return Err("IPv6 literals must be enclosed in brackets");
+        }
+        let port = parse_valid_port(p_str)?;
+        return Ok((h.to_string(), port));
     }
-    (trimmed.to_string(), default_port)
+    Ok((trimmed.to_string(), default_port))
 }
 
-fn parse_http_url(target: &str, headers: &[(String, String)]) -> (String, u16, String) {
+fn parse_valid_port(p_str: &str) -> Result<u16, &'static str> {
+    if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid port");
+    }
+    let port = p_str.parse::<u16>().map_err(|_| "port out of range")?;
+    if port == 0 {
+        return Err("port 0 is not allowed");
+    }
+    Ok(port)
+}
+
+fn parse_http_url(
+    target: &str,
+    headers: &[(String, String)],
+) -> Result<(String, u16, String), &'static str> {
     if let Some(rest) = target.strip_prefix("http://") {
         let (authority, path) = match rest.find('/') {
             Some(idx) => (&rest[..idx], rest[idx..].to_string()),
             None => (rest, "/".to_string()),
         };
-        let (host, port) = split_host_port(authority, 80);
-        return (host, port, path);
+        let (host, port) = split_host_port(authority, 80)?;
+        return Ok((host, port, path));
     }
     let host_hdr = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("host"))
         .map(|(_, v)| v.as_str())
         .unwrap_or("");
-    let (host, port) = split_host_port(host_hdr, 80);
-    (host, port, target.to_string())
+    let (host, port) = split_host_port(host_hdr, 80)?;
+    Ok((host, port, target.to_string()))
 }
 
 #[cfg(test)]
@@ -1567,9 +1746,105 @@ mod tests {
             lease.proxy_port(),
             lease.token()
         ))
-        .expect("absolute TLS gateway route parses");
+        .expect("absolute TLS gateway route parses")
+        .expect("valid TLS gateway route");
         assert_eq!(parsed.host, "api.openai.com");
         assert_eq!(parsed.port, 443);
         assert_eq!(parsed.path, "/v1/chat");
+    }
+
+    #[test]
+    fn broker_rejects_truncated_headers_bad_ports_and_malformed_framing() {
+        let broker = EgressBroker::start().unwrap();
+        let pol = SandboxPolicy::strict()
+            .allow_domain("api.openai.com")
+            .allow_bus_channel("room");
+        let lease = broker.register(pol.network);
+
+        // 1. Truncated headers (EOF without \r\n\r\n) must return 400 and NOT publish!
+        {
+            let mut s = TcpStream::connect(broker.addr()).unwrap();
+            let req = format!(
+                "POST /__vessel_bus__/{}/room HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Partial: cut",
+                lease.token()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 400"), "truncated headers must be 400: {resp}");
+            assert!(broker.bus().recv("room", 0, 0).is_empty(), "truncated POST must NOT publish");
+        }
+
+        // 2. Out-of-range port & port 0 on TLS gateway must return 400!
+        for bad in [
+            format!("GET /__vessel_tls__/{}/api.openai.com:99999/v1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", lease.token()),
+            format!("GET /__vessel_tls__/{}/api.openai.com:0/v1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", lease.token()),
+            format!("GET /__vessel_tls__/{}/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", lease.token()),
+            format!("POST /__vessel_bus__/{}/room HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: +2\r\n\r\nhi", lease.token()),
+            format!("POST /__vessel_bus__/{}/room HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n", lease.token()),
+        ] {
+            let mut s = TcpStream::connect(broker.addr()).unwrap();
+            s.write_all(bad.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 400"), "expected 400 for {bad:?}, got: {resp}");
+        }
+
+        // 3. Duplicate Host, mismatched Host port, multi-coding TE, and truncated chunk trailer -> 400
+        fn b64_encode(input: &str) -> String {
+            const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in input.as_bytes().chunks(3) {
+                let (b0, b1, b2) = (chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0));
+                out.push(T[(b0 >> 2) as usize] as char);
+                out.push(T[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+                out.push(if chunk.len() > 1 { T[(((b1 & 0xf) << 2) | (b2 >> 6)) as usize] as char } else { '=' });
+                out.push(if chunk.len() > 2 { T[(b2 & 0x3f) as usize] as char } else { '=' });
+            }
+            out
+        }
+        let auth = b64_encode(&format!("vessel:{}", lease.token()));
+        for bad in [
+            format!(
+                "GET http://api.openai.com/v1 HTTP/1.1\r\nHost: api.openai.com\r\nHost: evil.com\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+            ),
+            format!(
+                "GET http://api.openai.com:80/v1 HTTP/1.1\r\nHost: api.openai.com:8080\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+            ),
+            format!(
+                "POST /__vessel_bus__/{}/room HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+                lease.token()
+            ),
+            format!(
+                "POST /__vessel_bus__/{}/room HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: cut",
+                lease.token()
+            ),
+        ] {
+            let mut s = TcpStream::connect(broker.addr()).unwrap();
+            s.write_all(bad.as_bytes()).unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 400"), "expected 400 for {bad:?}, got: {resp}");
+        }
+
+        // 4. TRACE never injects secrets, and IPv6 6to4 / Teredo / IPv4-compatible are blocked!
+        let rule_pol = SandboxPolicy::strict()
+            .inject_secret("API_KEY", "DUMMY", "REAL_SECRET", vec!["api.openai.com".into()]);
+        assert_eq!(
+            apply_secret_rules(&rule_pol.network, "Authorization", "Bearer DUMMY", "api.openai.com", "TRACE", "/v1", true),
+            "Bearer DUMMY"
+        );
+        assert!(is_forbidden_ip("2002:7f00:0001::1".parse().unwrap()));
+        assert!(is_forbidden_ip("2001:0::1".parse().unwrap()));
+        assert!(is_forbidden_ip("::127.0.0.1".parse().unwrap()));
+
+        // 5. MessageBus enforces MAX_BUS_BODY_BYTES directly & evicts oldest channel past MAX_BUS_CHANNELS
+        let bus = MessageBus::default();
+        assert!(bus.publish("c", "a".into(), "x".repeat(MAX_BUS_BODY_BYTES + 1)).is_err());
+        for i in 0..(MAX_BUS_CHANNELS + 5) {
+            assert!(bus.publish(&format!("ch-{i}"), "a".into(), "ok".into()).is_ok());
+        }
     }
 }

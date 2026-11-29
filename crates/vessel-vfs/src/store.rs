@@ -36,7 +36,7 @@ impl BlobHash {
     }
 
     pub fn from_hex(hex: &str) -> Option<Self> {
-        if hex.len() != 64 {
+        if hex.len() != 64 || !hex.is_ascii() {
             return None;
         }
         let mut out = [0u8; 32];
@@ -79,17 +79,55 @@ impl BlobStore {
 
     /// Create a bounded-RAM CAS backed by an optional on-disk spill directory.
     pub fn with_limits(max_ram_bytes: usize, spill_dir: Option<PathBuf>) -> Self {
+        let mut existing_disk_blobs = 0usize;
         if let Some(ref d) = spill_dir {
             let _ = fs::create_dir_all(d);
+            if let Ok(buckets) = fs::read_dir(d) {
+                for b in buckets.flatten() {
+                    let bname = b.file_name();
+                    let bstr = bname.to_string_lossy();
+                    if bstr.len() == 2
+                        && bstr.is_ascii()
+                        && b.path().is_dir()
+                        && let Ok(files) = fs::read_dir(b.path())
+                    {
+                        for f in files.flatten() {
+                            let fname = f.file_name();
+                            let fstr = fname.to_string_lossy();
+                            if fstr.len() == 62
+                                && fstr.is_ascii()
+                                && BlobHash::from_hex(&format!("{bstr}{fstr}")).is_some()
+                            {
+                                existing_disk_blobs += 1;
+                            }
+                        }
+                    }
+                }
+            }
         }
         Self {
             shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
             spill_dir,
             max_ram_bytes: max_ram_bytes.max(1024 * 1024),
             ram_bytes: AtomicUsize::new(0),
-            disk_blobs: AtomicUsize::new(0),
+            disk_blobs: AtomicUsize::new(existing_disk_blobs),
             clock: AtomicU64::new(1),
             gc_lock: Mutex::new(()),
+        }
+    }
+
+    fn dec_disk_blobs(&self) {
+        let mut cur = self.disk_blobs.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.disk_blobs.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
         }
     }
 
@@ -147,10 +185,17 @@ impl BlobStore {
         {
             return Some(Arc::clone(&entry.data));
         }
-        // Fallback: reload from disk spill if evicted from RAM cache
+        // Fallback: reload from disk spill if evicted from RAM cache, verifying SHA-256 integrity!
         if let Some(p) = self.spill_path(hash)
             && let Ok(bytes) = fs::read(&p)
         {
+            if BlobHash::of(&bytes) != *hash {
+                // Corrupted or tampered spill file: remove and refuse to return wrong bytes!
+                if fs::remove_file(&p).is_ok() {
+                    self.dec_disk_blobs();
+                }
+                return None;
+            }
             let len = bytes.len();
             let arc: Arc<[u8]> = Arc::from(bytes);
             if self.ram_bytes.load(Ordering::Relaxed).saturating_add(len) <= self.max_ram_bytes
@@ -217,8 +262,13 @@ impl BlobStore {
                 let Some(p) = self.spill_path(&h) else {
                     continue;
                 };
-                // Atomic spill-before-evict: NEVER drop the only RAM copy unless disk publication succeeds!
-                let published = if p.exists() {
+                // Atomic spill-before-evict: ALWAYS verify or atomically republish before evicting RAM!
+                let existed = p.exists();
+                let verified_existing = existed
+                    && fs::read(&p)
+                        .map(|b| BlobHash::of(&b) == h)
+                        .unwrap_or(false);
+                let published = if verified_existing {
                     true
                 } else {
                     if let Some(parent) = p.parent() {
@@ -230,7 +280,9 @@ impl BlobStore {
                     ));
                     match fs::write(&tmp, &blob_data).and_then(|()| fs::rename(&tmp, &p)) {
                         Ok(()) => {
-                            self.disk_blobs.fetch_add(1, Ordering::Relaxed);
+                            if !existed {
+                                self.disk_blobs.fetch_add(1, Ordering::Relaxed);
+                            }
                             true
                         }
                         Err(_) => {
@@ -286,7 +338,7 @@ impl BlobStore {
                         && p.exists()
                         && fs::remove_file(&p).is_ok()
                     {
-                        self.disk_blobs.fetch_sub(1, Ordering::Relaxed);
+                        self.dec_disk_blobs();
                     }
                 }
             }

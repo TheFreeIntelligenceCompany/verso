@@ -85,26 +85,47 @@ impl PristineWorker {
         // `VESSEL_WORKER_READY`. Omitting `pre_exec` here lets Rust use `posix_spawn`/`vfork`,
         // avoiding O(parent_RSS) page-table copies when 100k-500k+ sandboxes are live!
         let mut child = cmd.spawn()?;
-        let mut stdin = child.stdin.take().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "worker stdin missing")
-        })?;
-        stdin.write_all(policy_json.as_bytes())?;
-        stdin.write_all(b"\n")?;
-        stdin.flush()?;
-        let stdout_raw = child.stdout.take().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "worker stdout missing")
-        })?;
-        let mut stdout = BufReader::new(stdout_raw);
+        let handshake = (|| -> std::io::Result<(ChildStdin, BufReader<ChildStdout>)> {
+            let mut stdin = child.stdin.take().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "worker stdin missing")
+            })?;
+            stdin.write_all(policy_json.as_bytes())?;
+            stdin.write_all(b"\n")?;
+            stdin.flush()?;
+            let stdout_raw = child.stdout.take().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "worker stdout missing")
+            })?;
+            let mut stdout = BufReader::new(stdout_raw);
 
-        let mut ready_line = String::new();
-        stdout.read_line(&mut ready_line)?;
-        if ready_line.trim() != "VESSEL_WORKER_READY" {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(std::io::Error::other(format!(
-                "vessel-worker failed confinement handshake: '{ready_line}'"
-            )));
-        }
+            let mut ready_line = String::new();
+            stdout.read_line(&mut ready_line)?;
+            if ready_line.trim() != "VESSEL_WORKER_READY" {
+                return Err(std::io::Error::other(format!(
+                    "vessel-worker failed confinement handshake: '{ready_line}'"
+                )));
+            }
+            Ok((stdin, stdout))
+        })();
+
+        let (stdin, stdout) = match handshake {
+            Ok(pair) => pair,
+            Err(e) => {
+                #[cfg(unix)]
+                {
+                    let pid = child.id() as libc::pid_t;
+                    if pid > 0 {
+                        unsafe {
+                            let _ = libc::killpg(pid, libc::SIGKILL);
+                            let _ = libc::kill(pid, libc::SIGKILL);
+                        }
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = vessel_vfs::safe_fs::safe_remove_tree_nofollow(&root_dir);
+                return Err(e);
+            }
+        };
 
         Ok(Self {
             slot_id,
@@ -119,22 +140,67 @@ impl PristineWorker {
         })
     }
 
-    /// Execute a single command inside this pristine confined worker.
+    /// Execute a single command inside this pristine confined worker with a host-side
+    /// watchdog so a hostile child cannot hang the runtime (e.g. `kill -STOP $PPID`).
     pub fn exec_once(&mut self, req: &WorkerExecRequest) -> std::io::Result<ExecOutput> {
-        let line = serde_json::to_string(req)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        self.stdin.write_all(line.as_bytes())?;
-        self.stdin.write_all(b"\n")?;
-        self.stdin.flush()?;
+        let worker_pid = self.child.id();
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let timed_out_host = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done_flag);
+        let to_bg = Arc::clone(&timed_out_host);
+        let host_deadline =
+            std::time::Duration::from_millis(req.timeout_ms.saturating_add(3_000));
+        let watchdog = thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while !done_bg.load(Ordering::Acquire) {
+                if start.elapsed() >= host_deadline {
+                    to_bg.store(true, Ordering::Release);
+                    #[cfg(unix)]
+                    if worker_pid > 0 {
+                        unsafe {
+                            let _ = libc::killpg(worker_pid as libc::pid_t, libc::SIGKILL);
+                            let _ = libc::kill(worker_pid as libc::pid_t, libc::SIGKILL);
+                        }
+                    }
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(25));
+            }
+        });
 
-        let mut resp_line = String::new();
-        let n = self.stdout.read_line(&mut resp_line)?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "pristine worker exited unexpectedly",
-            ));
+        let io_res = (|| -> std::io::Result<String> {
+            let line = serde_json::to_string(req)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            self.stdin.write_all(line.as_bytes())?;
+            self.stdin.write_all(b"\n")?;
+            self.stdin.flush()?;
+
+            let mut resp_line = String::new();
+            let n = self.stdout.read_line(&mut resp_line)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "pristine worker exited unexpectedly",
+                ));
+            }
+            Ok(resp_line)
+        })();
+
+        done_flag.store(true, Ordering::Release);
+        let _ = watchdog.join();
+
+        if timed_out_host.load(Ordering::Acquire) {
+            return Ok(ExecOutput {
+                exit_code: 124,
+                timed_out: true,
+                stdout: Vec::new(),
+                stderr: b"vessel host watchdog killed stalled worker\n".to_vec(),
+                duration_us: req.timeout_ms.saturating_mul(1000),
+                truncated: false,
+            });
         }
+
+        let resp_line = io_res?;
         let resp: WorkerExecResponse = serde_json::from_str(&resp_line)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         if let Some(err) = resp.error {
@@ -304,7 +370,7 @@ impl Drop for PristineWorker {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.root_dir);
+        let _ = vessel_vfs::safe_fs::safe_remove_tree_nofollow(&self.root_dir);
     }
 }
 
@@ -514,8 +580,12 @@ fn replenish_loop(inner: Arc<PoolInner>) {
 
 impl Drop for WarmWorkerPool {
     fn drop(&mut self) {
-        self.inner.stop.store(true, Ordering::Relaxed);
-        self.inner.refill_cvar.notify_all();
+        // Hold `refill_lock` while setting `stop` + notifying so no replenisher can miss the wakeup!
+        {
+            let _guard = self.inner.refill_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.inner.stop.store(true, Ordering::Release);
+            self.inner.refill_cvar.notify_all();
+        }
         if let Ok(mut threads) = self.replenishers.lock() {
             for h in threads.drain(..) {
                 let _ = h.join();
@@ -524,6 +594,6 @@ impl Drop for WarmWorkerPool {
         if let Ok(mut q) = self.inner.ready.lock() {
             q.clear();
         }
-        let _ = fs::remove_dir_all(&self.inner.pool_root);
+        let _ = vessel_vfs::safe_fs::safe_remove_tree_nofollow(&self.inner.pool_root);
     }
 }

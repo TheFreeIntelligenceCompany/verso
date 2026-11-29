@@ -82,6 +82,9 @@ pub enum OverlayEntry {
     Dir {
         mode: u32,
         mtime_secs: u64,
+        /// When `true`, masks all base-layer descendants beneath this directory
+        /// (e.g., after `rm -rf d && mkdir d` or replacing a base file with a dir).
+        opaque: bool,
     },
     Symlink {
         target: String,
@@ -139,17 +142,17 @@ fn now_secs() -> u64 {
 }
 
 /// Normalize a virtual path to canonical relative form (`""` for root, `"src/main.rs"`).
-/// Rejects any path attempting to escape the sandbox root via `..` or NUL bytes.
+/// Preserves significant leading/trailing spaces in POSIX filenames while rejecting
+/// any path attempting to escape the sandbox root via `..` or NUL bytes.
 pub fn normalize_vpath(raw: &str) -> VfsResult<String> {
     if raw.contains('\0') {
         return Err(VfsError::InvalidPath(raw.to_string()));
     }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "/" || trimmed == "." {
+    if raw.is_empty() || raw == "/" || raw == "." {
         return Ok(String::new());
     }
     let mut parts: Vec<&str> = Vec::new();
-    for comp in Path::new(trimmed).components() {
+    for comp in Path::new(raw).components() {
         match comp {
             Component::RootDir | Component::CurDir => {}
             Component::Normal(os) => {
@@ -193,6 +196,7 @@ fn parent_vpath(norm: &str) -> Option<&str> {
 pub struct VirtualFs {
     base_host_dir: Option<PathBuf>,
     skip_dirs: Arc<BTreeSet<String>>,
+    deny_paths: Arc<Vec<PathBuf>>,
     store: Arc<BlobStore>,
     overlay: PersistentMap<String, OverlayEntry>,
     /// Persistent directory -> (child_name -> is_present) index for O(dir_entries) `list_dir`.
@@ -209,6 +213,7 @@ impl VirtualFs {
         Self {
             base_host_dir: None,
             skip_dirs: Arc::new(BTreeSet::new()),
+            deny_paths: Arc::new(Vec::new()),
             store,
             overlay: PersistentMap::new(),
             dir_children: PersistentMap::new(),
@@ -234,6 +239,7 @@ impl VirtualFs {
         Ok(Self {
             base_host_dir: Some(canonical),
             skip_dirs: Arc::new(skip_dirs.into_iter().collect()),
+            deny_paths: Arc::new(Vec::new()),
             store,
             overlay: PersistentMap::new(),
             dir_children: PersistentMap::new(),
@@ -246,6 +252,25 @@ impl VirtualFs {
     pub fn set_security_flags(&mut self, allow_deferred_exec: bool, reject_symlink_writes: bool) {
         self.allow_deferred_exec_paths = allow_deferred_exec;
         self.reject_symlink_writes = reject_symlink_writes;
+    }
+
+    /// Enforce host-level `deny_paths` (e.g. `~/.ssh`, `~/.aws`) on the read-only VFS base layer
+    /// so mounting `--dir ~` can NEVER expose denied sensitive host directories!
+    pub fn set_deny_paths(&mut self, paths: Vec<PathBuf>) {
+        let mut expanded = Vec::with_capacity(paths.len() * 2);
+        for p in paths {
+            if let Ok(canon) = fs::canonicalize(&p)
+                && canon != p
+            {
+                expanded.push(canon);
+            }
+            expanded.push(p);
+        }
+        self.deny_paths = Arc::new(expanded);
+    }
+
+    pub fn deny_paths(&self) -> &[PathBuf] {
+        &self.deny_paths
     }
 
     pub fn base_host_dir(&self) -> Option<&Path> {
@@ -352,14 +377,24 @@ impl VirtualFs {
         }
     }
 
-    fn is_ancestor_whiteout(&self, norm: &str) -> bool {
+    /// Returns `true` if any strict ancestor of `norm` masks base-layer entries
+    /// (whiteout, opaque recreated directory, or replaced by a non-directory file/symlink).
+    fn is_masked_in_base(&self, norm: &str) -> bool {
         let mut cur = norm;
         while let Some(p) = parent_vpath(cur) {
-            if matches!(self.overlay.get(p), Some(OverlayEntry::Whiteout)) {
-                return true;
-            }
             if p.is_empty() {
                 break;
+            }
+            if matches!(
+                self.overlay.get(p),
+                Some(
+                    OverlayEntry::Whiteout
+                        | OverlayEntry::Dir { opaque: true, .. }
+                        | OverlayEntry::File { .. }
+                        | OverlayEntry::Symlink { .. }
+                )
+            ) {
+                return true;
             }
             cur = p;
         }
@@ -382,6 +417,89 @@ impl VirtualFs {
         norm.split('/').any(|seg| self.skip_dirs.contains(seg))
     }
 
+    /// Returns `true` if `norm` resolves inside any host `deny_paths` entry (e.g. `~/.ssh`).
+    fn is_denied_base_path(&self, norm: &str) -> bool {
+        if self.deny_paths.is_empty() {
+            return false;
+        }
+        let Some(hp) = self.host_path_for(norm) else {
+            return false;
+        };
+        self.deny_paths.iter().any(|deny| hp.starts_with(deny))
+    }
+
+    /// On case-insensitive host filesystems (macOS APFS), verify that `base.join(norm)`
+    /// matches `norm` with **exact case** so `VirtualFs` remains strictly POSIX case-sensitive
+    /// (preventing `mv mydir MYDIR` from falsely seeing `MYDIR` as an existing directory!).
+    fn base_exact_case_matches(&self, norm: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::{CStr, CString};
+            use std::os::unix::ffi::OsStrExt;
+
+            if norm.is_empty() {
+                return true;
+            }
+            let Some(ref base) = self.base_host_dir else {
+                return false;
+            };
+            let hp = base.join(norm);
+            let Ok(cpath) = CString::new(hp.as_os_str().as_bytes()) else {
+                return false;
+            };
+            let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_SYMLINK | libc::O_CLOEXEC) };
+            if fd < 0 {
+                return false;
+            }
+            let mut buf = [0u8; libc::PATH_MAX as usize];
+            let rc = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) };
+            unsafe { libc::close(fd) };
+            if rc < 0 {
+                return false;
+            }
+            let Ok(real_cstr) = CStr::from_bytes_until_nul(&buf) else {
+                return false;
+            };
+            let real_bytes = real_cstr.to_bytes();
+            let base_bytes = base.as_os_str().as_bytes();
+            let rest = match real_bytes.strip_prefix(base_bytes) {
+                Some(r) => r.strip_prefix(b"/").unwrap_or(r),
+                None => return false,
+            };
+            rest == norm.as_bytes()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = norm;
+            true
+        }
+    }
+
+    /// Returns `true` if ANY strict ancestor of `norm` in the host base directory is a symlink,
+    /// preventing base `metadata`/`read_dir` from traversing outside the workspace via symlinks!
+    fn base_has_intermediate_symlink(&self, norm: &str) -> bool {
+        let Some(ref base) = self.base_host_dir else {
+            return false;
+        };
+        if norm.is_empty() {
+            return false;
+        }
+        let parts: Vec<&str> = norm.split('/').collect();
+        if parts.len() <= 1 {
+            return false;
+        }
+        let mut cur = base.clone();
+        for seg in &parts[..parts.len() - 1] {
+            cur.push(seg);
+            if let Ok(m) = fs::symlink_metadata(&cur)
+                && m.file_type().is_symlink()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn ensure_parents(&mut self, norm: &str) -> VfsResult<()> {
         let parts: Vec<&str> = norm.split('/').collect();
         if parts.len() <= 1 {
@@ -398,11 +516,17 @@ impl VirtualFs {
                 Ok(meta) if meta.file_type == FileType::Directory => {}
                 Ok(_) => return Err(VfsError::NotADirectory(prefix)),
                 Err(VfsError::NotFound(_)) => {
+                    let was_whiteout = matches!(
+                        self.overlay.get(&prefix),
+                        Some(OverlayEntry::Whiteout)
+                    );
+                    let opaque = was_whiteout || self.is_masked_in_base(&prefix);
                     self.record_overlay(
                         prefix.clone(),
                         OverlayEntry::Dir {
                             mode: 0o755,
                             mtime_secs: now,
+                            opaque,
                         },
                     );
                 }
@@ -436,7 +560,7 @@ impl VirtualFs {
                     mode: *mode,
                     mtime_secs: *mtime_secs,
                 }),
-                OverlayEntry::Dir { mode, mtime_secs } => Ok(VfsMetadata {
+                OverlayEntry::Dir { mode, mtime_secs, .. } => Ok(VfsMetadata {
                     file_type: FileType::Directory,
                     size: 0,
                     mode: *mode,
@@ -451,10 +575,15 @@ impl VirtualFs {
                 OverlayEntry::Whiteout => Err(VfsError::NotFound(norm)),
             };
         }
-        if self.is_ancestor_whiteout(&norm) || self.is_skipped_base_path(&norm) {
+        if self.is_masked_in_base(&norm)
+            || self.is_skipped_base_path(&norm)
+            || self.is_denied_base_path(&norm)
+            || self.base_has_intermediate_symlink(&norm)
+        {
             return Err(VfsError::NotFound(norm));
         }
         if let Some(hp) = self.host_path_for(&norm)
+            && self.base_exact_case_matches(&norm)
             && let Ok(meta) = fs::symlink_metadata(&hp)
         {
             let ft = if meta.file_type().is_symlink() {
@@ -512,14 +641,32 @@ impl VirtualFs {
                     .get(hash)
                     .ok_or_else(|| VfsError::NotFound(norm)),
                 OverlayEntry::Dir { .. } => Err(VfsError::IsADirectory(norm)),
-                OverlayEntry::Symlink { target, .. } => self.read_bytes_depth(target, depth + 1),
+                OverlayEntry::Symlink { target, .. } => {
+                    let resolved = if target.starts_with('/') {
+                        target.clone()
+                    } else if let Some(parent) = parent_vpath(&norm)
+                        && !parent.is_empty()
+                    {
+                        format!("{parent}/{target}")
+                    } else {
+                        target.clone()
+                    };
+                    self.read_bytes_depth(&resolved, depth + 1)
+                }
                 OverlayEntry::Whiteout => Err(VfsError::NotFound(norm)),
             };
         }
-        if self.is_ancestor_whiteout(&norm) || self.is_skipped_base_path(&norm) {
+        if self.is_masked_in_base(&norm)
+            || self.is_skipped_base_path(&norm)
+            || self.is_denied_base_path(&norm)
+            || self.base_has_intermediate_symlink(&norm)
+        {
             return Err(VfsError::NotFound(norm));
         }
         if let Some(ref base) = self.base_host_dir {
+            if !self.base_exact_case_matches(&norm) {
+                return Err(VfsError::NotFound(norm));
+            }
             let bytes = safe_fs::safe_read_file(base, &norm)?;
             return Ok(Arc::from(bytes));
         }
@@ -539,7 +686,13 @@ impl VirtualFs {
     }
 
     pub fn write_bytes(&mut self, path: &str, data: impl AsRef<[u8]>) -> VfsResult<()> {
-        self.write_bytes_with_mode(path, data, 0o644)
+        let mode = normalize_vpath(path)
+            .ok()
+            .and_then(|n| self.metadata(&n).ok())
+            .filter(|m| m.file_type == FileType::File)
+            .map(|m| m.mode)
+            .unwrap_or(0o644);
+        self.write_bytes_with_mode(path, data, mode)
     }
 
     pub fn write_bytes_with_mode(
@@ -638,11 +791,16 @@ impl VirtualFs {
                 self.write_bytes_with_mode(&norm, &bytes, new_mode)
             }
             FileType::Directory => {
+                let opaque = matches!(
+                    self.overlay.get(&norm),
+                    Some(OverlayEntry::Dir { opaque: true, .. })
+                );
                 self.record_overlay(
                     norm,
                     OverlayEntry::Dir {
                         mode: new_mode,
                         mtime_secs: now_secs(),
+                        opaque,
                     },
                 );
                 Ok(())
@@ -688,11 +846,14 @@ impl VirtualFs {
             }
             return Err(VfsError::AlreadyExists(norm));
         }
+        let was_whiteout = matches!(self.overlay.get(&norm), Some(OverlayEntry::Whiteout));
+        let opaque = was_whiteout || self.is_masked_in_base(&norm);
         self.record_overlay(
             norm,
             OverlayEntry::Dir {
                 mode: 0o755,
                 mtime_secs: now_secs(),
+                opaque,
             },
         );
         Ok(())
@@ -728,12 +889,29 @@ impl VirtualFs {
             return Ok(target.clone());
         }
         if let Some(hp) = self.host_path_for(&norm)
-            && !self.is_ancestor_whiteout(&norm)
+            && !self.is_masked_in_base(&norm)
+            && !self.is_denied_base_path(&norm)
+            && !self.base_has_intermediate_symlink(&norm)
+            && self.base_exact_case_matches(&norm)
             && let Ok(t) = fs::read_link(&hp)
         {
             return Ok(t.to_string_lossy().into_owned());
         }
         Err(VfsError::NotFound(norm))
+    }
+
+    fn check_remove_subtree_allowed(&self, dir: &str) -> VfsResult<()> {
+        if self.allow_deferred_exec_paths {
+            return Ok(());
+        }
+        let children = self.list_dir(dir)?;
+        for child in children {
+            self.check_deferred_exec_write(&child.path)?;
+            if child.file_type == FileType::Directory {
+                self.check_remove_subtree_allowed(&child.path)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn remove(&mut self, path: &str) -> VfsResult<()> {
@@ -742,8 +920,9 @@ impl VirtualFs {
             return Err(VfsError::InvalidPath("cannot remove root".into()));
         }
         self.check_deferred_exec_write(&norm)?;
-        if !self.exists(&norm) {
-            return Err(VfsError::NotFound(norm));
+        let meta = self.metadata(&norm)?;
+        if meta.file_type == FileType::Directory {
+            self.check_remove_subtree_allowed(&norm)?;
         }
 
         // Remove any overlay descendants under `norm/`
@@ -763,7 +942,7 @@ impl VirtualFs {
         let exists_in_base = self
             .base_host_dir
             .as_ref()
-            .map(|b| b.join(&norm).exists())
+            .map(|b| self.base_exact_case_matches(&norm) && fs::symlink_metadata(b.join(&norm)).is_ok())
             .unwrap_or(false);
         if exists_in_base {
             self.record_overlay(norm, OverlayEntry::Whiteout);
@@ -776,35 +955,78 @@ impl VirtualFs {
     pub fn rename(&mut self, from: &str, to: &str) -> VfsResult<()> {
         let src = normalize_vpath(from)?;
         let dst = normalize_vpath(to)?;
+        if src.is_empty() || dst.is_empty() {
+            return Err(VfsError::InvalidPath("cannot rename root".into()));
+        }
         if src == dst {
             return Ok(());
+        }
+        // Prevent infinite recursion / stack overflow (`rename("a", "a/b")`)!
+        if dst.starts_with(&format!("{src}/")) {
+            return Err(VfsError::InvalidPath(format!(
+                "cannot rename '{src}' into its own descendant '{dst}'"
+            )));
         }
         self.check_deferred_exec_write(&src)?;
         self.check_deferred_exec_write(&dst)?;
         let meta = self.metadata(&src)?;
         match meta.file_type {
             FileType::File => {
+                if let Ok(dm) = self.metadata(&dst)
+                    && dm.file_type == FileType::Directory
+                {
+                    return Err(VfsError::IsADirectory(dst));
+                }
                 let data = self.read_bytes(&src)?;
                 self.write_bytes_with_mode(&dst, &data, meta.mode)?;
                 self.remove(&src)?;
             }
             FileType::Symlink => {
+                if let Ok(dm) = self.metadata(&dst)
+                    && dm.file_type == FileType::Directory
+                {
+                    return Err(VfsError::IsADirectory(dst));
+                }
                 let target = self.readlink(&src)?;
                 self.symlink(&dst, target)?;
                 self.remove(&src)?;
             }
             FileType::Directory => {
+                if let Ok(dm) = self.metadata(&dst) {
+                    if dm.file_type != FileType::Directory {
+                        return Err(VfsError::NotADirectory(dst));
+                    }
+                    if !self.list_dir_names(&dst)?.is_empty() {
+                        return Err(VfsError::NotEmpty(dst));
+                    }
+                }
+                // Pre-check all descendant destination paths BEFORE mutating `dst`
+                // so a blocked deferred-exec rename (e.g. `mv evil .git`) leaves zero debris!
+                self.check_rename_subtree_allowed(&src, &dst)?;
                 self.mkdir_p(&dst)?;
                 let children = self.list_dir(&src)?;
                 for child in children {
-                    let child_dst = if dst.is_empty() {
-                        child.name.clone()
-                    } else {
-                        format!("{dst}/{}", child.name)
-                    };
+                    let child_dst = format!("{dst}/{}", child.name);
                     self.rename(&child.path, &child_dst)?;
                 }
                 self.remove(&src)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_rename_subtree_allowed(&self, src_dir: &str, dst_dir: &str) -> VfsResult<()> {
+        let children = self.list_dir(src_dir)?;
+        for child in children {
+            let child_dst = if dst_dir.is_empty() {
+                child.name.clone()
+            } else {
+                format!("{dst_dir}/{}", child.name)
+            };
+            self.check_deferred_exec_write(&child.path)?;
+            self.check_deferred_exec_write(&child_dst)?;
+            if child.file_type == FileType::Directory {
+                self.check_rename_subtree_allowed(&child.path, &child_dst)?;
             }
         }
         Ok(())
@@ -821,16 +1043,32 @@ impl VirtualFs {
 
         let mut names = BTreeSet::new();
 
-        if !self.is_ancestor_whiteout(&norm)
-            && !matches!(self.overlay.get(&norm), Some(OverlayEntry::Whiteout))
+        if !self.is_masked_in_base(&norm)
+            && !self.is_denied_base_path(&norm)
+            && !self.base_has_intermediate_symlink(&norm)
+            && !matches!(
+                self.overlay.get(&norm),
+                Some(OverlayEntry::Whiteout | OverlayEntry::Dir { opaque: true, .. })
+            )
             && let Some(hp) = self.host_path_for(&norm)
+            && self.base_exact_case_matches(&norm)
+            && fs::symlink_metadata(&hp)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false)
             && let Ok(rd) = fs::read_dir(&hp)
         {
             for entry in rd.flatten() {
                 if let Some(name) = entry.file_name().to_str()
                     && !self.skip_dirs.contains(name)
                 {
-                    names.insert(name.to_string());
+                    let child_rel = if norm.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{norm}/{name}")
+                    };
+                    if !self.is_denied_base_path(&child_rel) {
+                        names.insert(name.to_string());
+                    }
                 }
             }
         }
@@ -970,24 +1208,30 @@ impl VirtualFs {
 
         let mut changes = Vec::with_capacity(entries.len());
         for (path, entry) in entries {
-            let base_exists = self
+            let base_meta = self
                 .base_host_dir
                 .as_ref()
-                .map(|b| b.join(path).exists())
-                .unwrap_or(false);
+                .and_then(|b| fs::symlink_metadata(b.join(path)).ok());
+            let base_exists = base_meta.is_some();
             match entry {
                 OverlayEntry::Whiteout => {
+                    let ft = match base_meta {
+                        Some(ref m) if m.is_dir() => FileType::Directory,
+                        Some(ref m) if m.file_type().is_symlink() => FileType::Symlink,
+                        _ => FileType::File,
+                    };
                     changes.push(FileChange {
                         path: path.clone(),
                         kind: ChangeKind::Deleted,
-                        file_type: FileType::File,
+                        file_type: ft,
                         size: 0,
                     });
                 }
                 OverlayEntry::File { size, .. } => {
+                    let was_file = base_meta.as_ref().is_some_and(|m| m.is_file());
                     changes.push(FileChange {
                         path: path.clone(),
-                        kind: if base_exists {
+                        kind: if was_file {
                             ChangeKind::Modified
                         } else {
                             ChangeKind::Created
@@ -996,8 +1240,9 @@ impl VirtualFs {
                         size: *size,
                     });
                 }
-                OverlayEntry::Dir { .. } => {
-                    if !base_exists {
+                OverlayEntry::Dir { opaque, .. } => {
+                    let was_dir = base_meta.as_ref().is_some_and(|m| m.is_dir());
+                    if !was_dir || *opaque {
                         changes.push(FileChange {
                             path: path.clone(),
                             kind: ChangeKind::Created,
@@ -1028,22 +1273,57 @@ impl VirtualFs {
     /// Uses descriptor-relative `safe_fs` (`openat` + `O_NOFOLLOW`) and refuses deferred-exec
     /// paths and symlink escapes!
     pub fn commit_to_host(&self, target_dir: &Path) -> VfsResult<usize> {
-        fs::create_dir_all(target_dir)?;
         let mut entries = self.overlay.entries();
         entries.sort_by(|a, b| a.0.cmp(b.0));
 
-        let mut applied = 0usize;
-        for (rel, entry) in entries {
+        // Pre-validate policy rules and CAS blob availability BEFORE mutating `target_dir`
+        // so policy rejections never leave half-committed host state!
+        for (rel, entry) in &entries {
             self.check_deferred_exec_write(rel)?;
             match entry {
-                OverlayEntry::Whiteout => {
+                OverlayEntry::File { hash, .. } => {
+                    if self.store.get(hash).is_none() {
+                        return Err(VfsError::NotFound(format!("missing CAS blob for '{rel}'")));
+                    }
+                }
+                OverlayEntry::Symlink { target, .. } if self.reject_symlink_writes => {
+                    return Err(VfsError::SymlinkEscape(format!(
+                        "refusing to commit symlink {rel} -> {target}"
+                    )));
+                }
+                _ => {}
+            }
+        }
+
+        // Validate `target_dir` is a real directory (not a symlink!) via `safe_fs` before mutating.
+        #[cfg(unix)]
+        let _root_check = safe_fs::open_root_dir(target_dir)?;
+        #[cfg(not(unix))]
+        fs::create_dir_all(target_dir)?;
+
+        // Apply in 3 safe phases:
+        // 1) Whiteouts FIRST (fixes case-only renames like `readme.md` -> `README.md` on APFS!)
+        // 2) Directories (including `opaque` replacements, shortest-first)
+        // 3) Regular files & symlinks
+        let mut applied = 0usize;
+        for (rel, entry) in &entries {
+            if matches!(entry, OverlayEntry::Whiteout) {
+                safe_fs::safe_remove_entry(target_dir, rel)?;
+                applied += 1;
+            }
+        }
+        for (rel, entry) in &entries {
+            if let OverlayEntry::Dir { opaque, .. } = entry {
+                if *opaque {
                     safe_fs::safe_remove_entry(target_dir, rel)?;
-                    applied += 1;
                 }
-                OverlayEntry::Dir { .. } => {
-                    safe_fs::safe_mkdir_all(target_dir, rel)?;
-                    applied += 1;
-                }
+                safe_fs::safe_mkdir_all(target_dir, rel)?;
+                applied += 1;
+            }
+        }
+        for (rel, entry) in entries {
+            match entry {
+                OverlayEntry::Whiteout | OverlayEntry::Dir { .. } => {}
                 OverlayEntry::File { hash, mode, .. } => {
                     let bytes = self.store.get(hash).ok_or_else(|| {
                         VfsError::NotFound(format!("missing CAS blob for '{rel}'"))
@@ -1052,11 +1332,6 @@ impl VirtualFs {
                     applied += 1;
                 }
                 OverlayEntry::Symlink { target, .. } => {
-                    if self.reject_symlink_writes {
-                        return Err(VfsError::SymlinkEscape(format!(
-                            "refusing to commit symlink {rel} -> {target}"
-                        )));
-                    }
                     let dst = target_dir.join(rel);
                     if let Some(p) = dst.parent() {
                         fs::create_dir_all(p)?;

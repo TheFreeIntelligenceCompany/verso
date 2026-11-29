@@ -204,11 +204,17 @@ impl IsolationBackend for WindowsJobBackend {
             return Err(e);
         }
 
-        if let Some(ref input) = spec.stdin
+        let stdin_writer = if let Some(ref input) = spec.stdin
             && let Some(mut stdin_pipe) = child.stdin.take()
         {
-            let _ = stdin_pipe.write_all(input);
-        }
+            let data = input.clone();
+            Some(std::thread::spawn(move || {
+                let _ = stdin_pipe.write_all(&data);
+                drop(stdin_pipe);
+            }))
+        } else {
+            None
+        };
 
         let res = wait_with_limits(
             child,
@@ -217,6 +223,9 @@ impl IsolationBackend for WindowsJobBackend {
             spec.policy.limits.strip_ansi_output,
             started,
         );
+        if let Some(t) = stdin_writer {
+            let _ = t.join();
+        }
         // `job` drops here -> TerminateJobObject guarantees zero orphan grandchildren!
         drop(job);
         res

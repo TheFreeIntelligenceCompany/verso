@@ -184,9 +184,35 @@ fn main() {
         std::process::exit(1);
     }
 
-    for line in stdin_lock.lines() {
-        let Ok(line) = line else {
-            break;
+    let mut raw_line = Vec::with_capacity(1024);
+    loop {
+        raw_line.clear();
+        match stdin_lock.read_until(b'\n', &mut raw_line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let line = match std::str::from_utf8(&raw_line) {
+            Ok(s) => s,
+            Err(_) => {
+                let resp = WorkerExecResponse {
+                    exit_code: -1,
+                    timed_out: false,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    duration_us: 0,
+                    truncated: false,
+                    error: Some("invalid UTF-8 on worker stdin".into()),
+                };
+                if let Ok(json) = serde_json::to_string(&resp) {
+                    let _ = writeln!(out, "{json}");
+                    let _ = out.flush();
+                }
+                if one_shot {
+                    break;
+                }
+                continue;
+            }
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -250,9 +276,44 @@ fn run_request(workspace: &PathBuf, req: WorkerExecRequest) -> WorkerExecRespons
     let cwd = if req.rel_cwd.is_empty() {
         workspace.clone()
     } else {
+        if req.rel_cwd.starts_with('/') {
+            return WorkerExecResponse {
+                exit_code: -1,
+                timed_out: false,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                duration_us: started.elapsed().as_micros() as u64,
+                truncated: false,
+                error: Some(format!(
+                    "invalid rel_cwd '{}': must be relative to workspace",
+                    req.rel_cwd
+                )),
+            };
+        }
         match vessel_vfs::normalize_vpath(&req.rel_cwd) {
             Ok(norm) if norm.is_empty() => workspace.clone(),
-            Ok(norm) => workspace.join(norm),
+            Ok(norm) => {
+                let cand = workspace.join(norm);
+                // Reject workspace symlinks pointing outside `workspace`!
+                if let (Ok(canon_ws), Ok(canon_cand)) =
+                    (std::fs::canonicalize(workspace), std::fs::canonicalize(&cand))
+                    && !canon_cand.starts_with(&canon_ws)
+                {
+                    return WorkerExecResponse {
+                        exit_code: -1,
+                        timed_out: false,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        duration_us: started.elapsed().as_micros() as u64,
+                        truncated: false,
+                        error: Some(format!(
+                            "invalid rel_cwd '{}': resolves outside workspace",
+                            req.rel_cwd
+                        )),
+                    };
+                }
+                cand
+            }
             Err(e) => {
                 return WorkerExecResponse {
                     exit_code: -1,
@@ -283,8 +344,9 @@ fn run_request(workspace: &PathBuf, req: WorkerExecRequest) -> WorkerExecRespons
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        let max_fd = compute_max_fd_to_scan();
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 // Keep child in worker's own process group so host `killpg(worker_pid, SIGKILL)`
                 // reaps BOTH worker AND every descendant atomically! On Linux, also bind
                 // PR_SET_PDEATHSIG(SIGKILL) so even `kill -9 $PPID` kills the child instantly.
@@ -292,7 +354,7 @@ fn run_request(workspace: &PathBuf, req: WorkerExecRequest) -> WorkerExecRespons
                 {
                     let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 }
-                for fd in 3..4096 {
+                for fd in 3..=max_fd {
                     let flags = libc::fcntl(fd, libc::F_GETFD);
                     if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
                         let _ = libc::close(fd);
@@ -318,19 +380,30 @@ fn run_request(workspace: &PathBuf, req: WorkerExecRequest) -> WorkerExecRespons
         }
     };
 
-    if let Some(ref input) = req.stdin
+    let stdin_writer = if let Some(ref input) = req.stdin
         && let Some(mut pipe) = child.stdin.take()
     {
-        let _ = pipe.write_all(input);
-    }
+        let data = input.clone();
+        Some(std::thread::spawn(move || {
+            let _ = pipe.write_all(&data);
+            drop(pipe);
+        }))
+    } else {
+        None
+    };
 
-    match wait_with_limits(
+    let res = wait_with_limits(
         child,
         Duration::from_millis(req.timeout_ms),
         req.max_output_bytes,
         req.strip_ansi,
         started,
-    ) {
+    );
+    if let Some(t) = stdin_writer {
+        let _ = t.join();
+    }
+
+    match res {
         Ok(o) => WorkerExecResponse {
             exit_code: o.exit_code,
             timed_out: o.timed_out,
@@ -350,4 +423,31 @@ fn run_request(workspace: &PathBuf, req: WorkerExecRequest) -> WorkerExecRespons
             error: Some(e.to_string()),
         },
     }
+}
+
+#[cfg(unix)]
+fn compute_max_fd_to_scan() -> i32 {
+    let mut highest: i32 = 1024;
+    let fd_dir = if cfg!(target_os = "macos") {
+        "/dev/fd"
+    } else {
+        "/proc/self/fd"
+    };
+    if let Ok(entries) = std::fs::read_dir(fd_dir) {
+        for entry in entries.flatten() {
+            if let Some(s) = entry.file_name().to_str()
+                && let Ok(fd) = s.parse::<i32>()
+                && fd > highest
+            {
+                highest = fd;
+            }
+        }
+    }
+    let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
+    let rlim_cap = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0 {
+        (rlim.rlim_cur as i32).clamp(1024, 65_536)
+    } else {
+        4096
+    };
+    highest.saturating_add(256).min(rlim_cap).max(1024)
 }
