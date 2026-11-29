@@ -21,27 +21,42 @@ fn print_usage() {
 
 USAGE:
   vessel info
+  vessel profiles
   vessel run [OPTIONS] -- <COMMAND> [ARGS...]
   vessel rpc [--warm-pool <N>] [--max-concurrent <N>]
   vessel bench [OPTIONS]
 
 RUN OPTIONS:
-  --dir <PATH>            Layer sandbox CoW filesystem over host directory
-  --mode <MODE>           hybrid (default) | virtual-mount | cow
-  --allow-ro <PATH>       Grant read-only access to an extra host path (repeatable)
-  --allow-domain <HOST>   Allow outbound domain via zero-trust egress proxy (repeatable)
-  --allow-private-ips     Allow egress broker to connect to localhost/private IPs (e.g. Ollama)
-  --env <KEY=VAL>         Pass an explicit environment variable into the sandbox (repeatable)
-  --timeout <MS>          Command timeout in milliseconds (default 30000)
-  --strip-ansi            Strip ANSI/OSC terminal escape sequences from output
-  --diff                  Print structured filesystem diff after execution
-  --commit                Commit sandbox file changes back to --dir on exit code 0
+  --dir <PATH>              Layer sandbox CoW filesystem over host directory
+  --mode <MODE>             hybrid (default) | virtual-mount | cow
+  --profile <NAME>          Apply built-in toolchain/egress preset (repeatable or comma-separated):
+                            rust | node | python | dev | llm | typo
+  --secret <SPEC>           Zero-exposure secret injection (repeatable):
+                            ENV_VAR@DOMAIN[/PATH]  (reads secret from host $ENV_VAR)
+                            ENV_VAR=VAL@DOMAIN[/PATH]
+                            Sandbox only sees a placeholder; Vessel injects the real secret
+                            via HTTP proxy or $VESSEL_HTTPS_GATEWAY/<DOMAIN>/... (TLS 1.3).
+  --allow-ro <PATH>         Grant read-only access to an extra host path (repeatable)
+  --allow-domain <HOST>     Allow outbound domain via zero-trust egress proxy (repeatable)
+  --allow-private-ips       Allow egress broker to connect to localhost/private IPs (e.g. Ollama)
+  --env <KEY=VAL>           Pass an explicit environment variable into the sandbox (repeatable)
+  --env-pass <KEY>          Forward an existing host environment variable by name (repeatable)
+  --timeout <MS>            Command timeout in milliseconds (default 30000)
+  --memory <MIB>            Max sandbox virtual/RSS memory in MiB (default 512)
+  --max-pids <N>            Max sandbox processes/threads (default 64)
+  --strip-ansi              Strip ANSI/OSC terminal escape sequences from output
+  --diff                    Print structured filesystem diff after execution
+  --commit                  Commit sandbox file changes back to --dir on exit code 0
 
 BENCH OPTIONS:
-  --sandboxes <N>         Number of simultaneous live sandboxes (default 1000)
-  --execs <N>             Number of parallel governed executions (default 100)
-  --dir <PATH>            Real repository directory for CoW + git status benchmark
-  --torture-100k          Run the 100,000-file repo × 1,000-branch zero-walk torture test
+  --sandboxes <N>           Number of simultaneous live sandboxes (default 1000)
+  --execs <N>               Number of parallel governed executions (default 100)
+  --dir <PATH>              Real repository directory for CoW + git status benchmark
+  --torture-100k            Run the 100,000-file repo × 1,000-branch zero-walk torture test
+
+EXAMPLES:
+  vessel run --dir . --profile rust -- cargo test --offline
+  vessel run --dir . --profile rust,typo --secret MORPH_API_KEY@api.morphllm.com/v1 --diff -- typo -p "fix tests"
 "#
     );
 }
@@ -55,6 +70,7 @@ fn main() {
 
     let res = match args[1].as_str() {
         "info" => cmd_info(),
+        "profiles" => cmd_profiles(),
         "run" => cmd_run(&args[2..]),
         "rpc" => cmd_rpc(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
@@ -73,6 +89,227 @@ fn main() {
         eprintln!("vessel error: {e}");
         std::process::exit(1);
     }
+}
+
+struct SecretSpec {
+    env_var: String,
+    real_value: String,
+    host: String,
+    path_prefix: Option<String>,
+}
+
+fn parse_secret_spec(raw: &str) -> Result<SecretSpec, String> {
+    let (left, right) = raw.split_once('@').ok_or_else(|| {
+        format!("--secret expects ENV_VAR@DOMAIN[/PATH] or ENV_VAR=VAL@DOMAIN[/PATH], got '{raw}'")
+    })?;
+    if left.is_empty() || right.is_empty() {
+        return Err(format!("invalid --secret spec '{raw}'"));
+    }
+
+    let (env_var, real_value) = if let Some((k, v)) = left.split_once('=') {
+        if k.is_empty() || v.is_empty() {
+            return Err(format!("invalid KEY=VAL in --secret '{raw}'"));
+        }
+        (k.to_string(), v.to_string())
+    } else {
+        let val = std::env::var(left).map_err(|_| {
+            format!("--secret '{left}@...' requires host environment variable '{left}' to be set")
+        })?;
+        if val.is_empty() {
+            return Err(format!("host environment variable '{left}' is empty"));
+        }
+        (left.to_string(), val)
+    };
+
+    let (host, path_prefix) = match right.find('/') {
+        Some(idx) => {
+            let h = &right[..idx];
+            let p = &right[idx..];
+            (h.to_string(), Some(p.to_string()))
+        }
+        None => (right.to_string(), None),
+    };
+    if host.is_empty() {
+        return Err(format!("missing domain in --secret '{raw}'"));
+    }
+
+    Ok(SecretSpec {
+        env_var,
+        real_value,
+        host,
+        path_prefix,
+    })
+}
+
+fn generate_placeholder(env_var: &str, idx: usize) -> String {
+    let mut rnd = [0u8; 8];
+    let got = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut rnd))
+        .is_ok();
+    if !got {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ (idx as u64);
+        rnd = nanos.to_le_bytes();
+    }
+    let mut hex = String::with_capacity(16);
+    for b in &rnd {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("VESSEL_SECRET_{env_var}_{hex}")
+}
+
+fn find_on_host_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(bin);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn discover_typo_binary() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("TYPO_BIN").map(PathBuf::from)
+        && p.is_file()
+    {
+        return Some(p);
+    }
+    if let Some(p) = find_on_host_path("typo") {
+        return Some(p);
+    }
+    None
+}
+
+fn apply_profile(
+    name: &str,
+    policy: &mut SandboxPolicy,
+    extra_path_dirs: &mut Vec<String>,
+) -> Result<(), String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match name {
+        "rust" => {
+            let rustup = std::env::var_os("RUSTUP_HOME")
+                .map(PathBuf::from)
+                .or_else(|| home.as_ref().map(|h| h.join(".rustup")));
+            let cargo = std::env::var_os("CARGO_HOME")
+                .map(PathBuf::from)
+                .or_else(|| home.as_ref().map(|h| h.join(".cargo")));
+            if let Some(r) = rustup
+                && r.exists()
+            {
+                policy.env.insert("RUSTUP_HOME".into(), r.display().to_string());
+                policy.fs.read_only_paths.push(r);
+            }
+            if let Some(c) = cargo
+                && c.exists()
+            {
+                let bin = c.join("bin");
+                if bin.exists() {
+                    extra_path_dirs.push(bin.display().to_string());
+                }
+                policy.env.insert("CARGO_HOME".into(), c.display().to_string());
+                policy.fs.read_only_paths.push(c);
+            }
+        }
+        "node" => {
+            if let Some(h) = &home {
+                for rel in [".nvm", ".fnm", ".volta", ".nodenv"] {
+                    let p = h.join(rel);
+                    if p.exists() {
+                        policy.fs.read_only_paths.push(p);
+                    }
+                }
+            }
+            if let Some(node_bin) = find_on_host_path("node")
+                && let Some(parent) = node_bin.parent()
+            {
+                extra_path_dirs.push(parent.display().to_string());
+                policy.fs.read_only_paths.push(parent.to_path_buf());
+            }
+        }
+        "python" => {
+            if let Some(h) = &home {
+                for rel in [".pyenv", ".local/share/uv"] {
+                    let p = h.join(rel);
+                    if p.exists() {
+                        policy.fs.read_only_paths.push(p);
+                    }
+                }
+            }
+            if let Some(py_bin) = find_on_host_path("python3")
+                && let Some(parent) = py_bin.parent()
+            {
+                extra_path_dirs.push(parent.display().to_string());
+                policy.fs.read_only_paths.push(parent.to_path_buf());
+            }
+        }
+        "dev" => {
+            apply_profile("rust", policy, extra_path_dirs)?;
+            apply_profile("node", policy, extra_path_dirs)?;
+            apply_profile("python", policy, extra_path_dirs)?;
+        }
+        "llm" => {
+            for domain in [
+                "api.openai.com",
+                "api.anthropic.com",
+                "generativelanguage.googleapis.com",
+                "api.morphllm.com",
+                "openrouter.ai",
+            ] {
+                if !policy.network.allowed_domains.iter().any(|d| d == domain) {
+                    policy.network.allowed_domains.push(domain.to_string());
+                }
+            }
+            policy.network.allow_loopback = true;
+        }
+        "typo" => {
+            if let Some(bin) = discover_typo_binary()
+                && let Some(parent) = bin.parent()
+            {
+                extra_path_dirs.push(parent.display().to_string());
+                policy.fs.read_only_paths.push(parent.to_path_buf());
+            } else {
+                return Err(
+                    "profile 'typo' could not find `typo` on PATH (set TYPO_BIN=/path/to/typo)"
+                        .into(),
+                );
+            }
+        }
+        other => {
+            return Err(format!(
+                "unknown --profile '{other}' (expected: rust, node, python, dev, llm, typo)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_profiles() -> Result<(), Box<dyn std::error::Error>> {
+    println!("Built-in Vessel profiles (composable via --profile rust,llm):");
+    for name in ["rust", "node", "python", "dev", "llm", "typo"] {
+        let mut pol = SandboxPolicy::strict();
+        let mut paths = Vec::new();
+        match apply_profile(name, &mut pol, &mut paths) {
+            Ok(()) => {
+                println!("  {name:<8} ro_paths={} domains={}", pol.fs.read_only_paths.len(), pol.network.allowed_domains.len());
+                for p in &pol.fs.read_only_paths {
+                    println!("             ro: {}", p.display());
+                }
+                for d in &pol.network.allowed_domains {
+                    println!("             domain: {d}");
+                }
+            }
+            Err(e) => {
+                println!("  {name:<8} (unavailable: {e})");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cmd_info() -> Result<(), Box<dyn std::error::Error>> {
@@ -102,11 +339,15 @@ fn cmd_info() -> Result<(), Box<dyn std::error::Error>> {
 fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut dir: Option<PathBuf> = None;
     let mut mode = FsBridgeMode::HybridCow;
+    let mut profiles: Vec<String> = Vec::new();
+    let mut secrets: Vec<SecretSpec> = Vec::new();
     let mut allow_ro: Vec<PathBuf> = Vec::new();
     let mut allow_domains: Vec<String> = Vec::new();
     let mut allow_private_ips = false;
     let mut extra_env: Vec<(String, String)> = Vec::new();
     let mut timeout_ms: u64 = 30_000;
+    let mut max_memory_mib: Option<u64> = None;
+    let mut max_pids: Option<u64> = None;
     let mut strip_ansi = false;
     let mut show_diff = false;
     let mut commit = false;
@@ -115,6 +356,10 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
             "--" => {
                 cmd_start = Some(i + 1);
                 break;
@@ -131,6 +376,19 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "virtual" => FsBridgeMode::VirtualOnly,
                     other => return Err(format!("unknown --mode '{other}'").into()),
                 };
+                i += 2;
+            }
+            "--profile" if i + 1 < args.len() => {
+                for p in args[i + 1].split(',') {
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty() {
+                        profiles.push(trimmed.to_string());
+                    }
+                }
+                i += 2;
+            }
+            "--secret" if i + 1 < args.len() => {
+                secrets.push(parse_secret_spec(&args[i + 1])?);
                 i += 2;
             }
             "--allow-ro" if i + 1 < args.len() => {
@@ -153,8 +411,24 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 extra_env.push((k.to_string(), v.to_string()));
                 i += 2;
             }
+            "--env-pass" if i + 1 < args.len() => {
+                let k = &args[i + 1];
+                let v = std::env::var(k).map_err(|_| {
+                    format!("--env-pass '{k}': host environment variable '{k}' is not set")
+                })?;
+                extra_env.push((k.to_string(), v));
+                i += 2;
+            }
             "--timeout" if i + 1 < args.len() => {
                 timeout_ms = args[i + 1].parse()?;
+                i += 2;
+            }
+            "--memory" if i + 1 < args.len() => {
+                max_memory_mib = Some(args[i + 1].parse()?);
+                i += 2;
+            }
+            "--max-pids" if i + 1 < args.len() => {
+                max_pids = Some(args[i + 1].parse()?);
                 i += 2;
             }
             "--strip-ansi" => {
@@ -168,6 +442,12 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--commit" => {
                 commit = true;
                 i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown option '{other}' (run `vessel run --help`, or pass `--` before commands starting with `-`)"
+                )
+                .into());
             }
             _ => {
                 cmd_start = Some(i);
@@ -192,12 +472,53 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .with_timeout(Duration::from_millis(timeout_ms))
         .with_strip_ansi(strip_ansi)
         .allow_private_ips(allow_private_ips);
+    if let Some(mem) = max_memory_mib {
+        policy.limits.max_memory_mib = mem;
+    }
+    if let Some(pids) = max_pids {
+        policy.limits.max_pids = pids;
+    }
+
+    let mut extra_path_dirs: Vec<String> = Vec::new();
+    for p in &profiles {
+        apply_profile(p, &mut policy, &mut extra_path_dirs)?;
+    }
+
+    for (idx, sec) in secrets.into_iter().enumerate() {
+        let placeholder = generate_placeholder(&sec.env_var, idx);
+        let paths = sec.path_prefix.into_iter().collect();
+        policy = policy.inject_secret_scoped(
+            sec.env_var,
+            placeholder,
+            sec.real_value,
+            vec![sec.host],
+            Vec::new(),
+            paths,
+        );
+    }
+
     for ro in allow_ro {
         policy = policy.allow_read_only(ro);
     }
     for d in allow_domains {
         policy = policy.allow_domain(d);
     }
+
+    let has_explicit_path = extra_env.iter().any(|(k, _)| k == "PATH");
+    if !has_explicit_path && !extra_path_dirs.is_empty() {
+        #[cfg(target_os = "macos")]
+        let base_path = "/opt/homebrew/bin:/Library/Developer/CommandLineTools/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let base_path = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+        #[cfg(windows)]
+        let base_path = r"C:\Windows\System32;C:\Windows";
+
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let mut merged = extra_path_dirs;
+        merged.push(base_path.to_string());
+        policy.env.insert("PATH".into(), merged.join(sep));
+    }
+
     for (k, v) in extra_env {
         policy = policy.with_env(k, v);
     }
@@ -235,6 +556,10 @@ fn cmd_rpc(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
             "--warm-pool" if i + 1 < args.len() => {
                 cfg.warm_pool_size = args[i + 1].parse()?;
                 i += 2;
@@ -242,6 +567,9 @@ fn cmd_rpc(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--max-concurrent" if i + 1 < args.len() => {
                 cfg.max_concurrent_execs = Some(args[i + 1].parse()?);
                 i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown rpc option '{other}'").into());
             }
             _ => i += 1,
         }
@@ -297,6 +625,10 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
             "--sandboxes" if i + 1 < args.len() => {
                 num_sandboxes = args[i + 1].parse()?;
                 i += 2;
@@ -312,6 +644,9 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--torture-100k" => {
                 torture_100k = true;
                 i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown bench option '{other}'").into());
             }
             _ => i += 1,
         }

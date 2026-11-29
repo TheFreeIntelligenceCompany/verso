@@ -22,7 +22,9 @@ pub use vfs::{
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::sync::{Arc, RwLock};
+    use std::sync::Arc;
+    #[cfg(target_os = "macos")]
+    use std::sync::RwLock;
 
     #[test]
     fn persistent_hamt_structural_sharing_and_divergence() {

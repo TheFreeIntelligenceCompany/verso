@@ -39,10 +39,24 @@ impl MaterializedWorkspace {
         cleanup_on_drop: bool,
     ) -> VfsResult<Self> {
         let root = workspace_root.into();
-        if root.exists() {
-            fs::remove_dir_all(&root)?;
+        // Preserve `root`'s directory inode when it already exists (critical for Linux
+        // Landlock pre-confined warm workers whose `PATH_BENEATH` rule binds to the inode!).
+        if root.is_dir() {
+            for entry in fs::read_dir(&root)? {
+                let p = entry?.path();
+                let ft = fs::symlink_metadata(&p)?.file_type();
+                if ft.is_dir() {
+                    fs::remove_dir_all(&p)?;
+                } else {
+                    fs::remove_file(&p)?;
+                }
+            }
+        } else {
+            if root.exists() {
+                fs::remove_file(&root)?;
+            }
+            fs::create_dir_all(&root)?;
         }
-        fs::create_dir_all(&root)?;
 
         if let Some(base) = vfs.base_host_dir() {
             cow_clone_selective(base, &root, vfs.skip_dirs())?;

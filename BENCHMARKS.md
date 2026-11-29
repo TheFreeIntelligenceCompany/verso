@@ -64,6 +64,21 @@ Measured against a live 117k-LOC git repository with an untracked probe file cre
 - **Host Repository Untouched:** `true`
 - **Note:** On macOS, `vessel-policy` places `/Library/Developer/CommandLineTools/usr/bin` ahead of `/usr/bin` in the sanitized child `PATH` so `git` bypasses Apple's slow `xcrun` shim cleanly under minimal `mach-lookup`.
 
+### 5. Verified Real Linux 6.8 Benchmarks (`linux-landlock-seccomp-ns`)
+
+Measured inside Ubuntu Linux kernel `6.8.0-117-generic` (`aarch64`, 6 vCPUs) with **Landlock ABI v4 + Seccomp-BPF + User/Net/IPC/UTS Namespaces + Pristine Disposable Warm Worker Pool** (all 29 Linux unit + red-team tests passing):
+
+| Metric | Measured Result (Linux 6.8) |
+|---|---:|
+| **Runtime Boot** (4 pristine pre-confined warm workers + egress broker) | **3.99 ms** |
+| **Baseline Whole-Tree Live RSS** | **2.34 MiB** |
+| **1,000× (Fork + Snapshot + Divergent Write)** | **3.19 ms total (p50 2.0 µs · p95 7.0 µs · p99 13.0 µs)** |
+| **4,000 In-Process VFS Ops** | **6.53 ms total (1.63 µs/op)** |
+| **Live Whole-Tree RSS for 1,001 Active Sandboxes** | **13.91 MiB (+11.57 MiB delta)** |
+| **Hot `/bin/cat` Confined Exec Latency** (30 runs, pristine warm worker) | **min 0.87 ms · p50 1.25 ms · p95 2.65 ms · p99 4.95 ms** |
+| **50 Parallel Governed Burst** | **70.93 ms total (705.0 execs/sec, peak 4 active)** |
+| **Foreground Host Wakeup Jitter** | **p50 0.24 ms · p95 2.36 ms · p99 2.79 ms** |
+
 ---
 
 ## Methodology Notes

@@ -41,11 +41,21 @@ RUSTFLAGS="-D warnings" cargo build --release
 # Run full unit + 13-vector red-team security + decoupled Typo integration test suite
 RUSTFLAGS="-D warnings" cargo test --workspace
 
-# Inspect host backend & capabilities
+# Inspect host backend, capabilities, and auto-detected toolchain profiles
 ./target/release/vessel info
+./target/release/vessel profiles
 
 # Run any command confined over a repository with zero host mutations and inspect diff
 ./target/release/vessel run --dir /path/to/repo --diff -- /bin/sh -c 'git status --short && echo hi > note.txt'
+
+# Run a Rust build/test suite using built-in profiles (zero manual --allow-ro / --env boilerplate)
+./target/release/vessel run --dir /path/to/rust-repo --profile rust -- cargo test --offline
+
+# Run a live coding agent with ZERO-EXPOSURE secret injection (real API key NEVER enters sandbox!)
+# Vessel upgrades $VESSEL_HTTPS_GATEWAY/<domain>/... to verified TLS 1.3 and injects the real key on the host
+./target/release/vessel run --dir /path/to/repo --profile rust,typo \
+  --secret MORPH_API_KEY@api.morphllm.com/v1 --diff -- \
+  /bin/sh -c 'echo "sandbox only sees: $MORPH_API_KEY"'
 
 # Run the whole-host benchmark + 100,000-file × 1,000-branch zero-walk torture test
 ./target/release/vessel bench --sandboxes 1000 --execs 100 --dir /path/to/repo --torture-100k

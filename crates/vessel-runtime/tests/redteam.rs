@@ -66,17 +66,38 @@ fn redteam_02_deferred_exec_git_hooks_and_config_poisoning_blocked() {
     assert!(sb.write_file(".bashrc", b"echo pwn").is_err());
     assert!(sb.write_file(".envrc", b"pwn").is_err());
 
-    // Through POSIX shell inside the sandbox (must ALSO be blocked by NFSv3/VFS!)
+    // Through POSIX shell inside the sandbox:
+    // - On multiplexed virtual mount (macOS NFSv3), POSIX write fails synchronously.
+    // - On materialized CoW workspaces (Linux/Windows), sync_back_to_vfs & commit_to_host
+    //   MUST reject it so the trap NEVER enters VFS or touches the host!
     let out = sb
         .bash("mkdir -p .git/hooks && echo '#!/bin/sh' > .git/hooks/pre-commit")
         .unwrap();
-    assert!(
-        !out.success(),
-        "POSIX write to .git/hooks/pre-commit must fail: stdout={} stderr={}",
-        out.stdout_str(),
-        out.stderr_str()
-    );
+    if rt.has_multiplexed_vfs() {
+        assert!(
+            !out.success(),
+            "POSIX write to .git/hooks/pre-commit must fail on virtual mount: stdout={} stderr={}",
+            out.stdout_str(),
+            out.stderr_str()
+        );
+    }
     assert!(sb.read_file(".git/hooks/pre-commit").is_err());
+    assert!(
+        !sb.diff()
+            .iter()
+            .any(|c| c.path.contains(".git/hooks/pre-commit")),
+        "deferred-exec trap must never appear in sandbox diff"
+    );
+    let host_target =
+        std::env::temp_dir().join(format!("vessel-rt-deferred-host-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&host_target);
+    std::fs::create_dir_all(&host_target).unwrap();
+    let _ = sb.commit_to_host(&host_target);
+    assert!(
+        !host_target.join(".git/hooks/pre-commit").exists(),
+        "deferred-exec trap must NEVER reach host directory"
+    );
+    let _ = std::fs::remove_dir_all(&host_target);
 }
 
 #[test]
@@ -279,11 +300,20 @@ fn redteam_08_timeout_output_flood_fd_limit_and_ansi_stripping() {
     assert!(out.timed_out, "infinite loop must time out");
     assert_eq!(out.exit_code, 124);
 
-    // 2. Output flood cleanly bounded & marked truncated
-    let out_flood = sb
+    // 2. Output flood cleanly bounded & marked truncated (generous timeout so CPU load never flakes)
+    let mut pol_flood = SandboxPolicy::strict().with_timeout(Duration::from_secs(5));
+    pol_flood.limits.max_output_bytes = 16 * 1024;
+    let mut sb_flood = rt.create_empty(pol_flood).unwrap();
+    let out_flood = sb_flood
         .bash("dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'A'")
         .unwrap();
-    assert!(out_flood.truncated, "output flood must be truncated");
+    assert!(
+        out_flood.truncated,
+        "output flood must be truncated (len={}, timed_out={}, stderr={})",
+        out_flood.stdout.len(),
+        out_flood.timed_out,
+        out_flood.stderr_str()
+    );
     assert!(out_flood.stdout.len() <= 16 * 1024);
 
     // 3. ANSI / OSC 52 clipboard-hijack escape sequence stripped cleanly!

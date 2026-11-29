@@ -9,3 +9,5 @@ description = "Host-side HTTP/HTTPS egress proxy with domain allowlisting and ze
 [dependencies]
 vessel-policy.workspace = true
 thiserror.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true

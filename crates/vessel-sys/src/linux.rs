@@ -180,7 +180,9 @@ struct LandlockNetPortAttr {
     port: u64,
 }
 
+#[cfg(target_arch = "x86_64")]
 const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+#[cfg(target_arch = "aarch64")]
 const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
 
 fn expected_audit_arch() -> Option<u32> {
@@ -283,17 +285,28 @@ fn install_seccomp_bpf() -> std::io::Result<()> {
     Ok(())
 }
 
-fn add_landlock_path(ruleset_fd: i32, path: &Path, access: u64) -> std::io::Result<()> {
+fn add_landlock_path(
+    ruleset_fd: i32,
+    path: &Path,
+    access: u64,
+    handled_fs: u64,
+) -> std::io::Result<()> {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(_) => return Ok(()),
     };
-    // Landlock rejects READ_DIR / dir-only rights on non-directory files (e.g. /dev/null)!
+    // Landlock rejects READ_DIR / dir-only rights on non-directory files (e.g. /dev/null),
+    // and rejects any bit not declared in the ruleset's handled_access_fs!
     let effective_access = if meta.is_dir() {
-        access
+        access & handled_fs
     } else {
-        access & (RO_FILE_FS | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE)
+        access
+            & handled_fs
+            & (RO_FILE_FS | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE)
     };
+    if effective_access == 0 {
+        return Ok(());
+    }
     let cpath = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))?;
     unsafe {
@@ -407,21 +420,23 @@ fn apply_landlock_fail_closed(
                     "/lib",
                     "/lib64",
                     "/etc",
-                    "/dev/null",
                     "/dev/zero",
                     "/dev/urandom",
+                    "/dev/random",
                     "/proc",
                 ] {
-                    add_landlock_path(ruleset_fd, Path::new(p), RO_FS)?;
+                    add_landlock_path(ruleset_fd, Path::new(p), RO_FS, handled_fs)?;
                 }
+                // `/dev/null` must be writable so standard shell redirections (`2>/dev/null`) work!
+                add_landlock_path(ruleset_fd, Path::new("/dev/null"), rw_access, handled_fs)?;
             }
             for ro in &policy.fs.read_only_paths {
-                add_landlock_path(ruleset_fd, ro, RO_FS)?;
+                add_landlock_path(ruleset_fd, ro, RO_FS, handled_fs)?;
             }
-            add_landlock_path(ruleset_fd, workspace_root, rw_access)?;
-            add_landlock_path(ruleset_fd, tmp_dir, rw_access)?;
+            add_landlock_path(ruleset_fd, workspace_root, rw_access, handled_fs)?;
+            add_landlock_path(ruleset_fd, tmp_dir, rw_access, handled_fs)?;
             for rw in policy.fs.read_write_paths.iter().chain(extra_rw.iter()) {
-                add_landlock_path(ruleset_fd, rw, rw_access)?;
+                add_landlock_path(ruleset_fd, rw, rw_access, handled_fs)?;
             }
             if restrict_tcp_to_proxy
                 && let Some(port) = policy.network.proxy_port

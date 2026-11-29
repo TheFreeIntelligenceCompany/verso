@@ -18,11 +18,28 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use vessel_policy::{NetworkPolicy, domain_matches};
+
+const TLS_GATEWAY_PREFIX: &str = "/__vessel_tls__/";
+
+fn shared_tls_config() -> Arc<rustls::ClientConfig> {
+    static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    Arc::clone(CFG.get_or_init(|| {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("valid default TLS versions")
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        Arc::new(cfg)
+    }))
+}
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -157,6 +174,20 @@ impl EgressLease {
     /// Authenticated HTTP_PROXY URL (`http://vessel:<token>@127.0.0.1:<port>`).
     pub fn proxy_url(&self) -> String {
         format!("http://vessel:{}@127.0.0.1:{}", self.token, self.proxy_port)
+    }
+
+    /// Zero-exposure TLS-upgrading HTTPS gateway base URL:
+    /// `http://127.0.0.1:<port>/__vessel_tls__/<token>`
+    ///
+    /// Append `/<host>/<path>` (e.g. `$VESSEL_HTTPS_GATEWAY/api.morphllm.com/v1`) so
+    /// sandboxed clients can talk to HTTPS APIs with placeholder secrets while Vessel
+    /// upgrades to verified TLS 1.3 on the host and injects real credentials strictly
+    /// when host + method + canonical path match.
+    pub fn https_gateway_url(&self) -> String {
+        format!(
+            "http://127.0.0.1:{}{}{}",
+            self.proxy_port, TLS_GATEWAY_PREFIX, self.token
+        )
     }
 }
 
@@ -471,9 +502,153 @@ fn handle_broker_client(
         headers.push((key, val));
     }
 
-    // Reject duplicate conflicting Content-Length headers (HTTP request smuggling defense!)
+    // Reject duplicate conflicting Content-Length headers and CL+TE smuggling
     if content_lengths.len() > 1 && content_lengths.iter().any(|&v| v != content_lengths[0]) {
         return send_error(&mut client, 400, "Bad Request", "conflicting Content-Length headers");
+    }
+    let is_chunked = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding")
+            && v.to_ascii_lowercase().contains("chunked")
+    });
+    if is_chunked && !content_lengths.is_empty() {
+        return send_error(
+            &mut client,
+            400,
+            "Bad Request",
+            "conflicting Content-Length and Transfer-Encoding headers",
+        );
+    }
+
+    // Check for zero-exposure TLS-Upgrading Secret Gateway route:
+    //   `/__vessel_tls__/<token>/<host>[:<port>][/<path>]`
+    // (accepted in both origin-form and absolute-form if client routes via HTTP_PROXY).
+    if let Some(tls_route) = parse_tls_gateway_target(target) {
+        let policy_owned: NetworkPolicy;
+        let policy: &NetworkPolicy = if let Some(p) = fixed_policy {
+            p
+        } else {
+            let Some(p) = policies.read().unwrap().get(&tls_route.token).cloned() else {
+                return send_error(
+                    &mut client,
+                    407,
+                    "Proxy Authentication Required",
+                    "invalid or revoked Vessel TLS gateway token",
+                );
+            };
+            policy_owned = p;
+            &policy_owned
+        };
+
+        if !is_host_allowed(policy, &tls_route.host) {
+            return send_error(
+                &mut client,
+                403,
+                "Forbidden",
+                &format!("host '{}' blocked by Vessel egress policy", tls_route.host),
+            );
+        }
+
+        let pinned_addr =
+            match resolve_and_validate(&tls_route.host, tls_route.port, policy.allow_private_ips) {
+                Ok(a) => a,
+                Err(reason) => return send_error(&mut client, 403, "Forbidden", &reason),
+            };
+
+        let body = match read_request_body(&mut reader, &content_lengths, is_chunked) {
+            Ok(b) => b,
+            Err(code) => {
+                return send_error(&mut client, code, "Bad Request", "invalid or oversized request body");
+            }
+        };
+
+        let server_name =
+            match rustls::pki_types::ServerName::try_from(tls_route.host.clone()) {
+                Ok(s) => s,
+                Err(_) => {
+                    return send_error(
+                        &mut client,
+                        400,
+                        "Bad Request",
+                        "invalid TLS SNI hostname",
+                    );
+                }
+            };
+
+        let tcp = match TcpStream::connect_timeout(&pinned_addr, Duration::from_secs(10)) {
+            Ok(s) => s,
+            Err(e) => return send_error(&mut client, 502, "Bad Gateway", &e.to_string()),
+        };
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(120)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(60)));
+
+        let tls_conn = match rustls::ClientConnection::new(shared_tls_config(), server_name) {
+            Ok(c) => c,
+            Err(e) => return send_error(&mut client, 502, "Bad Gateway", &e.to_string()),
+        };
+        let mut tls_stream = rustls::StreamOwned::new(tls_conn, tcp);
+
+        let host_hdr_val = if tls_route.port == 443 {
+            tls_route.host.clone()
+        } else {
+            format!("{}:{}", tls_route.host, tls_route.port)
+        };
+        let mut out = format!("{method} {} {version}\r\n", tls_route.path);
+        out.push_str(&format!("Host: {host_hdr_val}\r\n"));
+        let safe_path = is_safe_canonical_path(&tls_route.path);
+
+        for (k, v) in &headers {
+            if k.eq_ignore_ascii_case("host")
+                || k.eq_ignore_ascii_case("connection")
+                || k.eq_ignore_ascii_case("proxy-connection")
+                || k.eq_ignore_ascii_case("proxy-authorization")
+                || k.eq_ignore_ascii_case("transfer-encoding")
+                || k.eq_ignore_ascii_case("content-length")
+            {
+                continue;
+            }
+            let val = apply_secret_rules(
+                policy,
+                k,
+                v,
+                &tls_route.host,
+                method,
+                &tls_route.path,
+                safe_path,
+            );
+            out.push_str(&format!("{k}: {val}\r\n"));
+        }
+        if !body.is_empty() || !content_lengths.is_empty() || is_chunked {
+            out.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        out.push_str("Connection: close\r\n\r\n");
+
+        if let Err(e) = tls_stream.write_all(out.as_bytes()) {
+            return send_error(&mut client, 502, "Bad Gateway", &format!("TLS write failed: {e}"));
+        }
+        if !body.is_empty() {
+            if let Err(e) = tls_stream.write_all(&body) {
+                return send_error(&mut client, 502, "Bad Gateway", &format!("TLS body failed: {e}"));
+            }
+        }
+        let _ = tls_stream.flush();
+
+        // Stream upstream HTTPS response (including SSE chunks) directly back to sandbox.
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match tls_stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if client.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                    let _ = client.flush();
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(_) => break,
+            }
+        }
+        let _ = client.flush();
+        return Ok(());
     }
 
     // Authenticate sandbox policy
@@ -574,14 +749,12 @@ fn handle_broker_client(
         Err(reason) => return send_error(&mut client, 403, "Forbidden", &reason),
     };
 
-    let content_len = content_lengths.first().copied().unwrap_or(0);
-    if content_len > MAX_BODY_BYTES {
-        return send_error(&mut client, 413, "Payload Too Large", "body exceeds broker limit");
-    }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body)?;
-    }
+    let body = match read_request_body(&mut reader, &content_lengths, is_chunked) {
+        Ok(b) => b,
+        Err(code) => {
+            return send_error(&mut client, code, "Bad Request", "invalid or oversized request body");
+        }
+    };
 
     let mut upstream = match TcpStream::connect_timeout(&pinned_addr, Duration::from_secs(10)) {
         Ok(s) => s,
@@ -594,30 +767,16 @@ fn handle_broker_client(
         // Never leak internal proxy credentials upstream!
         if k.eq_ignore_ascii_case("proxy-connection")
             || k.eq_ignore_ascii_case("proxy-authorization")
+            || (is_chunked && k.eq_ignore_ascii_case("transfer-encoding"))
+            || (is_chunked && k.eq_ignore_ascii_case("content-length"))
         {
             continue;
         }
-        let mut val = v.clone();
-        if is_secret_header_allowed(k) {
-            for rule in &policy.secret_rules {
-                let host_ok = rule.allowed_hosts.iter().any(|h| domain_matches(h, &host));
-                let method_ok = rule.allowed_methods.is_empty()
-                    || rule
-                        .allowed_methods
-                        .iter()
-                        .any(|m| m.eq_ignore_ascii_case(method));
-                let path_ok = rule.allowed_path_prefixes.is_empty()
-                    || (safe_path
-                        && rule
-                            .allowed_path_prefixes
-                            .iter()
-                            .any(|p| path.starts_with(p)));
-                if host_ok && method_ok && path_ok && val.contains(&rule.placeholder) {
-                    val = val.replace(&rule.placeholder, &rule.real_value);
-                }
-            }
-        }
+        let val = apply_secret_rules(policy, k, v, &host, method, &path, safe_path);
         out.push_str(&format!("{k}: {val}\r\n"));
+    }
+    if is_chunked {
+        out.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     out.push_str("Connection: close\r\n\r\n");
     upstream.write_all(out.as_bytes())?;
@@ -629,6 +788,129 @@ fn handle_broker_client(
     let _ = io::copy(&mut upstream, &mut client);
     let _ = client.flush();
     Ok(())
+}
+
+struct TlsGatewayRoute {
+    token: String,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+fn parse_tls_gateway_target(target: &str) -> Option<TlsGatewayRoute> {
+    let raw_path = if target.starts_with(TLS_GATEWAY_PREFIX) {
+        target
+    } else if let Some(rest) = target.strip_prefix("http://") {
+        let idx = rest.find('/')?;
+        let p = &rest[idx..];
+        if !p.starts_with(TLS_GATEWAY_PREFIX) {
+            return None;
+        }
+        p
+    } else {
+        return None;
+    };
+
+    let after = raw_path.strip_prefix(TLS_GATEWAY_PREFIX)?;
+    let (token, rest) = after.split_once('/')?;
+    if token.is_empty() || rest.is_empty() {
+        return None;
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+        None => (rest, "/".to_string()),
+    };
+    let (host, port) = split_host_port(authority, 443);
+    if host.is_empty() {
+        return None;
+    }
+    Some(TlsGatewayRoute {
+        token: token.to_string(),
+        host,
+        port,
+        path,
+    })
+}
+
+fn apply_secret_rules(
+    policy: &NetworkPolicy,
+    header_name: &str,
+    header_val: &str,
+    host: &str,
+    method: &str,
+    path: &str,
+    safe_path: bool,
+) -> String {
+    let mut val = header_val.to_string();
+    if is_secret_header_allowed(header_name) {
+        for rule in &policy.secret_rules {
+            let host_ok = rule.allowed_hosts.iter().any(|h| domain_matches(h, host));
+            let method_ok = rule.allowed_methods.is_empty()
+                || rule
+                    .allowed_methods
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(method));
+            let path_ok = rule.allowed_path_prefixes.is_empty()
+                || (safe_path
+                    && rule
+                        .allowed_path_prefixes
+                        .iter()
+                        .any(|p| path.starts_with(p)));
+            if host_ok && method_ok && path_ok && val.contains(&rule.placeholder) {
+                val = val.replace(&rule.placeholder, &rule.real_value);
+            }
+        }
+    }
+    val
+}
+
+fn read_request_body<R: BufRead>(
+    reader: &mut R,
+    content_lengths: &[usize],
+    is_chunked: bool,
+) -> Result<Vec<u8>, u16> {
+    if is_chunked {
+        let mut out = Vec::new();
+        loop {
+            let line = match read_line_bounded(reader, 1024) {
+                Ok(Some(l)) => l,
+                _ => return Err(400),
+            };
+            let size_hex = line.trim().split(';').next().unwrap_or("").trim();
+            let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| 400u16)?;
+            if chunk_len == 0 {
+                // Consume trailing headers/CRLF
+                loop {
+                    match read_line_bounded(reader, 1024) {
+                        Ok(Some(l)) if l == "\r\n" || l == "\n" => break,
+                        Ok(Some(_)) => continue,
+                        _ => break,
+                    }
+                }
+                break;
+            }
+            if out.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
+                return Err(413);
+            }
+            let start = out.len();
+            out.resize(start + chunk_len, 0);
+            reader.read_exact(&mut out[start..]).map_err(|_| 400u16)?;
+            // Consume CRLF after chunk payload
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).map_err(|_| 400u16)?;
+        }
+        return Ok(out);
+    }
+
+    let content_len = content_lengths.first().copied().unwrap_or(0);
+    if content_len > MAX_BODY_BYTES {
+        return Err(413);
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        reader.read_exact(&mut body).map_err(|_| 400u16)?;
+    }
+    Ok(body)
 }
 
 fn split_host_port(raw: &str, default_port: u16) -> (String, u16) {
@@ -763,5 +1045,60 @@ mod tests {
         }
 
         up_handle.join().unwrap();
+    }
+
+    #[test]
+    fn tls_gateway_enforces_token_domain_and_anti_ssrf() {
+        let broker = EgressBroker::start().unwrap();
+        let pol = SandboxPolicy::strict()
+            .allow_domain("api.openai.com")
+            .allow_domain("169.254.169.254");
+        let lease = broker.register(pol.network);
+
+        // 1. Invalid token -> 407
+        {
+            let mut s = TcpStream::connect(broker.addr()).unwrap();
+            s.write_all(b"GET /__vessel_tls__/vsl_wrong_token/api.openai.com/v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 407"), "bad token must be rejected: {resp}");
+        }
+
+        // 2. Unlisted domain -> 403
+        {
+            let mut s = TcpStream::connect(broker.addr()).unwrap();
+            let req = format!(
+                "GET /__vessel_tls__/{}/evil.example/steal HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                lease.token()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 403"), "unlisted host must be blocked: {resp}");
+        }
+
+        // 3. Anti-SSRF to metadata IP -> 403 even if listed in allowed_domains!
+        {
+            let mut s = TcpStream::connect(broker.addr()).unwrap();
+            let req = format!(
+                "GET /__vessel_tls__/{}/169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                lease.token()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 403"), "SSRF via TLS gateway must be blocked: {resp}");
+        }
+
+        // 4. Absolute-form target via HTTP_PROXY still routes to TLS gateway
+        let parsed = parse_tls_gateway_target(&format!(
+            "http://127.0.0.1:{}/__vessel_tls__/{}/api.openai.com/v1/chat",
+            lease.proxy_port(),
+            lease.token()
+        ))
+        .expect("absolute TLS gateway route parses");
+        assert_eq!(parsed.host, "api.openai.com");
+        assert_eq!(parsed.port, 443);
+        assert_eq!(parsed.path, "/v1/chat");
     }
 }

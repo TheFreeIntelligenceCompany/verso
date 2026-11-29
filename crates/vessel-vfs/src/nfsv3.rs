@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -1379,6 +1380,16 @@ fn handle_nfs(
             };
             let child_path = join_child(&dir_path, &name);
             let mut g = slot.vfs.write().unwrap();
+            // Reject macOS AppleDouble (`._*`) extended-attribute sidecar creation so
+            // virtual mounts never pollute git repos, diffs, or host commits with `._*` files.
+            // XNU's NFS client treats `NFS3ERR_NOTSUPP` cleanly as "xattrs unsupported".
+            #[cfg(target_os = "macos")]
+            if name.starts_with("._") && name.len() > 2 && !g.exists(&child_path) {
+                let dmeta = g.metadata(&dir_path).ok();
+                w.write_u32(NFS3ERR_NOTSUPP);
+                w.write_wcc_data(dmeta.as_ref().map(|m| (dir_fh, m)), uid, gid);
+                return;
+            }
             if mode_how == 1 && g.exists(&child_path) {
                 let dmeta = g.metadata(&dir_path).ok();
                 w.write_u32(NFS3ERR_EXIST);

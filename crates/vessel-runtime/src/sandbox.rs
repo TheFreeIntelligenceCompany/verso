@@ -284,12 +284,15 @@ impl VesselRuntime {
             let lease = self.egress_broker.register(policy.network.clone());
             policy.network.proxy_port = Some(lease.proxy_port());
             policy.network.allow_loopback = true;
-            // Expose authenticated proxy URL in child env
+            // Expose authenticated proxy URL and zero-exposure TLS-upgrading secret gateway
             let url = lease.proxy_url();
             policy.env.insert("HTTP_PROXY".into(), url.clone());
             policy.env.insert("HTTPS_PROXY".into(), url.clone());
             policy.env.insert("http_proxy".into(), url.clone());
             policy.env.insert("https_proxy".into(), url);
+            policy
+                .env
+                .insert("VESSEL_HTTPS_GATEWAY".into(), lease.https_gateway_url());
             Some(lease)
         } else {
             None
