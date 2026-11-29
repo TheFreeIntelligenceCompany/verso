@@ -28,7 +28,10 @@ USAGE:
 RUN OPTIONS:
   --dir <PATH>            Layer sandbox CoW filesystem over host directory
   --mode <MODE>           hybrid (default) | virtual-mount | cow
+  --allow-ro <PATH>       Grant read-only access to an extra host path (repeatable)
   --allow-domain <HOST>   Allow outbound domain via zero-trust egress proxy (repeatable)
+  --allow-private-ips     Allow egress broker to connect to localhost/private IPs (e.g. Ollama)
+  --env <KEY=VAL>         Pass an explicit environment variable into the sandbox (repeatable)
   --timeout <MS>          Command timeout in milliseconds (default 30000)
   --strip-ansi            Strip ANSI/OSC terminal escape sequences from output
   --diff                  Print structured filesystem diff after execution
@@ -99,7 +102,10 @@ fn cmd_info() -> Result<(), Box<dyn std::error::Error>> {
 fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut dir: Option<PathBuf> = None;
     let mut mode = FsBridgeMode::HybridCow;
+    let mut allow_ro: Vec<PathBuf> = Vec::new();
     let mut allow_domains: Vec<String> = Vec::new();
+    let mut allow_private_ips = false;
+    let mut extra_env: Vec<(String, String)> = Vec::new();
     let mut timeout_ms: u64 = 30_000;
     let mut strip_ansi = false;
     let mut show_diff = false;
@@ -127,8 +133,24 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 i += 2;
             }
+            "--allow-ro" if i + 1 < args.len() => {
+                allow_ro.push(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--allow-domain" if i + 1 < args.len() => {
                 allow_domains.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--allow-private-ips" => {
+                allow_private_ips = true;
+                i += 1;
+            }
+            "--env" if i + 1 < args.len() => {
+                let kv = &args[i + 1];
+                let (k, v) = kv
+                    .split_once('=')
+                    .ok_or_else(|| format!("--env expects KEY=VAL, got '{kv}'"))?;
+                extra_env.push((k.to_string(), v.to_string()));
                 i += 2;
             }
             "--timeout" if i + 1 < args.len() => {
@@ -168,9 +190,16 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut policy = SandboxPolicy::strict()
         .with_fs_mode(mode)
         .with_timeout(Duration::from_millis(timeout_ms))
-        .with_strip_ansi(strip_ansi);
+        .with_strip_ansi(strip_ansi)
+        .allow_private_ips(allow_private_ips);
+    for ro in allow_ro {
+        policy = policy.allow_read_only(ro);
+    }
     for d in allow_domains {
         policy = policy.allow_domain(d);
+    }
+    for (k, v) in extra_env {
+        policy = policy.with_env(k, v);
     }
 
     let mut sb = match &dir {

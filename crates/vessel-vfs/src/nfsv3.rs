@@ -671,7 +671,7 @@ impl MultiplexedNfsMount {
         {
             // noac / acdirmin=0 prevents stale directory lookups when new slots bind dynamically!
             let opts = format!(
-                "nolocks,vers=3,tcp,port={port},mountport={port},soft,intr,rdirplus,actimeo=0,nonegnamecache"
+                "locallocks,vers=3,tcp,port={port},mountport={port},soft,intr,rdirplus,actimeo=0,nonegnamecache"
             );
             let output = Command::new("/sbin/mount_nfs")
                 .args(["-o", &opts, "127.0.0.1:/"])
@@ -778,7 +778,7 @@ impl NfsMount {
         #[cfg(target_os = "macos")]
         {
             let opts = format!(
-                "nolocks,vers=3,tcp,port={port},mountport={port},soft,intr,rdirplus,actimeo=0,nonegnamecache"
+                "locallocks,vers=3,tcp,port={port},mountport={port},soft,intr,rdirplus,actimeo=0,nonegnamecache"
             );
             let output = Command::new("/sbin/mount_nfs")
                 .args(["-o", &opts, "127.0.0.1:/"])
@@ -1583,6 +1583,70 @@ fn handle_nfs(
                     w.write_u32(map_vfs_err(&e));
                     w.write_wcc_data(fmeta.as_ref().map(|m| (from_dir_fh, m)), uid, gid);
                     w.write_wcc_data(tmeta.as_ref().map(|m| (to_dir_fh, m)), uid, gid);
+                }
+            }
+        }
+        15 => {
+            // LINK (hardlink — used by `git add` / `git commit` for loose objects!)
+            let Ok(file_fh) = r.read_fh() else {
+                w.write_u32(NFS3ERR_INVAL);
+                return;
+            };
+            let Ok(dir_fh) = r.read_fh() else {
+                w.write_u32(NFS3ERR_INVAL);
+                return;
+            };
+            let Ok(name) = r.read_string() else {
+                w.write_u32(NFS3ERR_INVAL);
+                return;
+            };
+            let (Some((fslot, flocal)), Some((dslot, dlocal))) =
+                (router.resolve_fh(file_fh), router.resolve_fh(dir_fh))
+            else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_post_op_attr(None, uid, gid);
+                w.write_wcc_data(None, uid, gid);
+                return;
+            };
+            if fslot.id != dslot.id {
+                w.write_u32(NFS3ERR_ACCES);
+                w.write_post_op_attr(None, uid, gid);
+                w.write_wcc_data(None, uid, gid);
+                return;
+            }
+            let (src_path, dir_path) = {
+                let tbl = fslot.inodes.lock().unwrap();
+                (tbl.path_of(flocal), tbl.path_of(dlocal))
+            };
+            let (Some(src_path), Some(dir_path)) = (src_path, dir_path) else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_post_op_attr(None, uid, gid);
+                w.write_wcc_data(None, uid, gid);
+                return;
+            };
+            let dst_path = join_child(&dir_path, &name);
+            let mut g = fslot.vfs.write().unwrap();
+            let res = if g.exists(&dst_path) {
+                Err(VfsError::AlreadyExists(dst_path.clone()))
+            } else {
+                match (g.metadata(&src_path), g.read_bytes(&src_path)) {
+                    (Ok(meta), Ok(bytes)) => g.write_bytes_with_mode(&dst_path, &bytes, meta.mode),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            };
+            let fmeta = g.metadata(&src_path).ok();
+            let dmeta = g.metadata(&dir_path).ok();
+            match res {
+                Ok(()) => {
+                    let _ = fslot.inodes.lock().unwrap().get_or_alloc(&dst_path);
+                    w.write_u32(NFS3_OK);
+                    w.write_post_op_attr(fmeta.as_ref().map(|m| (file_fh, m)), uid, gid);
+                    w.write_wcc_data(dmeta.as_ref().map(|m| (dir_fh, m)), uid, gid);
+                }
+                Err(e) => {
+                    w.write_u32(map_vfs_err(&e));
+                    w.write_post_op_attr(fmeta.as_ref().map(|m| (file_fh, m)), uid, gid);
+                    w.write_wcc_data(dmeta.as_ref().map(|m| (dir_fh, m)), uid, gid);
                 }
             }
         }
