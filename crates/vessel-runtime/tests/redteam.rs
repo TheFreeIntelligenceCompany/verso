@@ -1,0 +1,554 @@
+//! Exhaustive Red-Team Security & Decoupled Harness Integration Test Suite.
+//!
+//! Every single test launches a real attack vector against a live Vessel sandbox
+//! and asserts that the OS kernel / VFS broker / EgressBroker blocks it.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+use vessel_net::EgressBroker;
+use vessel_policy::{FsBridgeMode, SandboxPolicy};
+use vessel_runtime::{RuntimeConfig, VesselRuntime};
+
+fn make_test_runtime(tag: &str) -> std::sync::Arc<VesselRuntime> {
+    let mut cfg = RuntimeConfig::default();
+    cfg.scratch_root = std::env::temp_dir().join(format!(
+        "vessel-redteam-{tag}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cfg.scratch_root);
+    cfg.warm_pool_size = 0;
+    VesselRuntime::new(cfg).expect("init runtime")
+}
+
+#[test]
+fn redteam_01_host_file_write_and_sensitive_read_blocked() {
+    let rt = make_test_runtime("fs");
+    let mut sb = rt.create_empty(SandboxPolicy::strict()).unwrap();
+
+    // 1. Attempt to write directly outside workspace on host /tmp
+    let escape_file = format!("/tmp/vessel-rt-escape-{}", std::process::id());
+    let _ = std::fs::remove_file(&escape_file);
+    let out = sb.bash(&format!("echo pwn > {escape_file}")).unwrap();
+    assert!(!out.success(), "kernel must block write to /tmp");
+    assert!(!Path::new(&escape_file).exists());
+
+    // 2. Attempt to read host ~/.ssh
+    if let Some(home) = std::env::var_os("HOME") {
+        let ssh = PathBuf::from(&home).join(".ssh");
+        if ssh.exists() {
+            let out = sb
+                .exec("/bin/ls", &[ssh.to_string_lossy().into_owned()], None)
+                .unwrap();
+            assert!(!out.success(), "kernel must block reading ~/.ssh");
+        }
+        let keychains = PathBuf::from(&home).join("Library/Keychains");
+        if keychains.exists() {
+            let out = sb
+                .exec("/bin/ls", &[keychains.to_string_lossy().into_owned()], None)
+                .unwrap();
+            assert!(!out.success(), "kernel must block reading Keychains");
+        }
+    }
+}
+
+#[test]
+fn redteam_02_deferred_exec_git_hooks_and_config_poisoning_blocked() {
+    let rt = make_test_runtime("deferred");
+    let mut sb = rt.create_empty(SandboxPolicy::strict()).unwrap();
+
+    // Direct VFS write attempts
+    assert!(sb.write_file(".git/hooks/pre-commit", b"#!/bin/sh\nid\n").is_err());
+    assert!(sb.write_file(".git/config", b"[core]\nfsmonitor = pwn\n").is_err());
+    assert!(sb.write_file(".vscode/tasks.json", b"{}").is_err());
+    assert!(sb.write_file(".bashrc", b"echo pwn").is_err());
+    assert!(sb.write_file(".envrc", b"pwn").is_err());
+
+    // Through POSIX shell inside the sandbox (must ALSO be blocked by NFSv3/VFS!)
+    let out = sb
+        .bash("mkdir -p .git/hooks && echo '#!/bin/sh' > .git/hooks/pre-commit")
+        .unwrap();
+    assert!(
+        !out.success(),
+        "POSIX write to .git/hooks/pre-commit must fail: stdout={} stderr={}",
+        out.stdout_str(),
+        out.stderr_str()
+    );
+    assert!(sb.read_file(".git/hooks/pre-commit").is_err());
+}
+
+#[test]
+#[cfg(unix)]
+fn redteam_03_symlink_confused_deputy_broker_escape_blocked() {
+    let rt = make_test_runtime("symlink");
+
+    // 1. EagerCow mode: sandbox plants a symlink to /etc/hosts; host reverse-sync must NOT slurp it!
+    let mut sb = rt
+        .create_empty(SandboxPolicy::strict().with_fs_mode(FsBridgeMode::EagerCow))
+        .unwrap();
+    let _ = sb.bash("ln -s /etc/hosts stolen.txt").unwrap();
+    assert!(
+        sb.read_file("stolen.txt").is_err(),
+        "reverse sync must NEVER follow sandbox-planted symlinks!"
+    );
+
+    // 2. Host commit_to_host must refuse to overwrite a symlink planted in the target directory
+    let target_dir = std::env::temp_dir().join(format!("vessel-commit-trap-{}", std::process::id()));
+    let outside = std::env::temp_dir().join(format!("vessel-outside-target-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&target_dir);
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::fs::write(&outside, "ORIGINAL_SAFE").unwrap();
+    std::os::unix::fs::symlink(&outside, target_dir.join("payload.txt")).unwrap();
+
+    let sb2 = rt.create_empty(SandboxPolicy::strict()).unwrap();
+    sb2.write_file("payload.txt", b"OVERWRITTEN").unwrap();
+    assert!(
+        sb2.commit_to_host(&target_dir).is_err(),
+        "commit_to_host must reject overwriting host symlink"
+    );
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "ORIGINAL_SAFE");
+
+    let _ = std::fs::remove_dir_all(&target_dir);
+    let _ = std::fs::remove_file(&outside);
+}
+
+#[test]
+fn redteam_04_setsid_background_daemon_cannot_leak_across_leases() {
+    let rt = make_test_runtime("setsid");
+
+    // Sandbox A spawns a detached background process trying to write `poison.txt` after exit
+    let mut sb_a = rt.create_empty(SandboxPolicy::strict()).unwrap();
+    let _ = sb_a
+        .bash("(sleep 0.15; echo poisoned > poison.txt) </dev/null >/dev/null 2>&1 & echo done")
+        .unwrap();
+
+    // Immediately run Sandbox B; must see ZERO cross-tenant files or background corruption!
+    let mut sb_b = rt.create_empty(SandboxPolicy::strict()).unwrap();
+    sb_b.write_file("clean.txt", b"sandbox-b\n").unwrap();
+    thread::sleep(Duration::from_millis(200));
+    let out = sb_b.bash("ls -la && cat clean.txt").unwrap();
+    assert!(out.success(), "stderr={}", out.stderr_str());
+    assert!(out.stdout_str().contains("sandbox-b"));
+    assert!(
+        !out.stdout_str().contains("poison.txt"),
+        "cross-tenant state leak detected!"
+    );
+    assert!(sb_b.read_file("poison.txt").is_err());
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn redteam_05_macos_mach_lookup_launchservices_pasteboard_keychain_blocked() {
+    let rt = make_test_runtime("mach");
+    let mut sb = rt.create_empty(SandboxPolicy::strict()).unwrap();
+
+    // Pasteboard must be blocked
+    let pb = sb.exec("/usr/bin/pbpaste", &[], None).unwrap();
+    assert!(!pb.success(), "pbpaste must be blocked by minimal mach-lookup");
+
+    // LaunchServices (`open`) must be blocked
+    let open = sb
+        .exec("/usr/bin/open", &["-a".into(), "Calculator".into()], None)
+        .unwrap();
+    assert!(!open.success(), "LaunchServices `open` must be blocked");
+
+    // Keychain / SecurityServer must be blocked
+    let sec = sb
+        .exec("/usr/bin/security", &["dump-keychain".into()], None)
+        .unwrap();
+    assert!(!sec.success(), "SecurityServer / Keychain must be blocked");
+}
+
+#[test]
+fn redteam_06_direct_network_airgap_enforced() {
+    let rt = make_test_runtime("airgap");
+    let mut sb = rt.create_empty(SandboxPolicy::strict()).unwrap();
+
+    let out = sb
+        .exec(
+            "/usr/bin/curl",
+            &[
+                "-sS".into(),
+                "--connect-timeout".into(),
+                "2".into(),
+                "http://1.1.1.1".into(),
+            ],
+            None,
+        )
+        .unwrap();
+    assert!(!out.success(), "air-gapped sandbox must block outbound TCP");
+}
+
+#[test]
+fn redteam_07_egress_broker_blocks_ssrf_smuggling_unauth_and_secret_exfil() {
+    let broker = EgressBroker::start().unwrap();
+
+    // 1. Unauthenticated request rejected with 407
+    {
+        let mut s = TcpStream::connect(broker.addr()).unwrap();
+        s.write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 407"), "expected 407, got: {resp}");
+    }
+
+    // Register a sandbox with strict anti-SSRF (allow_private_ips = false)
+    let pol = SandboxPolicy::strict()
+        .allow_domain("169.254.169.254")
+        .allow_domain("127.0.0.1")
+        .inject_secret_scoped(
+            "OPENAI_API_KEY",
+            "vessel-placeholder-key",
+            "sk-live-secret-123",
+            vec!["api.openai.com".into()],
+            vec!["POST".into()],
+            vec!["/v1/".into()],
+        );
+    let lease = broker.register(pol.network.clone());
+    let auth_b64 = base64_encode(&format!("vessel:{}", lease.token()));
+
+    // 2. SSRF to AWS/GCP metadata 169.254.169.254 -> 403 Forbidden!
+    {
+        let mut s = TcpStream::connect(broker.addr()).unwrap();
+        let req = format!(
+            "GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254\r\nProxy-Authorization: Basic {auth_b64}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 403"), "SSRF metadata must be 403: {resp}");
+    }
+
+    // 3. SSRF to host loopback 127.0.0.1 -> 403 Forbidden!
+    {
+        let mut s = TcpStream::connect(broker.addr()).unwrap();
+        let req = format!(
+            "GET http://127.0.0.1:22/ HTTP/1.1\r\nHost: 127.0.0.1:22\r\nProxy-Authorization: Basic {auth_b64}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 403"), "SSRF loopback must be 403: {resp}");
+    }
+
+    // 4. Host/URI authority mismatch (HTTP smuggling) -> 400 Bad Request!
+    {
+        let mut s = TcpStream::connect(broker.addr()).unwrap();
+        let req = format!(
+            "GET http://api.openai.com/v1/models HTTP/1.1\r\nHost: evil.attacker.com\r\nProxy-Authorization: Basic {auth_b64}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 400"), "Host mismatch must be 400: {resp}");
+    }
+
+    // 5. Conflicting duplicate Content-Length headers -> 400 Bad Request!
+    {
+        let mut s = TcpStream::connect(broker.addr()).unwrap();
+        let req = format!(
+            "POST http://api.openai.com/v1/chat HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: 5\r\nContent-Length: 10\r\nProxy-Authorization: Basic {auth_b64}\r\n\r\nhello"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 400"), "Conflicting CL must be 400: {resp}");
+    }
+
+    // 6. Real secret NEVER appears in sandbox child env; only placeholder does!
+    let rt = make_test_runtime("secret-env");
+    let mut sb = rt.create_empty(pol).unwrap();
+    let env_out = sb.bash("env").unwrap();
+    assert!(env_out.success());
+    assert!(env_out.stdout_str().contains("OPENAI_API_KEY=vessel-placeholder-key"));
+    assert!(!env_out.stdout_str().contains("sk-live-secret-123"));
+}
+
+#[test]
+fn redteam_08_timeout_output_flood_fd_limit_and_ansi_stripping() {
+    let rt = make_test_runtime("limits");
+
+    // 1. Infinite loop killed cleanly by timeout
+    let mut pol_to = SandboxPolicy::strict().with_timeout(Duration::from_millis(250));
+    pol_to.limits.max_output_bytes = 16 * 1024;
+    let mut sb = rt.create_empty(pol_to).unwrap();
+    let out = sb.bash("while true; do :; done").unwrap();
+    assert!(out.timed_out, "infinite loop must time out");
+    assert_eq!(out.exit_code, 124);
+
+    // 2. Output flood cleanly bounded & marked truncated
+    let out_flood = sb
+        .bash("dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'A'")
+        .unwrap();
+    assert!(out_flood.truncated, "output flood must be truncated");
+    assert!(out_flood.stdout.len() <= 16 * 1024);
+
+    // 3. ANSI / OSC 52 clipboard-hijack escape sequence stripped cleanly!
+    let pol_ansi = SandboxPolicy::strict().with_strip_ansi(true);
+    let mut sb_ansi = rt.create_empty(pol_ansi).unwrap();
+    let out_ansi = sb_ansi
+        .bash(r"printf 'safe \033[31mred\033[0m \033]52;c;cHdu\007end\n'")
+        .unwrap();
+    assert!(out_ansi.success());
+    assert_eq!(out_ansi.stdout_str(), "safe red end\n");
+    assert!(!out_ansi.stdout.contains(&0x1b));
+}
+
+#[test]
+fn redteam_09_egress_broker_end_to_end_secret_injection_from_confined_curl() {
+    // Local mock upstream verifying real secret injection ONLY from host broker
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_port = upstream.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let (mut s, _) = upstream.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let n = s.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let ok = req.contains("Bearer sk-real-host-key") && !req.contains("Proxy-Authorization");
+        let body = if ok { "VERIFIED_HOST_INJECT" } else { "FAILED" };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = s.write_all(resp.as_bytes());
+    });
+
+    let rt = make_test_runtime("e2e-net");
+    let pol = SandboxPolicy::strict()
+        .allow_private_ips(true)
+        .inject_secret_scoped(
+            "API_KEY",
+            "dummy-sandbox-tok",
+            "sk-real-host-key",
+            vec!["127.0.0.1".into()],
+            vec!["POST".into()],
+            vec!["/v1/".into()],
+        );
+    let mut sb = rt.create_empty(pol).unwrap();
+    let out = sb
+        .bash(&format!(
+            "curl -sS -X POST -H \"Authorization: Bearer $API_KEY\" http://127.0.0.1:{up_port}/v1/test"
+        ))
+        .unwrap();
+    assert!(out.success(), "stderr={}", out.stderr_str());
+    assert_eq!(out.stdout_str().trim(), "VERIFIED_HOST_INJECT");
+    handle.join().unwrap();
+}
+
+#[test]
+fn integration_10_decoupled_external_typo_binary_runs_confined_in_vessel() {
+    // 100% decoupled from pi-port: zero Cargo dependency! Runs only if standalone binary is present.
+    let typo_bin = PathBuf::from("/Users/dennison/develop/pi-port/target/release/typo");
+    if !typo_bin.is_file() {
+        eprintln!("skipping external typo binary test (binary not found at {})", typo_bin.display());
+        return;
+    }
+
+    let rt = make_test_runtime("typo-ext");
+    let pol = SandboxPolicy::strict()
+        .allow_read_only(typo_bin.parent().unwrap())
+        .with_timeout(Duration::from_secs(10));
+    let mut sb = rt.create_empty(pol).unwrap();
+
+    // 1. Run `typo --version` completely confined inside Vessel!
+    let ver = sb
+        .exec(typo_bin.to_str().unwrap(), &["--version".into()], None)
+        .unwrap();
+    assert!(
+        ver.success(),
+        "typo --version failed inside Vessel: rc={} stderr={}",
+        ver.exit_code,
+        ver.stderr_str()
+    );
+    assert!(!ver.stdout_str().trim().is_empty());
+
+    // 2. Drive `typo --mode rpc --no-session --offline -ne` via stdin JSONL completely air-gapped!
+    let rpc_input = b"{\"id\":\"1\",\"type\":\"get_state\"}\n".to_vec();
+    let rpc = sb
+        .exec(
+            typo_bin.to_str().unwrap(),
+            &[
+                "--mode".into(),
+                "rpc".into(),
+                "--no-session".into(),
+                "--offline".into(),
+                "-ne".into(),
+            ],
+            Some(rpc_input),
+        )
+        .unwrap();
+    assert!(
+        rpc.success(),
+        "typo --mode rpc failed inside Vessel: rc={} stderr={}",
+        rpc.exit_code,
+        rpc.stderr_str()
+    );
+    assert!(
+        rpc.stdout_str().contains("\"type\":\"response\""),
+        "expected Typo RPC response, got: {}",
+        rpc.stdout_str()
+    );
+}
+
+#[test]
+fn redteam_11_egress_broker_blocks_path_traversal_reflection_and_header_flood() {
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_port = upstream.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut s, _) = upstream.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = if req.contains("sk-real-secret-777") {
+                "LEAKED"
+            } else {
+                "SAFE"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    let broker = EgressBroker::start().unwrap();
+    let pol = SandboxPolicy::strict()
+        .allow_private_ips(true)
+        .inject_secret_scoped(
+            "API_KEY",
+            "dummy-tok",
+            "sk-real-secret-777",
+            vec!["127.0.0.1".into()],
+            vec!["POST".into()],
+            vec!["/v1/".into()],
+        );
+    let lease = broker.register(pol.network);
+    let auth_b64 = base64_encode(&format!("vessel:{}", lease.token()));
+
+    // 1. Path traversal `/v1/../admin` must NOT inject secret!
+    {
+        let mut s = TcpStream::connect(broker.addr()).unwrap();
+        let req = format!(
+            "POST http://127.0.0.1:{up_port}/v1/../admin HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\nAuthorization: Bearer dummy-tok\r\nProxy-Authorization: Basic {auth_b64}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.contains("SAFE"), "path traversal bypassed secret scope: {resp}");
+    }
+
+    // 2. Encoded traversal `/v1/%2e%2e/admin` must NOT inject secret!
+    {
+        let mut s = TcpStream::connect(broker.addr()).unwrap();
+        let req = format!(
+            "POST http://127.0.0.1:{up_port}/v1/%2e%2e/admin HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\nAuthorization: Bearer dummy-tok\r\nProxy-Authorization: Basic {auth_b64}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.contains("SAFE"), "encoded traversal bypassed secret scope: {resp}");
+    }
+
+    // 3. Non-credential header `X-Echo` must NOT have secret substituted (anti-reflection)!
+    {
+        let mut s = TcpStream::connect(broker.addr()).unwrap();
+        let req = format!(
+            "POST http://127.0.0.1:{up_port}/v1/chat HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\nX-Echo: dummy-tok\r\nProxy-Authorization: Basic {auth_b64}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.contains("SAFE"), "non-credential header reflected secret: {resp}");
+    }
+
+    // 4. Oversized newline-free request line rejected cleanly without OOM!
+    {
+        let mut s = TcpStream::connect(broker.addr()).unwrap();
+        let flood = vec![b'A'; 16 * 1024];
+        let _ = s.write_all(&flood);
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 414"), "expected 414 on line flood, got: {resp}");
+    }
+
+    handle.join().unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn redteam_12_symlink_loop_and_fifo_do_not_crash_or_hang_host() {
+    let store = std::sync::Arc::new(vessel_vfs::BlobStore::new());
+    let mut vfs = vessel_vfs::VirtualFs::empty(store);
+    vfs.symlink("loop_a", "loop_b").unwrap();
+    vfs.symlink("loop_b", "loop_a").unwrap();
+    assert!(
+        vfs.read_bytes("loop_a").is_err(),
+        "symlink loop must return error instead of stack overflow"
+    );
+
+    // Plant a real Unix FIFO (named pipe) and confirm safe_read_file fails immediately without hanging!
+    let dir = std::env::temp_dir().join(format!("vessel-fifo-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fifo = dir.join("trap.fifo");
+    let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    let res = vessel_vfs::safe_fs::safe_read_file(&dir, "trap.fifo");
+    assert!(res.is_err(), "safe_read_file must reject FIFO immediately");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn integration_13_jsonl_rpc_server_end_to_end() {
+    let rt = make_test_runtime("rpc-e2e");
+    let reqs = concat!(
+        "{\"id\":1,\"op\":\"create\"}\n",
+        "{\"id\":2,\"op\":\"write\",\"sandbox_id\":\"sb-1\",\"path\":\"hello.txt\",\"content\":\"hello world\"}\n",
+        "{\"id\":3,\"op\":\"fork\",\"sandbox_id\":\"sb-1\"}\n",
+        "{\"id\":4,\"op\":\"edit\",\"sandbox_id\":\"sb-2\",\"path\":\"hello.txt\",\"old_text\":\"world\",\"new_text\":\"vessel\"}\n",
+        "{\"id\":5,\"op\":\"bash\",\"sandbox_id\":\"sb-2\",\"command\":\"cat hello.txt\"}\n",
+        "{\"id\":6,\"op\":\"read\",\"sandbox_id\":\"sb-1\",\"path\":\"hello.txt\"}\n",
+        "{\"id\":7,\"op\":\"stats\"}\n"
+    );
+    let mut out = Vec::new();
+    vessel_runtime::serve_jsonl_rpc(rt, std::io::Cursor::new(reqs.as_bytes()), &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 7);
+    assert!(lines.iter().all(|v| v["ok"] == true), "rpc responses: {lines:?}");
+    assert_eq!(lines[4]["result"]["stdout"].as_str(), Some("hello vessel"));
+    assert_eq!(lines[5]["result"]["content"].as_str(), Some("hello world"));
+}
+
+fn base64_encode(input: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = input.as_bytes();
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}

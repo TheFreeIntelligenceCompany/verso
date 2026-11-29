@@ -1,0 +1,11 @@
+[package]
+name = "vessel-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Host-side HTTP/HTTPS egress proxy with domain allowlisting and zero-trust API key injection"
+
+[dependencies]
+vessel-policy.workspace = true
+thiserror.workspace = true

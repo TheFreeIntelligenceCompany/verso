@@ -1,0 +1,19 @@
+[package]
+name = "vessel-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "High-density Sandbox runtime, warm kernel-confined worker pool, adaptive host governor, and JSONL RPC server"
+
+[dependencies]
+vessel-policy.workspace = true
+vessel-vfs.workspace = true
+vessel-sys.workspace = true
+vessel-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "vessel-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cross-platform OS kernel sandbox backends (macOS Seatbelt, Linux Namespaces/Landlock/Seccomp/cgroups, Windows AppContainer/Jobs)"
+
+[dependencies]
+vessel-policy.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

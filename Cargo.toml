@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/vessel-policy",
+    "crates/vessel-vfs",
+    "crates/vessel-sys",
+    "crates/vessel-net",
+    "crates/vessel-runtime",
+    "crates/vessel-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+authors = ["dennisonbertram"]
+repository = "https://github.com/TheFreeIntelligenceCompany/vessel"
+
+[workspace.dependencies]
+vessel-policy = { path = "crates/vessel-policy" }
+vessel-vfs = { path = "crates/vessel-vfs" }
+vessel-sys = { path = "crates/vessel-sys" }
+vessel-net = { path = "crates/vessel-net" }
+vessel-runtime = { path = "crates/vessel-runtime" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+libc = "0.2"
+regex = { version = "1", default-features = false, features = ["std", "unicode-case"] }
+glob = "0.3"
+thiserror = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

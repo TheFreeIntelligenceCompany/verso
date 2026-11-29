@@ -1,0 +1,19 @@
+[package]
+name = "vessel-vfs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "O(1) Persistent HAMT Copy-on-Write VirtualFS, bounded disk-backed CAS, safe host FS broker, and multiplexed loopback NFSv3 mount"
+
+[dependencies]
+vessel-policy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+regex.workspace = true
+glob.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
