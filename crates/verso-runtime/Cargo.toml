@@ -1,0 +1,19 @@
+[package]
+name = "verso-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "High-density Sandbox runtime, warm kernel-confined worker pool, adaptive host governor, and JSONL RPC server"
+
+[dependencies]
+verso-policy.workspace = true
+verso-vfs.workspace = true
+verso-sys.workspace = true
+verso-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

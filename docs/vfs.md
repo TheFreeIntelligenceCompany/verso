@@ -1,10 +1,10 @@
-# Virtual Filesystem, CAS, `safe_fs`, CoW & NFSv3 (`vessel-vfs`)
+# Virtual Filesystem, CAS, `safe_fs`, CoW & NFSv3 (`verso-vfs`)
 
-`vessel-vfs` provides the persistent copy-on-write filesystem layer, content-addressed blob storage, confused-deputy-proof host FS operations, selective native CoW projection, and pure-Rust RFC 1813 NFSv3 server.
+`verso-vfs` provides the persistent copy-on-write filesystem layer, content-addressed blob storage, confused-deputy-proof host FS operations, selective native CoW projection, and pure-Rust RFC 1813 NFSv3 server.
 
 ---
 
-## 1. 16-Way Persistent HAMT (`crates/vessel-vfs/src/ptree.rs`)
+## 1. 16-Way Persistent HAMT (`crates/verso-vfs/src/ptree.rs`)
 
 `PersistentMap<K, V>` is a zero-dependency, 100% safe-Rust 16-way Hash Array Mapped Trie (`BITS = 4`, `MAX_DEPTH = 16` levels covering 64-bit hashes):
 
@@ -15,7 +15,7 @@
 
 ---
 
-## 2. Sharded Disk-Backed Content-Addressed Store (`crates/vessel-vfs/src/store.rs`)
+## 2. Sharded Disk-Backed Content-Addressed Store (`crates/verso-vfs/src/store.rs`)
 
 `BlobStore` deduplicates identical file contents across every sandbox and snapshot by SHA-256 (`BlobHash([u8; 32])`):
 
@@ -31,7 +31,7 @@
 
 ---
 
-## 3. `VirtualFs` (`crates/vessel-vfs/src/vfs.rs`)
+## 3. `VirtualFs` (`crates/verso-vfs/src/vfs.rs`)
 
 `VirtualFs` layers a persistent overlay (`PersistentMap<String, OverlayEntry>`) over an optional read-only `base_host_dir`:
 
@@ -44,12 +44,12 @@
   - `normalize_vpath` rejects `\0`, Windows prefixes, and `..` escaping above root (`VfsError::InvalidPath`).
   - Symlink reads cap recursion depth at **16** (`VfsError::SymlinkEscape` on loops like `loop_a <-> loop_b`).
   - When `reject_symlink_writes = true` (default), `symlink()` rejects targets starting with `/` or containing `..`, and `commit_to_host()` refuses to commit symlinks.
-  - When `allow_deferred_exec_paths = false` (default), writes/edits/truncates/chmods/mkdirs/symlinks/removes/renames/commits targeting `vessel_policy::is_deferred_exec_path()` return `VfsError::DeferredExecBlocked`.
+  - When `allow_deferred_exec_paths = false` (default), writes/edits/truncates/chmods/mkdirs/symlinks/removes/renames/commits targeting `verso_policy::is_deferred_exec_path()` return `VfsError::DeferredExecBlocked`.
   - `grep()` skips files `> 4 MiB` and binary files (NUL byte in first 512 bytes).
 
 ---
 
-## 4. Confused-Deputy-Proof Host FS Broker (`crates/vessel-vfs/src/safe_fs.rs`)
+## 4. Confused-Deputy-Proof Host FS Broker (`crates/verso-vfs/src/safe_fs.rs`)
 
 Whenever the privileged host process reads from a base/materialized workspace or commits sandbox diffs to a host directory (`commit_to_host`), `safe_fs` defeats symlink races, hardlink overwrites, and FIFO hangs:
 
@@ -58,7 +58,7 @@ Whenever the privileged host process reads from a base/materialized workspace or
 | `open_root_dir` | Opens root with `O_RDONLY \| O_DIRECTORY \| O_CLOEXEC` into an `OwnedFd`. |
 | `open_parent_dir_nofollow` | Walks path segments component-by-component using `openat(..., O_RDONLY \| O_DIRECTORY \| O_NOFOLLOW \| O_CLOEXEC)` (and `mkdirat` when creating parents). Maps `ELOOP`/`ENOTDIR` to `VfsError::SymlinkEscape`. |
 | `safe_read_file` | Opens leaf with `openat(..., O_RDONLY \| O_NOFOLLOW \| O_NONBLOCK \| O_CLOEXEC)`, verifies `meta.is_file()` (immediately rejecting FIFOs/devices/dirs without blocking!), and caps read length at `MAX_VFS_FILE_BYTES` (`64 MiB`). |
-| `safe_write_file` | Checks `fstatat(..., AT_SYMLINK_NOFOLLOW)` to reject existing symlinks, creates a unique temp file `.vessel-tmp-<pid>-<seq>` with `O_WRONLY \| O_CREAT \| O_EXCL \| O_NOFOLLOW \| O_CLOEXEC`, writes bytes, `fchmod`s mode, and publishes atomically via `renameat` inside the pinned `parent_fd` — **never overwriting a pre-existing hardlinked inode in place**. |
+| `safe_write_file` | Checks `fstatat(..., AT_SYMLINK_NOFOLLOW)` to reject existing symlinks, creates a unique temp file `.verso-tmp-<pid>-<seq>` with `O_WRONLY \| O_CREAT \| O_EXCL \| O_NOFOLLOW \| O_CLOEXEC`, writes bytes, `fchmod`s mode, and publishes atomically via `renameat` inside the pinned `parent_fd` — **never overwriting a pre-existing hardlinked inode in place**. |
 | `safe_mkdir_all` | Creates directory via `mkdirat`, verifying with `fstatat(AT_SYMLINK_NOFOLLOW)` that an existing entry is not a symlink. |
 | `safe_remove_entry` | Unlinks leaf via `unlinkat` (falling back to `AT_REMOVEDIR` on `EISDIR`/`EPERM`). |
 
@@ -66,7 +66,7 @@ Whenever the privileged host process reads from a base/materialized workspace or
 
 ---
 
-## 5. Selective Native CoW Materializer (`crates/vessel-vfs/src/cow.rs`)
+## 5. Selective Native CoW Materializer (`crates/verso-vfs/src/cow.rs`)
 
 `MaterializedWorkspace` projects a `VirtualFs` onto a real host directory for Linux/Windows execution or `--mode cow` (`FsBridgeMode::EagerCow`):
 
@@ -80,9 +80,9 @@ Whenever the privileged host process reads from a base/materialized workspace or
 
 ---
 
-## 6. Pure-Rust Loopback NFSv3 + MOUNTv3 Server (`crates/vessel-vfs/src/nfsv3.rs`)
+## 6. Pure-Rust Loopback NFSv3 + MOUNTv3 Server (`crates/verso-vfs/src/nfsv3.rs`)
 
-On macOS, Vessel mounts a single pure-Rust RFC 1813 NFSv3 + MOUNTv3 TCP server on `127.0.0.1:<port>` with **zero kernel extensions, zero FUSE, and zero root privileges** using:
+On macOS, Verso mounts a single pure-Rust RFC 1813 NFSv3 + MOUNTv3 TCP server on `127.0.0.1:<port>` with **zero kernel extensions, zero FUSE, and zero root privileges** using:
 
 ```text
 /sbin/mount_nfs -o locallocks,vers=3,tcp,port=<port>,mountport=<port>,soft,intr,rdirplus,actimeo=0,nonegnamecache 127.0.0.1:/ <mount_point>

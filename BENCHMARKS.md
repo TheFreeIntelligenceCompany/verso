@@ -1,4 +1,4 @@
-# Vessel Benchmarks
+# Verso Benchmarks
 
 All numbers below were measured empirically on real hardware with **zero Docker daemon, zero root privileges, and zero kernel extensions**. For full overnight stress tests, kernel `/proc/self/smaps_rollup` accounting, and real-LLM / 300-agent `typo` hardware concurrency sweeps, see [EVIDENCE.md](EVIDENCE.md).
 
@@ -10,15 +10,15 @@ All numbers below were measured empirically on real hardware with **zero Docker 
 RUSTFLAGS="-D warnings" cargo build --release
 
 # Standard whole-host benchmark + 100,000-file × 1,000-branch zero-walk torture test
-./target/release/vessel bench --sandboxes 1000 --execs 100 --dir /path/to/git/repo --torture-100k
+./target/release/verso bench --sandboxes 1000 --execs 100 --dir /path/to/git/repo --torture-100k
 
 # Extraordinary-evidence scale proofs (500k live sandboxes, forced disk-CAS spill, egress leases)
-./target/release/vessel bench --prove-scale 500000
-./target/release/vessel bench --prove-scale 100000 --payload-bytes 4096
-./target/release/vessel bench --prove-scale 100000 --with-egress
+./target/release/verso bench --prove-scale 500000
+./target/release/verso bench --prove-scale 100000 --payload-bytes 4096
+./target/release/verso bench --prove-scale 100000 --with-egress
 
 # Truly simultaneous overlapping confined OS processes proof
-./target/release/vessel bench --concurrent-procs 128
+./target/release/verso bench --concurrent-procs 128
 ```
 
 ---
@@ -100,4 +100,4 @@ Generates **100,000 real files** on disk (`100 dirs × 1,000 files`), pins the b
 
 - **Whole-Tree RSS:** Measured via `/bin/ps -o rss=` over the engine PID plus all parked worker PIDs (and cross-checked with `/proc/self/smaps_rollup` and `/proc/meminfo` `MemAvailable` on Linux in `--prove-scale`), rather than `RUSAGE_SELF` alone.
 - **Foreground Responsiveness:** A normal-priority thread sleeps in 2 ms intervals throughout parallel bursts and records wakeup overshoot (`actual - 2 ms`).
-- **macOS `git` performance:** `vessel-policy` places `/Library/Developer/CommandLineTools/usr/bin` ahead of `/usr/bin` in child `PATH` and sets `SDKROOT` automatically so `git`, `rustc`, `cc`, and `clang` bypass Apple's `xcrun` shims cleanly under minimal `mach-lookup`.
+- **macOS `git` performance:** `verso-policy` places `/Library/Developer/CommandLineTools/usr/bin` ahead of `/usr/bin` in child `PATH` and sets `SDKROOT` automatically so `git`, `rustc`, `cc`, and `clang` bypass Apple's `xcrun` shims cleanly under minimal `mach-lookup`.

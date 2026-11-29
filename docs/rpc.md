@@ -1,9 +1,9 @@
-# Duplex Concurrent JSONL RPC Reference (`vessel rpc`)
+# Duplex Concurrent JSONL RPC Reference (`verso rpc`)
 
-`vessel rpc` (`crates/vessel-runtime/src/rpc.rs`) exposes a newline-delimited JSON (JSONL) control plane over `stdin` / `stdout` so any external orchestrator (TypeScript, Python, Go, Rust, or coding-agent harnesses like Typo) can drive hundreds or thousands of Vessel sandboxes over a single pipe.
+`verso rpc` (`crates/verso-runtime/src/rpc.rs`) exposes a newline-delimited JSON (JSONL) control plane over `stdin` / `stdout` so any external orchestrator (TypeScript, Python, Go, Rust, or coding-agent harnesses like Typo) can drive hundreds or thousands of Verso sandboxes over a single pipe.
 
 ```sh
-vessel rpc [--warm-pool <N>] [--max-concurrent <N>]
+verso rpc [--warm-pool <N>] [--max-concurrent <N>]
 ```
 
 ---
@@ -11,10 +11,10 @@ vessel rpc [--warm-pool <N>] [--max-concurrent <N>]
 ## 1. Concurrency & Framing Model
 
 - **Framing:** One JSON object per line on `stdin`; one JSON response object per line on `stdout` (flushed immediately). Empty/whitespace lines are ignored.
-- **Correlation:** Include any JSON value in `"id"` (integer, string, etc.) — Vessel echoes it verbatim in the response. Because `bash` and `exec` run concurrently, responses **may arrive out of order**; always match by `"id"`.
+- **Correlation:** Include any JSON value in `"id"` (integer, string, etc.) — Verso echoes it verbatim in the response. Because `bash` and `exec` run concurrently, responses **may arrive out of order**; always match by `"id"`.
 - **Fast vs. Concurrent Dispatch:**
   - All VFS and lifecycle ops (`stats`, `create`, `fork`, `destroy`, `read`, `write`, `edit`, `ls`, `grep`, `find`, `snapshot`, `restore`, `diff`) execute inline in microseconds on the reader thread.
-  - `bash` and `exec` spawn onto `std::thread::scope` worker threads immediately so multiple sandboxes can execute commands and coordinate over `$VESSEL_BUS_URL` simultaneously without head-of-line blocking.
+  - `bash` and `exec` spawn onto `std::thread::scope` worker threads immediately so multiple sandboxes can execute commands and coordinate over `$VERSO_BUS_URL` simultaneously without head-of-line blocking.
 - **Admission & Safety Limits:**
   - `MAX_RPC_INFLIGHT_EXECS = 256`: exceeding 256 concurrent in-flight RPC `bash`/`exec` calls immediately returns `{"ok": false, "error": "max inflight RPC executions reached"}`.
   - Actual OS process execution is additionally bounded by `HostGovernor` (`--max-concurrent`, default `(cpus - 2).clamp(2, 16)`).
@@ -77,11 +77,11 @@ Create a new empty sandbox or CoW sandbox layered over `base_dir`.
   | `timeout_ms` | `u64` | `30000` | Per-command execution timeout in milliseconds. |
   | `allowed_domains` | `string[]` | `[]` | Outbound domain allowlist (`api.openai.com`, `*.anthropic.com`, `*`). |
   | `allow_private_ips` | `bool` | `false` | Permit egress broker to connect to loopback/RFC1918 IPs. |
-  | `bus_channels` | `string[]` | `[]` | Authorized `$VESSEL_BUS_URL` channel names (or `["*"]`). |
+  | `bus_channels` | `string[]` | `[]` | Authorized `$VERSO_BUS_URL` channel names (or `["*"]`). |
   | `sender_id` | `string` | `<sandbox_id>` | Authenticated `from` identity stamped on published bus messages. |
   | `read_only_paths` | `string[]` | `[]` | Additional read-only host paths (e.g., toolchain dirs). |
   | `env` | `object` | `{}` | Explicit child environment variables (`{ "KEY": "VAL" }`). |
-  | `secrets` | `RpcSecretSpec[]` | `[]` | Zero-exposure host secret bindings: `{ "env_var": "MORPH_API_KEY", "host": "api.morphllm.com", "path_prefix": "/v1", "value": "optional-override" }`. If `value` is omitted, Vessel reads `env_var` from the host process environment. |
+  | `secrets` | `RpcSecretSpec[]` | `[]` | Zero-exposure host secret bindings: `{ "env_var": "MORPH_API_KEY", "host": "api.morphllm.com", "path_prefix": "/v1", "value": "optional-override" }`. If `value` is omitted, Verso reads `env_var` from the host process environment. |
 
 - **Result:**
   ```json
@@ -116,7 +116,7 @@ Write or overwrite a file directly in `VirtualFs` (enforces deferred-exec path p
 ### `edit`
 Exact single-match search-and-replace edit in `VirtualFs`. Fails if `old_text` matches 0 times or >1 times.
 
-- **Request:** `{"id": 6, "op": "edit", "sandbox_id": "sb-1", "path": "note.txt", "old_text": "hello", "new_text": "vessel"}`
+- **Request:** `{"id": 6, "op": "edit", "sandbox_id": "sb-1", "path": "note.txt", "old_text": "hello", "new_text": "verso"}`
 - **Result:** `{"edited": true}`
 
 ### `ls`
@@ -181,7 +181,7 @@ Execute a shell script via `/bin/sh -c <command>` (Unix) or `cmd /C <command>` (
   {
     "exit_code": 0,
     "timed_out": false,
-    "stdout": "vessel\n",
+    "stdout": "verso\n",
     "stderr": "",
     "duration_us": 4210,
     "truncated": false
@@ -194,7 +194,7 @@ Execute an explicit binary and argument array without shell interpolation.
 - **Request:** `{"id": 14, "op": "exec", "sandbox_id": "sb-1", "program": "/bin/cat", "args": ["note.txt"]}` (`args` optional, defaults to `[]`)
 - **Result:** Same schema as `bash`.
 
-> **Note:** `commit_to_host` and `delete` are available on the Rust `Sandbox` API (`docs/rust-api.md`), and `vessel run --commit` exposes host commits on the CLI; `vessel rpc` intentionally keeps host-directory mutation out of the RPC surface unless the orchestrator reads `diff`/`read` and applies changes itself.
+> **Note:** `commit_to_host` and `delete` are available on the Rust `Sandbox` API (`docs/rust-api.md`), and `verso run --commit` exposes host commits on the CLI; `verso rpc` intentionally keeps host-directory mutation out of the RPC surface unless the orchestrator reads `diff`/`read` and applies changes itself.
 
 ---
 
@@ -204,7 +204,7 @@ Execute an explicit binary and argument array without shell interpolation.
 import json, subprocess, threading
 
 proc = subprocess.Popen(
-    ["./target/release/vessel", "rpc", "--max-concurrent", "8"],
+    ["./target/release/verso", "rpc", "--max-concurrent", "8"],
     stdin=subprocess.PIPE,
     stdout=subprocess.PIPE,
     text=True,
@@ -249,12 +249,12 @@ def run_reviewer():
     results["reviewer"] = rpc(
         "bash",
         sandbox_id=b,
-        command='curl -sS "$VESSEL_BUS_URL/swarm?after=0&wait_ms=5000"',
+        command='curl -sS "$VERSO_BUS_URL/swarm?after=0&wait_ms=5000"',
     )
 
 t = threading.Thread(target=run_reviewer)
 t.start()
-rpc("bash", sandbox_id=a, command='curl -sS -X POST "$VESSEL_BUS_URL/swarm" -d "ready for review"')
+rpc("bash", sandbox_id=a, command='curl -sS -X POST "$VERSO_BUS_URL/swarm" -d "ready for review"')
 t.join()
 print("Reviewer received:", results["reviewer"]["stdout"])
 

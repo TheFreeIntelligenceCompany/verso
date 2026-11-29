@@ -1,0 +1,12 @@
+[package]
+name = "verso-policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Security policies, capability rules, resource caps, and secret bindings for Verso sandboxes"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

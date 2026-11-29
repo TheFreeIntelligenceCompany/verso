@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/vessel-policy",
-    "crates/vessel-vfs",
-    "crates/vessel-sys",
-    "crates/vessel-net",
-    "crates/vessel-runtime",
-    "crates/vessel-cli",
+    "crates/verso-policy",
+    "crates/verso-vfs",
+    "crates/verso-sys",
+    "crates/verso-net",
+    "crates/verso-runtime",
+    "crates/verso-cli",
 ]
 
 [workspace.package]
@@ -15,14 +15,14 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 authors = ["dennisonbertram"]
-repository = "https://github.com/TheFreeIntelligenceCompany/vessel"
+repository = "https://github.com/TheFreeIntelligenceCompany/verso"
 
 [workspace.dependencies]
-vessel-policy = { path = "crates/vessel-policy" }
-vessel-vfs = { path = "crates/vessel-vfs" }
-vessel-sys = { path = "crates/vessel-sys" }
-vessel-net = { path = "crates/vessel-net" }
-vessel-runtime = { path = "crates/vessel-runtime" }
+verso-policy = { path = "crates/verso-policy" }
+verso-vfs = { path = "crates/verso-vfs" }
+verso-sys = { path = "crates/verso-sys" }
+verso-net = { path = "crates/verso-net" }
+verso-runtime = { path = "crates/verso-runtime" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

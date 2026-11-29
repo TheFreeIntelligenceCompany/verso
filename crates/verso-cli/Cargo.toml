@@ -1,0 +1,28 @@
+[package]
+name = "verso-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Verso CLI, warm sandbox worker binary, JSONL RPC daemon, and 1,000-sandbox benchmark suite"
+
+[[bin]]
+name = "verso"
+path = "src/main.rs"
+
+[[bin]]
+name = "verso-worker"
+path = "src/worker.rs"
+
+[dependencies]
+verso-policy.workspace = true
+verso-vfs.workspace = true
+verso-sys.workspace = true
+verso-net.workspace = true
+verso-runtime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

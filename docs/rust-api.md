@@ -1,21 +1,21 @@
 # Rust Library API Guide
 
-Every layer of Vessel is usable directly as a Rust library crate (`edition = "2024"`, MSRV `1.89`). Most Rust embedders depend on `vessel-runtime` and `vessel-policy` (and optionally `vessel-vfs`, `vessel-net`, or `vessel-sys` for custom backends).
+Every layer of Verso is usable directly as a Rust library crate (`edition = "2024"`, MSRV `1.89`). Most Rust embedders depend on `verso-runtime` and `verso-policy` (and optionally `verso-vfs`, `verso-net`, or `verso-sys` for custom backends).
 
 ---
 
-## 1. Quick Start: Embedding `vessel-runtime`
+## 1. Quick Start: Embedding `verso-runtime`
 
 ```rust
 use std::path::Path;
 use std::time::Duration;
-use vessel_policy::SandboxPolicy;
-use vessel_runtime::{RuntimeConfig, VesselRuntime};
+use verso_policy::SandboxPolicy;
+use verso_runtime::{RuntimeConfig, VersoRuntime};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Boot one shared runtime (owns BlobStore, HostGovernor, EgressBroker,
     //    macOS MultiplexedNfsMount or Linux WarmWorkerPool).
-    let rt = VesselRuntime::new(RuntimeConfig::default())?;
+    let rt = VersoRuntime::new(RuntimeConfig::default())?;
 
     // 2. Pin a host repository in O(1) with zero host mutations.
     let policy = SandboxPolicy::strict()
@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ---
 
-## 2. `vessel-policy` Public API (`crates/vessel-policy/src/lib.rs`)
+## 2. `verso-policy` Public API (`crates/verso-policy/src/lib.rs`)
 
 ### Key Types
 - `PolicyError::Invalid(String)`
@@ -107,22 +107,22 @@ Helper functions:
 
 ---
 
-## 3. `vessel-runtime` Public API (`crates/vessel-runtime/src/lib.rs`)
+## 3. `verso-runtime` Public API (`crates/verso-runtime/src/lib.rs`)
 
 ### `RuntimeConfig`
 ```rust
 pub struct RuntimeConfig {
-    pub scratch_root: PathBuf,              // Default: <temp_dir>/vessel-rt-<pid>-<seq>-<64bit-rand>
+    pub scratch_root: PathBuf,              // Default: <temp_dir>/verso-rt-<pid>-<seq>-<64bit-rand>
     pub max_concurrent_execs: Option<usize>, // Default: None -> (cpus - 2).clamp(2, 16)
     pub warm_pool_size: usize,              // Default: (cpus - 2).clamp(2, 8)
-    pub worker_bin: Option<PathBuf>,        // Default: auto-discovered ($VESSEL_WORKER_BIN / sibling / parent)
+    pub worker_bin: Option<PathBuf>,        // Default: auto-discovered ($VERSO_WORKER_BIN / sibling / parent)
     pub enable_multiplexed_vfs: bool,       // Default: cfg!(target_os = "macos")
     pub max_blob_ram_bytes: usize,          // Default: 256 MiB
 }
 ```
 
-### `VesselRuntime` Methods
-- `VesselRuntime::new(config: RuntimeConfig) -> RuntimeResult<Arc<Self>>`
+### `VersoRuntime` Methods
+- `VersoRuntime::new(config: RuntimeConfig) -> RuntimeResult<Arc<Self>>`
 - `create_empty(self: &Arc<Self>, policy: SandboxPolicy) -> RuntimeResult<Sandbox>`
 - `create_from_dir(self: &Arc<Self>, host_dir: impl Into<PathBuf>, policy: SandboxPolicy) -> RuntimeResult<Sandbox>`
 - `blob_store(&self) -> &Arc<BlobStore>`
@@ -140,7 +140,7 @@ pub struct RuntimeConfig {
 
 ### Embedding the RPC Server
 ```rust
-use vessel_runtime::serve_jsonl_rpc;
+use verso_runtime::serve_jsonl_rpc;
 // Accepts any `BufRead` + `Write + Send` (stdio, Unix sockets, in-memory Cursors for tests)
 serve_jsonl_rpc(runtime, reader, writer)?;
 ```
@@ -158,7 +158,7 @@ let (reclaimed_blobs, reclaimed_bytes) = rt.blob_store().gc(&live);
 
 ---
 
-## 4. `vessel-net` Public API (`crates/vessel-net/src/lib.rs`)
+## 4. `verso-net` Public API (`crates/verso-net/src/lib.rs`)
 
 - `EgressBroker::start() -> Result<Arc<Self>, NetError>`
 - `EgressBroker::start_with_unix_socket(unix_socket: Option<PathBuf>) -> Result<Arc<Self>, NetError>`
@@ -174,7 +174,7 @@ let (reclaimed_blobs, reclaimed_bytes) = rt.blob_store().gc(&live);
 
 ---
 
-## 5. `vessel-sys` Public API (`crates/vessel-sys/src/lib.rs`)
+## 5. `verso-sys` Public API (`crates/verso-sys/src/lib.rs`)
 
 For plugging custom backends (e.g., Tier 2 MicroVM via Firecracker / `libkrun` / Apple `Virtualization.framework`, or Tier 3 Wasmtime):
 
@@ -190,4 +190,4 @@ pub trait IsolationBackend: Send + Sync {
 - `confine_current_process(workspace_root, tmp_dir, policy, extra_rw_paths) -> SysResult<()>`
 - `process::wait_with_limits(child, timeout, max_output_bytes, strip_ansi, started) -> SysResult<ExecOutput>`
 - `process::kill_process_tree(child)`
-- Platform modules: `vessel_sys::macos::MacOsSeatbeltBackend`, `vessel_sys::linux::LinuxKernelBackend`, `vessel_sys::windows::WindowsJobBackend`.
+- Platform modules: `verso_sys::macos::MacOsSeatbeltBackend`, `verso_sys::linux::LinuxKernelBackend`, `verso_sys::windows::WindowsJobBackend`.

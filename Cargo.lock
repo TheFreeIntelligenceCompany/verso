@@ -339,34 +339,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "vessel-cli"
+name = "verso-cli"
 version = "0.1.0"
 dependencies = [
  "libc",
  "serde",
  "serde_json",
  "thiserror",
- "vessel-net",
- "vessel-policy",
- "vessel-runtime",
- "vessel-sys",
- "vessel-vfs",
+ "verso-net",
+ "verso-policy",
+ "verso-runtime",
+ "verso-sys",
+ "verso-vfs",
 ]
 
 [[package]]
-name = "vessel-net"
+name = "verso-net"
 version = "0.1.0"
 dependencies = [
  "rustls",
  "serde",
  "serde_json",
  "thiserror",
- "vessel-policy",
+ "verso-policy",
  "webpki-roots 0.26.11",
 ]
 
 [[package]]
-name = "vessel-policy"
+name = "verso-policy"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -375,31 +375,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "vessel-runtime"
+name = "verso-runtime"
 version = "0.1.0"
 dependencies = [
  "libc",
  "serde",
  "serde_json",
  "thiserror",
- "vessel-net",
- "vessel-policy",
- "vessel-sys",
- "vessel-vfs",
+ "verso-net",
+ "verso-policy",
+ "verso-sys",
+ "verso-vfs",
 ]
 
 [[package]]
-name = "vessel-sys"
+name = "verso-sys"
 version = "0.1.0"
 dependencies = [
  "libc",
  "serde",
  "thiserror",
- "vessel-policy",
+ "verso-policy",
 ]
 
 [[package]]
-name = "vessel-vfs"
+name = "verso-vfs"
 version = "0.1.0"
 dependencies = [
  "glob",
@@ -409,7 +409,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
- "vessel-policy",
+ "verso-policy",
 ]
 
 [[package]]
