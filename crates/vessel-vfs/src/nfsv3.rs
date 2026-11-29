@@ -1205,9 +1205,38 @@ fn handle_nfs(
             };
             let g = slot.vfs.read().unwrap();
             let meta = g.metadata(&path).ok();
+            let allowed = match &meta {
+                Some(m) if m.file_type == FileType::File => {
+                    let mut bits = 0u32;
+                    if (m.mode & 0o444) != 0 {
+                        bits |= 0x01; // READ
+                    }
+                    if (m.mode & 0o222) != 0 {
+                        bits |= 0x04 | 0x08 | 0x10; // MODIFY | EXTEND | DELETE
+                    }
+                    if (m.mode & 0o111) != 0 {
+                        bits |= 0x20; // EXECUTE
+                    }
+                    bits
+                }
+                Some(m) if m.file_type == FileType::Directory => {
+                    let mut bits = 0u32;
+                    if (m.mode & 0o444) != 0 {
+                        bits |= 0x01; // READ
+                    }
+                    if (m.mode & 0o111) != 0 {
+                        bits |= 0x02; // LOOKUP
+                    }
+                    if (m.mode & 0o222) != 0 {
+                        bits |= 0x04 | 0x08 | 0x10; // MODIFY | EXTEND | DELETE
+                    }
+                    bits
+                }
+                _ => 0x3f,
+            };
             w.write_u32(NFS3_OK);
             w.write_post_op_attr(meta.as_ref().map(|m| (fh, m)), uid, gid);
-            w.write_u32(req_access & 0x3f);
+            w.write_u32(req_access & allowed);
         }
         5 => {
             // READLINK
