@@ -158,7 +158,7 @@ verso run --dir /path/to/repo --profile python --commit -- /bin/sh -c 'python3 f
 
 ## 5. `verso vm`
 
-Inspects or initializes optional Tier 2 hardware microVM assets (`~/.cache/verso/vm/<arch>/`) when compiled with `--features microvm`. On default builds (without `--features microvm`), prints a clear message explaining how to enable the optional feature.
+Inspects or initializes optional Tier 2 hardware microVM assets (`~/.cache/verso/vm/<arch>/`) when compiled with `--features microvm` (see [docs/microvm.md](microvm.md)). On default builds (without `--features microvm`), prints a clear message explaining how to enable the optional feature.
 
 ```sh
 verso vm status   # Show compiled backend, cached kernel/initrd/helper assets, and readiness

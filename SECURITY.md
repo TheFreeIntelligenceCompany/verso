@@ -18,7 +18,7 @@ Verso defends the host machine and sibling sandboxes against **compromised, bugg
 
 Verso defaults to **Tier 1 (`IsolationTier::NativeKernel`)** OS confinement behind `IsolationBackend` ([crates/verso-sys/src/lib.rs](crates/verso-sys/src/lib.rs)), sharing the host OS kernel for sub-millisecond startup, KiB idle memory, and 100k–500k parked sandboxes on a single machine.
 
-For **hostile untrusted multi-tenant workloads** requiring hardware-virtualized kernel isolation, Verso also provides an **optional, zero-bloat Tier 2 (`IsolationTier::MicroVm`)** backend behind `--features microvm` (off by default — zero extra dependencies or entitlements in default builds):
+For **hostile untrusted multi-tenant workloads** requiring hardware-virtualized kernel isolation, Verso also provides an **optional, zero-bloat Tier 2 (`IsolationTier::MicroVm`)** backend behind `--features microvm` (off by default — zero extra dependencies or entitlements in default builds; see [docs/microvm.md](docs/microvm.md)):
 - **macOS:** Dedicated ad-hoc signed Apple `Virtualization.framework` helper (`verso-vm-macos`, holding `com.apple.security.virtualization` outside the main `verso` binary) with a STDIN parent-liveness pipe (zero orphan VMs on host `SIGKILL`).
 - **Linux:** Pure-Rust Firecracker controller (`/dev/kvm` Unix API socket, `--seccomp-level 2`, optional `jailer`).
 - **Shared Linux guest PID 1 (`verso-guest-init`):** Static musl binary over `virtio-vsock` (port `5000` binary workspace sync with strict size/entry/path caps and transactional `VirtualFs::fork()` staging; zero guest NICs; optional port `5001` bounded `EgressBroker` relay preserving TLS 1.3 zero-exposure secret injection and `$VERSO_BUS_URL`).
@@ -66,10 +66,15 @@ For **hostile untrusted multi-tenant workloads** requiring hardware-virtualized 
 
 ## 3. Automated Red-Team & Integration Verification Suite (`crates/verso-runtime/tests/redteam.rs`)
 
-Run the full suite (43 tests on macOS, 41 tests on Linux):
+Run the default core suite (44 tests on macOS, 42 tests on Linux) or include the optional Tier 2 microVM suite (48 tests total with `--features microvm`):
 
 ```sh
-RUSTFLAGS="-D warnings" cargo test --workspace -- --nocapture
+# Default zero-bloat core suite
+RUSTFLAGS="-D warnings" cargo test -- --nocapture
+
+# Optional Tier 2 microVM tests (verso-vm + redteam_17 + microvm CLI checks)
+RUSTFLAGS="-D warnings" cargo test -p verso-vm
+RUSTFLAGS="-D warnings" cargo test -p verso-runtime --features microvm -- --nocapture
 ```
 
 Verified security & integration tests in `crates/verso-runtime/tests/redteam.rs`:
@@ -90,6 +95,7 @@ Verified security & integration tests in `crates/verso-runtime/tests/redteam.rs`
 15. `redteam_15_linux_seccomp_and_landlock_v6_scopes` *(Linux)* — Direct `ptrace`, `mount`, `io_uring_setup` (`EPERM` via Seccomp-BPF) + `os.kill(host_pid, 0)` (`PermissionError` on Linux ≥ 6.12 via Landlock ABI v6) -> **BLOCKED**
 16. `redteam_15_macos_sysctl_procargs_dev_tty_and_tmpdir_symlink_blocked` *(macOS)* — `sysctl(KERN_PROCARGS2, host_pid)` (`EPERM` via `(deny process-info*)`), `/dev/tty` write (`EPERM`/`ENXIO`), and `$TMPDIR` symlink host-deletion attack -> **BLOCKED**
 17. `redteam_16_virtual_mount_rejects_unauthenticated_mount_and_git_indirection_blocked` *(macOS)* — Unauthenticated `MOUNTv3("/")` returns `NFS3ERR_ACCES (13)`; `.git` indirection, `.git/commondir`, `.git/config.worktree`, `.git/modules/**`, and Unicode `.git/hoo\u{212A}s/pre-commit` -> **BLOCKED**
+18. `redteam_17_optional_microvm_hardware_isolation_sync_and_airgap` *(`--features microvm`)* — Boots real Linux microVM (auto-skips if local VM assets are not installed), verifies hardware Linux kernel boundary, binary/mode workspace sync, hardware air-gap (`curl http://1.1.1.1` blocked), and transactional `.git/hooks` deferred-exec rejection -> **VERIFIED**
 
 ---
 

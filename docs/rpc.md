@@ -73,6 +73,7 @@ Create a new empty sandbox or CoW sandbox layered over `base_dir`.
   | Field | Type | Default | Description |
   |---|---|---|---|
   | `base_dir` | `string` | `null` | Host directory to layer CoW VFS over (empty VFS if omitted). |
+  | `tier` | `string` | `"native_kernel"` | Isolation tier: `"native_kernel"` (Tier 1 default) or `"micro_vm"` (optional Tier 2 hardware microVM; requires building with `--features microvm`, rejects `read_only_paths` and `allow_direct_network`; see [docs/microvm.md](microvm.md)). |
   | `fs_mode` | `string` | `"hybrid_cow"` | One of `"hybrid_cow"`, `"virtual_mount"`, `"virtual_only"`, `"eager_cow"` (`serde(rename_all = "snake_case")`). |
   | `timeout_ms` | `u64` | `30000` | Per-command execution timeout in milliseconds. |
   | `allowed_domains` | `string[]` | `[]` | Outbound domain allowlist (`api.openai.com`, `*.anthropic.com`, `*`). |

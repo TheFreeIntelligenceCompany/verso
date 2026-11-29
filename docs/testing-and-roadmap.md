@@ -6,23 +6,38 @@ This guide explains how to verify Verso on macOS, Linux, and Windows, summarizes
 
 ## 1. Running the Test Suite
 
-### Full Workspace Build & Tests (Zero-Warning Gate)
+### Default Core Build & Tests (Zero-Warning, Zero-VM-Bloat Gate)
 ```sh
-RUSTFLAGS="-D warnings" cargo test --workspace
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+# Confirm zero verso-vm leakage in default build
+cargo tree -p verso-cli | grep verso-vm   # must print nothing
+
+RUSTFLAGS="-D warnings" cargo test
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 RUSTFLAGS="-D warnings" cargo build --release
 ```
+
+### Optional Tier 2 MicroVM Build & Tests (`--features microvm`)
+```sh
+RUSTFLAGS="-D warnings" cargo test -p verso-vm
+RUSTFLAGS="-D warnings" cargo test -p verso-runtime --features microvm
+RUSTFLAGS="-D warnings" cargo test -p verso-cli --features microvm
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --features verso-runtime/microvm,verso-cli/microvm --no-deps
+RUSTFLAGS="-D warnings" cargo build --release -p verso-cli --features microvm
+```
+
+*(To exercise live hardware microVM execution in `redteam_17`, first generate local guest assets with `./scripts/build-vm-assets.sh`; otherwise `redteam_17` skips cleanly when cached assets are absent. See [docs/microvm.md](microvm.md).)*
 
 ### Test Inventory
 
 | Crate / Target | Tests | Platform Notes |
 |---|---:|---|
 | `verso-policy` | 5 | Cross-platform: strict air-gap defaults, deferred-exec detection, ANSI/OSC 52 stripping, placeholder-only secret env, domain wildcard/trailing-dot matching |
-| `verso-vfs` | 9 (macOS) / 8 (Linux) | HAMT sharing & collision-node split, truncate/sparse OOM rejection, hardlink atomic replacement, CAS spill + GC, deferred-exec & symlink escapes, `safe_fs` confused-deputy checks, fork/snapshot/rollback, plus macOS-only `MultiplexedNfsMount` isolation test |
-| `verso-net` | 3 | Anti-SSRF CIDRs (IPv4, IPv6, `::ffff:`, NAT64), scoped secret injection + path enforcement, TLS gateway auth (`407`) + domain (`403`) + SSRF (`403`) + absolute-form routing |
+| `verso-vfs` | 11 (macOS) / 10 (Linux) | HAMT sharing & collision-node split, truncate/sparse OOM rejection, hardlink atomic replacement, CAS spill + GC, deferred-exec & symlink escapes, `safe_fs` confused-deputy checks, opaque-dir recursive delete & file/dir replacement commits, VFS hardening (case-rename, self-rename, deny-paths, spill SHA-256 integrity), fork/snapshot/rollback, plus macOS-only `MultiplexedNfsMount` isolation test |
+| `verso-net` | 4 | Anti-SSRF CIDRs (IPv4, IPv6, `::ffff:`, NAT64), scoped secret injection + path enforcement, TLS gateway auth (`407`) + domain (`403`) + SSRF (`403`) + absolute-form routing, truncated headers / bad ports / malformed framing |
 | `verso-sys` | 1 | Native backend allowed write, blocked host `/tmp` write, blocked `~/.ssh` read, blocked outbound `1.1.1.1` |
-| `verso-runtime` (`tests/redteam.rs`) | 14 (macOS) / 14 (Linux) | 15 total test functions: `redteam_01..04`, `redteam_05` (macOS Mach lookup), `redteam_06..09`, `integration_10` (decoupled `typo` binary via `$TYPO_BIN`), `redteam_11..12`, `integration_13` (`verso rpc` E2E), `integration_14` (cross-sandbox `$VERSO_BUS_URL` + ACL), `redteam_15` (Linux Seccomp-BPF + Landlock ABI v6) |
-| `verso-cli` (`tests/cli_help.rs`) | 6 | Cross-platform: global & per-subcommand `--help` / `verso help <cmd>` on `stdout`, `--version`/`-V`/`version`, actionable missing-value/range/domain/URL errors, non-panicking `verso-worker`, and adversarial RPC `id`-preservation/non-UTF8/VFS split-brain regression checks |
+| `verso-runtime` (`tests/redteam.rs`) | 16 default / 17 `--features microvm` (macOS); 14 default / 15 `--features microvm` (Linux) | `redteam_01..04`, `redteam_05` (macOS Mach lookup), `redteam_06..09`, `integration_10` (decoupled `typo` binary via `$TYPO_BIN`), `redteam_11..12`, `integration_13` (`verso rpc` E2E), `integration_14` (cross-sandbox `$VERSO_BUS_URL` + ACL), `redteam_15` (Linux Seccomp-BPF + Landlock v6 / macOS `KERN_PROCARGS2` + `/dev/tty` + `$TMPDIR` symlink), `redteam_16` (macOS authenticated `VirtualMount` + `.git` indirection/Unicode folding), `redteam_17` (`--features microvm` live hardware Linux microVM isolation, sync & air-gap) |
+| `verso-cli` (`tests/cli_help.rs`) | 7 | Cross-platform: global & per-subcommand `--help` / `verso help <cmd>` on `stdout`, `--version`/`-V`/`version`, actionable missing-value/range/domain/URL errors, non-panicking `verso-worker`, adversarial RPC `id`-preservation/non-UTF8/VFS split-brain regression checks, and `--tier microvm` / `verso vm` / fail-closed policy validation |
+| `verso-vm` *(optional)* | 3 | Cross-platform: binary `vsock` protocol round-trip (binary files, `0o777` modes, empty dirs, deletes), path-traversal & oversized frame rejection, and Firecracker HTTP PUT + `vsock CONNECT` leftover-byte preservation |
 
 ### Running the Decoupled `typo` Integration Test
 `integration_10_decoupled_external_typo_binary_runs_confined_in_verso` has zero Cargo dependency on Typo and skips cleanly if `TYPO_BIN` is unset. To run it against a standalone `typo` binary:
@@ -68,7 +83,8 @@ TYPO_BIN=/path/to/typo cargo test -p verso-runtime --test redteam integration_10
 | **Memory & PID Limits** | `RLIMIT_CPU`, `RLIMIT_NOFILE`, E-core QoS, `IOPOL_THROTTLE` (no memory/PID rlimit) | `RLIMIT_DATA`, `RLIMIT_CPU`, `RLIMIT_NOFILE`, `setpriority(10)` (**no per-sandbox cgroup v2 `pids.max` yet**) | Same | `JOB_OBJECT_LIMIT_JOB_MEMORY` + `ACTIVE_PROCESS` + `KILL_ON_CLOSE` |
 | **Concurrent JSONL RPC (`verso rpc`)** | Verified | Verified (500-cycle leak audit: 0 FD leak) | Verified | Compiles cleanly |
 | **Inter-Sandbox Message Bus (`$VERSO_BUS_URL`)** | Verified | Verified (including live-LLM multi-agent handoff) | Verified | Works over TCP broker |
-| **Tier 2 (`MicroVm`) & Tier 3 (`Wasm`)** | **Not yet implemented** (enum stub returns `UnsupportedTier`) | **Not yet implemented** | **Not yet implemented** | **Not yet implemented** |
+| **Tier 2 (`MicroVm`, `--features microvm`)** | **Live-verified** (Apple `Virtualization.framework` helper + Linux 6.12 guest + `vsock:5000`/`5001` + `redteam_17`) | **Implemented** (pure-Rust Firecracker controller + unit tests; live `/dev/kvm` CI run pending) | **Implemented** (requires `/dev/kvm` + `firecracker`) | Not supported (returns `UnsupportedTier`) |
+| **Tier 3 (`Wasm`)** | **Not yet implemented** (enum stub returns `UnsupportedTier`) | **Not yet implemented** | **Not yet implemented** | **Not yet implemented** |
 
 ---
 
@@ -84,7 +100,7 @@ TYPO_BIN=/path/to/typo cargo test -p verso-runtime --test redteam integration_10
    - Add `--bus-channel <NAME>` and `--sender-id <ID>` flags to `verso run` (currently available in `verso rpc` and Rust API).
    - Add optional `commit` and `delete` ops to `verso rpc` (gated behind an explicit `--allow-commit` flag on `verso rpc`).
    - Add automated GitHub Actions CI matrix running `RUSTFLAGS="-D warnings" cargo test --workspace` on both `macos-latest` and `ubuntu-latest` (and `cargo check` on `windows-latest`).
-5. **Pluggable Tier 2 `MicroVm` Backend (`IsolationBackend`):**
-   - Implement a `verso-vm` crate using `libkrun` / Firecracker (Linux) or Apple `Virtualization.framework` (macOS) for hostile multi-tenant workloads requiring kernel-0-day defense.
+5. **Tier 2 `MicroVm` Polish & Tier 3 `Wasm`:**
+   - Run live end-to-end `/dev/kvm` Firecracker CI verification on Linux (matching Apple `Virtualization.framework` live E2E coverage on macOS), add optional warm microVM snapshot pooling to cut per-exec cold boot below ~100 ms, and optionally wire `IsolationTier::Wasm` (Wasmtime) behind a separate feature flag.
 6. **External Harness Integration (`typo` / Claude Code / Codex):**
    - Wire a lightweight adapter in `typo` (kept 100% outside this repo) that spawns `verso rpc` for isolated tool execution and subagent swarms over `$VERSO_BUS_URL`.

@@ -1,6 +1,6 @@
 # Rust Library API Guide
 
-Every layer of Verso is usable directly as a Rust library crate (`edition = "2024"`, MSRV `1.89`). Most Rust embedders depend on `verso-runtime` and `verso-policy` (and optionally `verso-vfs`, `verso-net`, or `verso-sys` for custom backends).
+Every layer of Verso is usable directly as a Rust library crate (`edition = "2024"`, MSRV `1.89`). Most Rust embedders depend on `verso-runtime` and `verso-policy` (and optionally `verso-vfs`, `verso-net`, `verso-sys`, or `verso-vm` via `--features microvm`).
 
 ---
 
@@ -58,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Key Types
 - `PolicyError::Invalid(String)`
-- `IsolationTier`: `NativeKernel` (default, implemented), `MicroVm` (pluggable stub), `Wasm` (pluggable stub).
+- `IsolationTier`: `NativeKernel` (default, Tier 1 OS kernel confinement), `MicroVm` (optional Tier 2 hardware microVM via `verso-runtime` feature `microvm`; returns `SysError::UnsupportedTier` when compiled without `microvm` and rejects host `read_only_paths`/`read_write_paths`/`allow_direct_network` during `SandboxPolicy::validate()`), `Wasm` (pluggable stub).
 - `FsBridgeMode`: `HybridCow` (default), `VirtualMount` (macOS NFSv3), `VirtualOnly`, `EagerCow`.
 - `FsPolicy`:
   - `read_only_paths: Vec<PathBuf>`
@@ -78,6 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### `SandboxPolicy` Builder Methods
 ```rust
 SandboxPolicy::strict()
+    .with_tier(IsolationTier::NativeKernel) // or IsolationTier::MicroVm with --features microvm
     .with_fs_mode(FsBridgeMode::HybridCow)
     .with_timeout(Duration::from_secs(30))
     .with_strip_ansi(true)
@@ -191,3 +192,29 @@ pub trait IsolationBackend: Send + Sync {
 - `process::wait_with_limits(child, timeout, max_output_bytes, strip_ansi, started) -> SysResult<ExecOutput>`
 - `process::kill_process_tree(child)`
 - Platform modules: `verso_sys::macos::MacOsSeatbeltBackend`, `verso_sys::linux::LinuxKernelBackend`, `verso_sys::windows::WindowsJobBackend`.
+
+---
+
+## 6. Optional Tier 2 MicroVM API (`verso-runtime` with `features = ["microvm"]`)
+
+Enabling the optional `microvm` feature on `verso-runtime` activates `IsolationTier::MicroVm` with zero changes to the `Sandbox` API (see [docs/microvm.md](microvm.md)):
+
+```rust
+use std::time::Duration;
+use verso_policy::{IsolationTier, SandboxPolicy};
+use verso_runtime::{RuntimeConfig, VersoRuntime};
+
+let rt = VersoRuntime::new(RuntimeConfig::default())?;
+let policy = SandboxPolicy::strict()
+    .with_tier(IsolationTier::MicroVm)
+    .with_timeout(Duration::from_secs(30));
+
+let mut sb = rt.create_from_dir("/path/to/repo", policy)?;
+let out = sb.bash("uname -a && ls -la")?;
+println!("guest output: {}", out.stdout_str());
+```
+
+Direct crate exports in `crates/verso-vm/src/lib.rs`:
+- `MicroVmExecutor::new() -> VmResult<Self>` and `MicroVmExecutor::exec(&self, spec: &VmExecSpec) -> VmResult<VmExecOutcome>`
+- `assets::inspect_vm_status() -> VmStatus` and `assets::discover_assets() -> VmResult<VmAssets>`
+- `protocol::{WorkspaceBundle, WorkspaceDelta, MAX_SYNC_ENTRIES, MAX_SYNC_TOTAL_BYTES}`

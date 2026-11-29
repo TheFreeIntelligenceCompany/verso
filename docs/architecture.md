@@ -1,6 +1,6 @@
 # Verso Architecture
 
-This document describes Verso's internal architecture as implemented across its six Rust workspace crates (`edition = "2024"`, MSRV `1.89`).
+This document describes Verso's internal architecture across its six default workspace crates plus the optional seventh `verso-vm` crate (`edition = "2024"`, MSRV `1.89`).
 
 ---
 
@@ -25,10 +25,14 @@ flowchart TD
     CLI --> SYS["verso-sys\n(IsolationBackend, macos/linux/windows,\nprocess::wait_with_limits)"]
     CLI --> VFS["verso-vfs\n(VirtualFs, PersistentMap, BlobStore,\nsafe_fs, cow, nfsv3)"]
     CLI --> NET["verso-net\n(EgressBroker, EgressLease, MessageBus)"]
+    CLI -. "--features microvm" .-> VM["verso-vm (optional, excluded from default-members)\n(protocol, guest_init, macos_vf, linux_fc,\negress_relay, assets)"]
     RT --> POL
     RT --> VFS
     RT --> SYS
     RT --> NET
+    RT -. "--features microvm" .-> VM
+    VM --> POL
+    VM --> SYS
     VFS --> POL
     SYS --> POL
     NET --> POL
@@ -36,12 +40,13 @@ flowchart TD
 
 | Crate | Responsibility | Key Modules / Files |
 |---|---|---|
-| `verso-policy` | Default-deny policy structs, validation, deferred-exec path guard, domain wildcard matching, ANSI/OSC escape stripper, clean-room child env builder | `crates/verso-policy/src/lib.rs` |
+| `verso-policy` | Default-deny policy structs, validation (including fail-closed `MicroVm` checks), deferred-exec path guard, domain wildcard matching, ANSI/OSC escape stripper, clean-room child env builder | `crates/verso-policy/src/lib.rs` |
 | `verso-vfs` | 16-way persistent HAMT, bounded disk-backed CAS with GC, descriptor-relative confused-deputy-proof `safe_fs`, selective native CoW (`clonefile`/`FICLONE`), pure-Rust RFC 1813 NFSv3 + MOUNTv3 server | `ptree.rs`, `store.rs`, `vfs.rs`, `safe_fs.rs`, `cow.rs`, `nfsv3.rs` |
 | `verso-net` | Multiplexed zero-trust `EgressBroker` (TCP + Linux `0600` Unix socket), anti-SSRF DNS pinning, verified TLS 1.3 secret gateway (`rustls` + `webpki-roots`), capability-scoped `MessageBus` | `crates/verso-net/src/lib.rs` |
 | `verso-sys` | Pluggable `IsolationBackend` trait, macOS precompiled Seatbelt + E-core QoS, Linux Landlock v1–v6 + Seccomp-BPF + namespaces, Windows Job Objects, bounded pipe-drain `wait_with_limits` | `lib.rs`, `macos.rs`, `linux.rs`, `windows.rs`, `process.rs` |
-| `verso-runtime` | `VersoRuntime`, `Sandbox`, `HostGovernor`, `BucketLeaseGuard`, pristine disposable `WarmWorkerPool`, worker IPC protocol, concurrent multiplexed JSONL RPC server (`serve_jsonl_rpc`) | `sandbox.rs`, `governor.rs`, `warm_pool.rs`, `worker_protocol.rs`, `rpc.rs` |
-| `verso-cli` | Standalone `verso` CLI (`info`, `profiles`, `run`, `rpc`, `bench`) and `verso-worker` disposable confined micro-exec binary | `main.rs`, `worker.rs` |
+| `verso-runtime` | `VersoRuntime`, `Sandbox`, `HostGovernor`, `BucketLeaseGuard`, pristine disposable `WarmWorkerPool`, worker IPC protocol, optional `exec_microvm`, concurrent multiplexed JSONL RPC server (`serve_jsonl_rpc`) | `sandbox.rs`, `governor.rs`, `warm_pool.rs`, `worker_protocol.rs`, `rpc.rs` |
+| `verso-cli` | Standalone `verso` CLI (`info`, `profiles`, `vm`, `run`, `rpc`, `bench`) and `verso-worker` disposable confined micro-exec binary | `main.rs`, `worker.rs` |
+| `verso-vm` *(optional)* | Opt-in Tier 2 hardware microVM backend (`--features microvm`, excluded from `default-members`): bounded binary `vsock` protocol, static musl `verso-guest-init` PID 1, macOS `Virtualization.framework` Swift helper (`verso-vm-macos`), pure-Rust Linux Firecracker controller, bounded `vsock:5001` egress relay ([docs/microvm.md](microvm.md)) | `lib.rs`, `protocol.rs`, `guest_init.rs`, `macos_vf.rs`, `linux_fc.rs`, `egress_relay.rs`, `assets.rs`, `helpers/verso-vm-macos.swift` |
 
 Verso has **zero Cargo dependencies** on any coding-agent harness (Typo, Claude Code, Codex, etc.) or distributed mesh (AgentNet). External tools run purely as confined native binaries or drive Verso over `verso rpc`.
 
@@ -85,13 +90,16 @@ Calling `VersoRuntime::new(config)` (`crates/verso-runtime/src/sandbox.rs`) crea
 
 ## 4. Execution Routing Decision Tree (`Sandbox::exec`)
 
-Every `Sandbox::exec()` (and `Sandbox::bash()`) first validates `policy.tier == IsolationTier::NativeKernel` (returning `SysError::UnsupportedTier` for unconfigured `MicroVm` / `Wasm` tiers) and acquires a `GovernorPermit` from `HostGovernor`. It then selects exactly one of five execution paths:
+Every `Sandbox::exec()` (and `Sandbox::bash()`) acquires a `GovernorPermit` from `HostGovernor` and routes by `policy.tier` (`IsolationTier::NativeKernel` selects one of five Tier 1 kernel paths; `IsolationTier::MicroVm` routes to `exec_microvm()` when compiled with `--features microvm` or returns `SysError::UnsupportedTier` in default builds; `IsolationTier::Wasm` returns `SysError::UnsupportedTier`):
 
 ```mermaid
 flowchart TD
-    Start["Sandbox::exec()"] --> Tier{"tier == NativeKernel?"}
-    Tier -->|No| Err["Err(SysError::UnsupportedTier)"]
-    Tier -->|Yes| Permit["Acquire HostGovernor permit"]
+    Start["Sandbox::exec()"] --> Tier{"policy.tier"}
+    Tier -->|Wasm| Err["Err(SysError::UnsupportedTier)"]
+    Tier -->|MicroVm| VMCheck{"compiled with\n--features microvm?"}
+    VMCheck -->|No| Err
+    VMCheck -->|Yes| VMRun["Acquire HostGovernor permit\nSandbox::exec_microvm()\nBounded binary vsock sync ->\nApple VF / Firecracker Linux guest ->\nTransactional VirtualFs::fork() apply"]
+    Tier -->|NativeKernel| Permit["Acquire HostGovernor permit"]
     Permit --> P1{"Path 1:\nself.nfs_mount is Some?\n(FsBridgeMode::VirtualMount)"}
     P1 -->|Yes| Run1["Cold exec via backend\ncwd = dedicated per-sandbox NFSv3 mount"]
     P1 -->|No| P2{"Path 2:\nself.eager_ws is Some?\n(FsBridgeMode::EagerCow)"}
@@ -102,6 +110,8 @@ flowchart TD
     P3B -->|Yes| Run3B["Pop pristine one-shot verso-worker\nMaterialize VFS into worker.workspace_dir\nexec_once -> sync_back_to_vfs -> kill & retire worker"]
     P3B -->|No| Run4["Path 4 (Cold/Custom):\nMaterialize transient selective CoW dir\nexec_via_runtime -> sync_back_to_vfs -> rm run_dir"]
 ```
+
+*(For full Tier 2 microVM lifecycle, `virtio-vsock` ports `5000`/`5001`, macOS `/tmp/vvm-<pid>-<seq>/` short Unix socket paths under `SUN_LEN = 104`, and transactional staging details, see [docs/microvm.md](microvm.md).)*
 
 ### Details on Each Path
 
