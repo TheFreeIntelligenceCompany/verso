@@ -17,9 +17,9 @@ pub enum PolicyError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum IsolationTier {
-    /// Tier 1 (Default): Native OS kernel enforcement (macOS Seatbelt,
-    /// Linux Namespaces + Landlock + Seccomp-BPF + cgroups v2,
-    /// Windows AppContainer + Job Objects). Sub-ms to low-ms startup, 1,000+ density.
+    /// Tier 1 (Default): Native OS kernel enforcement (macOS precompiled Seatbelt,
+    /// Linux Namespaces + Landlock v1–v6 + Seccomp-BPF, Windows Job Objects).
+    /// Sub-ms to low-ms startup, high sandbox density.
     #[default]
     NativeKernel,
     /// Tier 2 (Pluggable): Hardware microVM isolation (Firecracker / libkrun /
@@ -35,13 +35,13 @@ pub enum IsolationTier {
 pub enum FsBridgeMode {
     /// Hybrid Zero-Walk (Default): Pure in-memory CoW VFS for file tools
     /// (`read`/`write`/`edit`/`grep`/`find`/`ls`), plus zero-repo-walk multiplexed
-    /// virtual mount (macOS loopback NFSv3 / Linux OverlayFS) or selective native CoW
-    /// when a real OS binary (`bash`, `cargo`, `git`) executes.
+    /// loopback NFSv3 on macOS or selective native CoW (`FICLONE` / fallback) on
+    /// Linux/Windows when a real OS binary (`bash`, `cargo`, `git`) executes.
     #[default]
     HybridCow,
     /// Live Virtual Mount: Mounts the in-memory CoW VFS directly as a real POSIX
-    /// directory via pure-Rust loopback NFSv3 (macOS, zero kext/root) or FUSE/ProjFS.
-    /// Zero host disk writes for workspace files and zero repository walks!
+    /// directory via pure-Rust loopback NFSv3 (macOS only; returns `Unsupported`
+    /// on Linux/Windows). Zero host disk writes for workspace files and zero repo walks!
     VirtualMount,
     /// Pure In-Memory VirtualFS only (no OS process projection; microsecond speed).
     VirtualOnly,
@@ -229,13 +229,16 @@ impl Default for NetworkPolicy {
 pub struct ResourceLimits {
     /// Maximum wall-clock duration per command execution (ms).
     pub timeout_ms: u64,
-    /// Maximum virtual/RSS memory per sandboxed process in MiB (`RLIMIT_AS` / cgroup `memory.max` / Job limit).
+    /// Maximum data/job memory per sandboxed process in MiB (`RLIMIT_DATA` on Linux,
+    /// `JOB_OBJECT_LIMIT_JOB_MEMORY` on Windows; not enforced via rlimit on macOS).
     pub max_memory_mib: u64,
-    /// Maximum CPU time in seconds per command (`RLIMIT_CPU`).
+    /// Maximum CPU time in seconds per command (`RLIMIT_CPU` on Unix).
     pub max_cpu_secs: u64,
-    /// Maximum open file descriptors per sandboxed process (`RLIMIT_NOFILE`).
+    /// Maximum open file descriptors per sandboxed process (`RLIMIT_NOFILE` on Unix).
     pub max_open_files: u64,
-    /// Maximum processes/threads spawned by the sandbox (`RLIMIT_NPROC` / cgroup `pids.max`).
+    /// Maximum processes/threads spawned by the sandbox (`JOB_OBJECT_LIMIT_ACTIVE_PROCESS`
+    /// on Windows; on Linux/macOS per-sandbox process trees are bounded by timeout, host
+    /// watchdog, and `killpg` rather than per-UID `RLIMIT_NPROC`).
     pub max_pids: u64,
     /// Maximum bytes captured from stdout + stderr before truncation.
     pub max_output_bytes: usize,

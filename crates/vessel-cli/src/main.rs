@@ -307,7 +307,7 @@ fn apply_profile(
         }
         other => {
             return Err(format!(
-                "unknown --profile '{other}' (expected: rust, node, python, dev, llm, typo)"
+                "unknown --profile '{other}' (expected: rust, node, python, go, dev, llm, typo)"
             ));
         }
     }

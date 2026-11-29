@@ -370,8 +370,12 @@ fn redteam_09_egress_broker_end_to_end_secret_injection_from_confined_curl() {
 
 #[test]
 fn integration_10_decoupled_external_typo_binary_runs_confined_in_vessel() {
-    // 100% decoupled from pi-port: zero Cargo dependency! Runs only if standalone binary is present.
-    let typo_bin = PathBuf::from("/Users/dennison/develop/pi-port/target/release/typo");
+    // 100% decoupled from external harnesses: zero Cargo dependency!
+    // Runs only if `TYPO_BIN` points to an existing standalone `typo` binary.
+    let Some(typo_bin) = std::env::var_os("TYPO_BIN").map(PathBuf::from) else {
+        eprintln!("skipping external typo binary test (set TYPO_BIN=/path/to/typo to run)");
+        return;
+    };
     if !typo_bin.is_file() {
         eprintln!("skipping external typo binary test (binary not found at {})", typo_bin.display());
         return;

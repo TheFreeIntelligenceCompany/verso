@@ -9,8 +9,8 @@
 //!
 //! Security:
 //! - Root `/` `READDIR` never enumerates sibling slots (returns only `.` and `..`).
-//! - Composite 64-bit file handles `(slot_id: u32, local_inode: u32)` guarantee that
-//!   unbound/retired slots immediately return `NFS3ERR_STALE`.
+//! - Unforgeable 24-byte file handles (`[16-byte CSPRNG secret | slot_id: u32 | local_inode: u32]`)
+//!   guarantee that unbound/retired slots immediately return `NFS3ERR_STALE`.
 //! - Combined with macOS Seatbelt `(allow file-* (subpath ".../vfs/slot-42"))`,
 //!   no worker can ever access another slot's virtual tree.
 

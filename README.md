@@ -1,78 +1,114 @@
 # Vessel
 
-**Vessel** is a standalone, ultra-fast, high-density sandbox engine written in Rust for running **hundreds to thousands of isolated AI coding-agent sandboxes concurrently on a single regular computer** (macOS, Linux, Windows) without grinding the host to a halt.
+**Vessel** is a standalone, high-density OS sandbox engine written in Rust (`edition = "2024"`, MSRV `1.89`) for running **hundreds to hundreds of thousands of isolated copy-on-write coding-agent sandboxes on a single machine** (macOS, Linux, Windows) with zero Docker daemon, zero root privileges, and zero kernel extensions.
 
-Vessel is **100% decoupled** from any specific coding-agent harness — it works seamlessly with **Typo** (`typo --mode rpc` / `typo -p`), Claude Code, Codex, `bash`, `cargo`, `git`, `python`, `node`, or any native binary via CLI, Rust library, or duplex JSONL RPC (`vessel rpc`).
-
----
-
-## Core Breakthrough: Sandboxes as Immutable Values
-
-Traditional sandboxes pay RAM, boot time, and kernel overhead **per parked sandbox** (hundreds of MiB per container/VM). Vessel decouples **sandbox state** from **execution**:
-
-- **A sandbox is an immutable ~64-byte value** pointing to a structural-sharing **16-way Persistent HAMT `VirtualFs`** + policy. Idle RAM is ~4 KiB per sandbox; `fork()` and `snapshot()` take **~1.5 µs**.
-- **In-engine coding tools** (`read`, `write`, `edit`, `ls`, `find`, `grep`, `diff`) execute directly against the `VirtualFs` in **~2 µs** with zero process spawn.
-- **Native binary execution** (`bash`, `git`, `cargo`, `python`, `typo`) leases a **brand-new, never-reused kernel-confined OS process** backed by a **zero-repo-walk virtual mount** (single-mount multiplexed loopback NFSv3 on macOS with zero kext/root and 24-byte CSPRNG file handles) and an adaptive **E-core / QoS Host Governor** — so you pay per *simultaneously executing command burst* (~6 cores), never per parked sandbox (1,000+).
+Vessel is **100% decoupled** from any specific coding-agent harness — it works seamlessly with **Typo** (`typo --mode rpc` / `typo -p`), Claude Code, Codex, `bash`, `cargo`, `git`, `python`, `node`, `go`, or any native binary via CLI (`vessel run`), Rust library (`vessel-runtime`), or concurrent duplex JSONL RPC (`vessel rpc`).
 
 ---
 
-## Measured Whole-Host Performance (Apple M1 Pro, 16 GiB RAM, macOS 26.6.2)
+## Core Idea: Sandboxes as Immutable Values
 
-See [BENCHMARKS.md](BENCHMARKS.md) for full methodology and percentile tables:
+Traditional container/VM sandboxes pay RAM, boot time, and kernel overhead **per parked sandbox**. Vessel decouples **sandbox state** from **command execution**:
 
-| Benchmark | Measured Result |
-|---|---:|
-| **Runtime Boot** (multiplexed NFSv3 mount + egress broker) | **16.8 – 18.7 ms** |
-| **1,000 Live CoW Sandboxes over 117k-LOC Repo** (fork + snapshot + write) | **1.71 – 2.03 ms total (1.2–1.5 µs p50)** |
-| **4,000 In-Process VFS Ops** (`read` / `edit` / `grep` / `restore`) | **7.20 – 9.94 ms (1.8 – 2.5 µs/op)** |
-| **Whole-Tree Live RSS for 1,001 Active Sandboxes** (`ps -o rss=`) | **6.0 MiB (+4.3 MiB delta)** |
-| **Hot Confined Native Exec** (`/bin/cat`, precompiled Seatbelt) | **3.97 – 4.46 ms min · 4.3 – 5.2 ms p50** |
-| **Foreground Host Wakeup Jitter During 100-Sandbox Burst** | **1.13 – 1.47 ms p99** |
-| **100,000-File Repo × 1,000-Branch Zero-Walk Torture Test** (pin + fork 1k + 1k confined native reads) | **47 µs pin · 1.98 ms fork · 1.74 – 2.66 s total (376 – 573 branches/sec) · 19.8 MiB RSS** |
+- **Stateful parked sandboxes are lightweight values:** Each `Sandbox` holds an `Arc<RwLock<VirtualFs>>` backed by a structural-sharing **16-way Persistent HAMT** (`PersistentMap`) and a runtime-wide **16-way sharded bounded-RAM disk-backed CAS (`BlobStore`)** with LRU spill and reachability GC. `fork()` and `snapshot()` take **~1.5–2.6 µs**; idle RAM is **~2.5–4.3 KiB/sandbox** (500,000 live sandboxes fit in `1.21 GiB` RSS with `Swap = 0` and `10` open FDs).
+- **In-process coding tools run in microseconds:** `read`, `write`, `edit`, `ls`, `find`, `grep`, `snapshot`, `restore`, and `diff` operate directly on `VirtualFs` in **~1.6–2.5 µs/op** with zero OS process spawn.
+- **Native execution leases brand-new, never-reused kernel-confined OS processes:**
+  - **macOS (`macos-seatbelt-precompiled`):** Single-mount pure-Rust loopback NFSv3 router (`locallocks`, 24-byte CSPRNG file handles, zero repo walks) + Chromium-style precompiled Seatbelt bytecode + Apple Silicon E-core pinning (`QOS_CLASS_BACKGROUND` + `IOPOL_THROTTLE`).
+  - **Linux (`linux-landlock-seccomp-ns`):** Unprivileged `CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS` + dynamic Landlock LSM ABI v1–v6 + `AUDIT_ARCH`-checked Seccomp-BPF + pristine disposable `WarmWorkerPool` (`posix_spawn`/`vfork` + `--policy-stdin` + host watchdog + `0600` `egress.sock` netns bridge).
+  - **Windows (`windows-job-sandbox`):** Fail-closed Win32 Job Objects (`KILL_ON_CLOSE`, `ACTIVE_PROCESS`, `JOB_MEMORY`, `BELOW_NORMAL_PRIORITY_CLASS`).
+- **Zero-trust networking, TLS 1.3 secret injection & inter-sandbox bus:** Default-deny kernel air-gap; optional single multiplexed `EgressBroker` with anti-SSRF / DNS-pinning, verified **TLS 1.3 secret-injecting gateway (`$VESSEL_HTTPS_GATEWAY`)** so real API keys never enter sandbox memory/env, and a capability-scoped event-driven **Inter-Sandbox Message Bus (`$VESSEL_BUS_URL`)**.
+
+---
+
+## Honest Four-Axis Performance & Scale Summary
+
+Vessel reports **four distinct empirical axes** so parked sandbox state is never conflated with running OS processes (see [EVIDENCE.md](EVIDENCE.md) and [BENCHMARKS.md](BENCHMARKS.md) for raw kernel outputs and reproduction commands):
+
+| Axis | What It Measures | Verified Result |
+|---|---|---|
+| **A. Live Stateful Parked Sandboxes** | Independent mutable CoW VFS trees + unique payloads live in RAM/CAS; any member wakes into a confined OS process on demand | **500,000 live sandboxes** in **1.21 GiB RSS** (`2.48 KiB/sandbox`, `Swap = 0`, `10` FDs) on 4 vCPU / 8 GiB Linux 6.18; `200/200` confined OS execs across `0..499,999` at **p50 `7.67 ms`** (`min 4.17 ms`) |
+| **B. Truly Simultaneous Overlapping Confined OS Processes** | Real kernel-confined OS PIDs running at the exact same wall-clock instant (`sleep 0.35 && cat id.txt`) | **128 simultaneous confined PIDs** in **540 ms** wall time (vs. `44,800 ms` serial), `42.1 MiB` RSS, `1.95 ms` p99 host wakeup jitter |
+| **C. Simultaneous Real Coding Agents (`typo` + `node --test` + `git commit`)** | Real 36 MiB `typo` binaries + `vessel-worker` + Landlock/Seccomp/`CLONE_NEWNET` + SQLite+HTTP CRUD tests running concurrently | **300 / 300 passed** in **47.92 s** (~1,500 OS processes on 4 vCPU / 8 GiB RAM, `~24.7 MiB/agent`); hardware breaking point at `300–350` on 8 GiB RAM |
+| **D. 100,000-File Repo × 1,000-Branch Zero-Walk Torture (macOS M1 Pro)** | Pin 100k-file repo, fork 1,000 branches, write unique file each, execute confined `/bin/cat` on all 1,000 branches | **47 µs** pin · **1.98 ms** 1k forks · **1.74 – 2.66 s** total (`376–573` branches/sec) · **`19.8 MiB` RSS** · **`1.13–1.47 ms` p99** host jitter |
 
 ---
 
 ## Quick Start
 
 ```sh
-# Build release binaries (`vessel` + `vessel-worker`) with zero warnings
+# 1. Build `vessel` + `vessel-worker` release binaries with zero warnings
 RUSTFLAGS="-D warnings" cargo build --release
 
-# Run full unit + 13-vector red-team security + decoupled Typo integration test suite
+# 2. Run unit + red-team security + integration tests
 RUSTFLAGS="-D warnings" cargo test --workspace
 
-# Inspect host backend, capabilities, and auto-detected toolchain profiles
+# 3. Inspect host kernel backend, governor, and auto-detected toolchain profiles
 ./target/release/vessel info
 ./target/release/vessel profiles
 
-# Run any command confined over a repository with zero host mutations and inspect diff
+# 4. Run any command confined over a repository with zero host mutations and inspect diff
 ./target/release/vessel run --dir /path/to/repo --diff -- /bin/sh -c 'git status --short && echo hi > note.txt'
 
-# Run a Rust build/test suite using built-in profiles (zero manual --allow-ro / --env boilerplate)
+# 5. Run Rust, Node, Python, or Go tests using composable built-in profiles
 ./target/release/vessel run --dir /path/to/rust-repo --profile rust -- cargo test --offline
+./target/release/vessel run --dir /path/to/node-repo --profile node --memory 1024 -- node --test
+./target/release/vessel run --dir /path/to/go-repo   --profile go   --memory 2048 -- go test ./...
 
-# Run a live coding agent with ZERO-EXPOSURE secret injection (real API key NEVER enters sandbox!)
-# Vessel upgrades $VESSEL_HTTPS_GATEWAY/<domain>/... to verified TLS 1.3 and injects the real key on the host
+# 6. Zero-exposure TLS 1.3 secret injection (real API key NEVER enters sandbox memory/env!)
+export MORPH_API_KEY="sk-..."
 ./target/release/vessel run --dir /path/to/repo --profile rust,typo \
   --secret MORPH_API_KEY@api.morphllm.com/v1 --diff -- \
   /bin/sh -c 'echo "sandbox only sees: $MORPH_API_KEY"'
 
-# Run the whole-host benchmark + 100,000-file × 1,000-branch zero-walk torture test
-./target/release/vessel bench --sandboxes 1000 --execs 100 --dir /path/to/repo --torture-100k
+# 7. Start the concurrent duplex JSONL RPC server (drives multi-sandbox fleets + $VESSEL_BUS_URL)
+./target/release/vessel rpc --max-concurrent 8
 
-# Start duplex JSONL RPC server for Typo or any external orchestrator
-./target/release/vessel rpc
+# 8. Reproduce benchmarks & scale proofs
+./target/release/vessel bench --sandboxes 1000 --execs 100 --dir /path/to/repo --torture-100k
+./target/release/vessel bench --prove-scale 100000 --payload-bytes 4096
+./target/release/vessel bench --concurrent-procs 64
 ```
 
 ---
 
-## Documentation & Crate Layout
+## Documentation Map
 
-- [BENCHMARKS.md](BENCHMARKS.md) — Whole-host RSS, latency percentiles, foreground host jitter, and 100k-file torture test results
-- [SECURITY.md](SECURITY.md) — Threat model, macOS/Linux/Windows kernel enforcement, anti-SSRF egress broker, confused-deputy FS defenses, and 13-vector red-team verification suite
-- `crates/vessel-policy` — Default-deny policies, deferred-exec guards, ANSI sanitizer, secret rules
-- `crates/vessel-vfs` — 16-way Persistent HAMT `VirtualFs`, bounded disk-backed CAS with GC, descriptor-relative `safe_fs`, selective native CoW, multiplexed pure-Rust loopback NFSv3 server
+### Top-Level Guides
+- [SECURITY.md](SECURITY.md) — Threat model, macOS/Linux/Windows kernel controls, zero-exposure TLS 1.3 gateway, `$VESSEL_BUS_URL` ACLs, `safe_fs`, 15-test red-team suite, and honest limitations
+- [EVIDENCE.md](EVIDENCE.md) — Raw empirical kernel proofs (500k live sandboxes, CAS disk spill, 300 simultaneous `typo` agents, live-LLM apps & cross-sandbox swarms, overnight bug fixes)
+- [BENCHMARKS.md](BENCHMARKS.md) — Apple M1 Pro (macOS 26.6), Linux 6.8 (`aarch64`), and Instabox Linux 6.18 (`x86_64`) benchmark methodology and percentile tables
+
+### Detailed Technical Reference (`docs/`)
+- [docs/architecture.md](docs/architecture.md) — Crate dependency graph, sandbox-as-value model, 5 execution routing paths, `HostGovernor`, O(1) `vfork` worker spawning, and Linux `CLONE_NEWNET` Unix bridge
+- [docs/cli.md](docs/cli.md) — Exhaustive reference for `vessel` (`info`, `profiles`, `run`, `rpc`, `bench`) and `vessel-worker`, every flag/default, profile auto-detection matrix, injected env vars, and exit codes
+- [docs/networking-and-bus.md](docs/networking-and-bus.md) — `EgressBroker`, forward HTTP/CONNECT proxy, anti-SSRF CIDRs, zero-exposure TLS 1.3 secret gateway (`$VESSEL_HTTPS_GATEWAY`), Inter-Sandbox Message Bus (`$VESSEL_BUS_URL`), and private localhost servers
+- [docs/rpc.md](docs/rpc.md) — Complete duplex concurrent JSONL RPC protocol specification (all 15 ops, request/response schemas, `MAX_RPC_INFLIGHT_EXECS = 256`, Python client example)
+- [docs/vfs.md](docs/vfs.md) — 16-way Persistent HAMT, sharded disk-backed CAS (`BlobStore`) + GC, `VirtualFs`, confused-deputy-proof `safe_fs`, selective CoW (`clonefile`/`FICLONE`), and pure-Rust RFC 1813 NFSv3 procedure table
+- [docs/rust-api.md](docs/rust-api.md) — Embedding `vessel-runtime`, `vessel-policy`, `vessel-vfs`, `vessel-net`, and `vessel-sys` as Rust libraries
+- [docs/testing-and-roadmap.md](docs/testing-and-roadmap.md) — How to run all tests/benchmarks, honest platform readiness matrix, and concrete engineering roadmap
+
+---
+
+## Crate Layout
+
+- `crates/vessel-policy` — Default-deny policies, `FsBridgeMode`, `IsolationTier`, deferred-exec path guard, ANSI/OSC escape stripper, secret injection rules, domain wildcard matching
+- `crates/vessel-vfs` — 16-way Persistent HAMT `VirtualFs`, 16-way sharded bounded-RAM disk-backed CAS with GC, descriptor-relative `safe_fs`, selective native CoW, pure-Rust RFC 1813 loopback NFSv3 + MOUNTv3 server
+- `crates/vessel-net` — Multiplexed anti-SSRF / DNS-pinning `EgressBroker` (TCP + Linux `0600` Unix socket), verified TLS 1.3 secret gateway (`rustls` + `webpki-roots`), bounded event-driven `MessageBus`
 - `crates/vessel-sys` — Cross-platform OS kernel backends (`macos` precompiled Seatbelt + E-core QoS, `linux` Landlock v1–v6 + Seccomp-BPF + namespaces, `windows` Job Objects) + pluggable `IsolationBackend` trait
-- `crates/vessel-net` — Multiplexed anti-SSRF / DNS-pinning egress broker with scoped host-side secret injection
-- `crates/vessel-runtime` — `VesselRuntime`, `Sandbox`, `BucketLeaseGuard`, pristine disposable `WarmWorkerPool`, `HostGovernor`, duplex JSONL RPC server, and `tests/redteam.rs`
-- `crates/vessel-cli` — `vessel` CLI + `vessel-worker` disposable confined worker binary
+- `crates/vessel-runtime` — `VesselRuntime`, `Sandbox`, `HostGovernor`, `BucketLeaseGuard`, pristine disposable `WarmWorkerPool`, concurrent duplex JSONL RPC server, and `tests/redteam.rs`
+- `crates/vessel-cli` — Standalone `vessel` CLI + `vessel-worker` disposable confined micro-exec binary
+
+---
+
+## Platform Support & Honest Status
+
+- **macOS (`arm64` / `x86_64`):** Production-ready Tier 1 kernel confinement (precompiled Seatbelt + zero-kext multiplexed NFSv3 + E-core QoS).
+- **Linux ≥ 6.12 (`x86_64` / `aarch64`):** Production-ready Tier 1 kernel confinement (Landlock ABI v6 including `SCOPE_SIGNAL` & `SCOPE_ABSTRACT_UNIX_SOCKET` + Seccomp-BPF + `CLONE_NEWUSER`/`NET`/`IPC`/`UTS` + `0600` `egress.sock` private-loopback bridge). Linux 5.13–6.11 is supported with Landlock ABI v1–v4 (no kernel signal scope).
+- **Windows:** Win32 Job Object resource/process-tree confinement compiles and fails closed, but still needs AppContainer SID ACLs for full filesystem/network confinement.
+- **Not yet implemented:** Linux delegated cgroup v2 `pids.max` (per-sandbox fork-bomb cap), Tier 2 `IsolationTier::MicroVm`, and Tier 3 `IsolationTier::Wasm` (currently pluggable enum stubs returning `SysError::UnsupportedTier`).
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

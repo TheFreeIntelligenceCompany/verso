@@ -1,41 +1,48 @@
 # Vessel Benchmarks
 
-All numbers below were measured empirically on a regular stock developer laptop with **zero Docker daemon, zero root privileges, and zero kernel extensions**.
+All numbers below were measured empirically on real hardware with **zero Docker daemon, zero root privileges, and zero kernel extensions**. For full overnight stress tests, kernel `/proc/self/smaps_rollup` accounting, and real-LLM / 300-agent `typo` hardware concurrency sweeps, see [EVIDENCE.md](EVIDENCE.md).
 
-## Hardware & Environment
-
-- **Machine:** Apple M1 Pro (8 logical CPUs: 6 P-cores + 2 E-cores), 16 GiB RAM
-- **OS:** macOS 26.6.2 (`Darwin 25.6.0`, `arm64`)
-- **Compiler:** `rustc 1.92.0` (`--release`, `opt-level = 3`, `lto = "thin"`)
-- **Kernel Backend:** `macos-seatbelt-precompiled` (Chromium-style `sandbox_compile_string` + `sandbox_apply` + minimal named `mach-lookup` allowlist + Apple Silicon `QOS_CLASS_BACKGROUND` E-core pinning + `IOPOL_THROTTLE`)
-- **Filesystem Bridge:** Persistent 16-way HAMT `VirtualFs` + Single-Mount Multiplexed Loopback NFSv3 Router (`actimeo=0,nonegnamecache`, 24-byte CSPRNG file handles, zero repo walks)
-- **Host Governor:** Max 6 concurrent OS executions (`cores - 2`)
+---
 
 ## Reproducing
 
 ```sh
-cargo build --release
+RUSTFLAGS="-D warnings" cargo build --release
+
+# Standard whole-host benchmark + 100,000-file × 1,000-branch zero-walk torture test
 ./target/release/vessel bench --sandboxes 1000 --execs 100 --dir /path/to/git/repo --torture-100k
+
+# Extraordinary-evidence scale proofs (500k live sandboxes, forced disk-CAS spill, egress leases)
+./target/release/vessel bench --prove-scale 500000
+./target/release/vessel bench --prove-scale 100000 --payload-bytes 4096
+./target/release/vessel bench --prove-scale 100000 --with-egress
+
+# Truly simultaneous overlapping confined OS processes proof
+./target/release/vessel bench --concurrent-procs 128
 ```
 
 ---
 
-## Measured Results
+## 1. Apple M1 Pro Laptop (`macOS 26.6.2`, `arm64`, 8 cores [6P + 2E], 16 GiB RAM)
 
-### 1. High-Density Sandbox Fleet (1,000 Simultaneous Live Sandboxes on a 117k-LOC Repo)
+- **Backend:** `macos-seatbelt-precompiled` (Chromium-style `sandbox_compile_string` + `sandbox_apply` + minimal named `mach-lookup` + Apple Silicon `QOS_CLASS_BACKGROUND` E-core pinning + `IOPOL_THROTTLE`)
+- **Filesystem Bridge:** 16-way Persistent HAMT `VirtualFs` + Single-Mount Multiplexed Loopback NFSv3 (`locallocks,actimeo=0,nonegnamecache`, 24-byte CSPRNG file handles, zero repo walks)
+- **Host Governor:** Max 6 concurrent OS executions (`(8 - 2).clamp(2, 16)`)
+
+### 1A. 1,000 Simultaneous Live Sandboxes on a 117k-LOC Repo
 
 | Metric | Measured Result |
 |---|---:|
-| **Runtime Boot** (including multiplexed NFSv3 mount + egress broker) | **16.8 – 18.7 ms** |
+| **Runtime Boot** (multiplexed NFSv3 mount + egress broker) | **16.8 – 18.7 ms** |
 | **Baseline Whole-Tree Live RSS** (`ps -o rss=`) | **1.73 MiB** |
 | **1,000× (Fork + Snapshot + Divergent Write)** | **1.71 – 2.03 ms total** |
 | **Per-Sandbox Fork + Snapshot + Write** | **p50 1.2–1.5 µs · p95 2.8–3.2 µs · p99 4.3–5.0 µs** |
 | **4,000 In-Process VFS Ops** (`read` / `edit` / `grep` / `restore`) | **7.20 – 9.94 ms total (1.80 – 2.49 µs/op)** |
 | **Live Whole-Tree RSS for 1,001 Active Sandboxes** | **6.00 – 6.03 MiB (+4.3 MiB delta = ~4.3 KiB/sandbox)** |
 
-### 2. Kernel-Confined Native Execution & Foreground Host Responsiveness
+### 1B. Kernel-Confined Execution & Foreground Host Responsiveness
 
-Every execution runs in a **brand-new, never-reused OS process** inside a precompiled Seatbelt sandbox with a **128-bit CSPRNG lease name** and **24-byte unforgeable NFSv3 file handles** (zero cross-tenant worker reuse, zero parked worker RAM):
+Every execution runs in a **brand-new, never-reused OS process** inside a precompiled Seatbelt sandbox with a **128-bit CSPRNG lease name (`L_<32 hex>`)** and **24-byte unforgeable NFSv3 file handles**:
 
 | Metric | Measured Result |
 |---|---:|
@@ -43,9 +50,9 @@ Every execution runs in a **brand-new, never-reused OS process** inside a precom
 | **100 Parallel Governed Sandboxes** (`bash` + file write + readback) | **403 – 545 ms total (183 – 248 execs/sec, peak 6 active)** |
 | **Foreground Host Wakeup Jitter** (2 ms foreground timer during 100-sandbox burst) | **p50 0.63–0.86 ms · p95 1.06–1.18 ms · p99 1.13–1.47 ms** |
 
-### 3. The 100,000-File Repository × 1,000-Branch Zero-Walk Torture Test
+### 1C. 100,000-File Repository × 1,000-Branch Zero-Walk Torture Test
 
-Generates **100,000 real files** on disk (`100 dirs × 1,000 files`), pins the base repository in O(1), forks **1,000 isolated sandboxes**, writes 1 unique divergent file per branch, and executes a confined native `/bin/cat divergent.txt pkg_050/mod_0500.txt` across **all 1,000 branches** verifying every branch sees its exact divergent file plus untouched base files with **zero repository walks**:
+Generates **100,000 real files** on disk (`100 dirs × 1,000 files`), pins the base repository in O(1), forks **1,000 isolated sandboxes**, writes 1 unique divergent file per branch, and executes confined `/bin/cat divergent.txt pkg_050/mod_0500.txt` across **all 1,000 branches** with zero repository walks:
 
 | Metric | Measured Result |
 |---|---:|
@@ -55,18 +62,26 @@ Generates **100,000 real files** on disk (`100 dirs × 1,000 files`), pins the b
 | **Per-Branch Confined Exec Latency** | **p50 10.0–15.0 ms · p95 13.5–19.4 ms · p99 16.0–23.9 ms** |
 | **Live Whole-Tree RSS After 1,000 Branches on 100k Files** | **19.8 – 23.7 MiB** |
 
-### 4. Real `git status --short` Inside Confined Zero-Walk Sandbox
+---
 
-Measured against a live 117k-LOC git repository with an untracked probe file created in the sandbox's CoW overlay:
+## 2. Cloud Linux VM — Instabox (`Linux 6.18.60-instabox`, `x86_64`, 4 vCPU, 8 GiB RAM)
 
-- **Exit Code:** `0`
-- **Saw Untracked Sandbox File:** `true`
-- **Host Repository Untouched:** `true`
-- **Note:** On macOS, `vessel-policy` places `/Library/Developer/CommandLineTools/usr/bin` ahead of `/usr/bin` in the sanitized child `PATH` so `git` bypasses Apple's slow `xcrun` shim cleanly under minimal `mach-lookup`.
+- **Backend:** `linux-landlock-seccomp-ns` (Landlock ABI v6 + Seccomp-BPF + `CLONE_NEWUSER`/`CLONE_NEWNET`/`CLONE_NEWIPC`/`CLONE_NEWUTS` + `0600` `egress.sock` bridge + pristine disposable `WarmWorkerPool` using O(1) `posix_spawn`/`vfork`)
 
-### 5. Verified Real Linux 6.8 Benchmarks (`linux-landlock-seccomp-ns`)
+| Benchmark | Measured Result (Linux 6.18.60) |
+|---|---:|
+| **500,000 Live Stateful Sandboxes** (`--prove-scale 500000`, 64 B unique payload each) | **1,297 ms create (`2.59 µs/sb`) · `1.21 GiB` RSS (`2.48 KiB/sb`, `Swap = 0`, `10` FDs)** |
+| **200 Confined OS Execs Across `0..499,999` While All 500k Remain Live** | **200/200 exact matches · `min 4.17 ms · p50 7.67 ms · p95 14.51 ms · p99 16.13 ms`** |
+| **100,000 Sandboxes × 4 KiB Unique Payloads** (390.6 MiB → forced disk CAS spill) | **487.6 MiB RSS (`Swap = 0`), `40,960` blobs spilled cleanly, `200/200` execs at `p50 8.39 ms`** |
+| **100,000 Sandboxes with Active `EgressLease` Tokens** (`--with-egress`) | **`404.8 MiB` RSS (`4.12 KiB/sb`), `10` FDs, `200/200` execs at `p50 11.48 ms`** |
+| **128 Truly Simultaneous Overlapping Confined OS PIDs** (`--concurrent-procs 128`) | **`540 ms` wall time (vs. `44,800 ms` serial), `42.1 MiB` RSS, `1.95 ms` p99 host jitter** |
+| **300 Simultaneous Real `typo` Coding Agents (`node --test` + `git commit`)** | **300 / 300 passed in `47.92 s` (~1,500 OS procs, `~24.7 MiB/agent`)** |
 
-Measured inside Ubuntu Linux kernel `6.8.0-117-generic` (`aarch64`, 6 vCPUs) with **Landlock ABI v4 + Seccomp-BPF + User/Net/IPC/UTS Namespaces + Pristine Disposable Warm Worker Pool** (all 29 Linux unit + red-team tests passing):
+---
+
+## 3. Linux 6.8 Container VM (`Ubuntu Linux 6.8.0-117-generic`, `aarch64`, 6 vCPU)
+
+- **Backend:** `linux-landlock-seccomp-ns` (Landlock ABI v4 + Seccomp-BPF + namespaces + 4-slot pristine disposable `WarmWorkerPool`)
 
 | Metric | Measured Result (Linux 6.8) |
 |---|---:|
@@ -83,5 +98,6 @@ Measured inside Ubuntu Linux kernel `6.8.0-117-generic` (`aarch64`, 6 vCPUs) wit
 
 ## Methodology Notes
 
-- **Whole-Tree RSS:** Measured via `/bin/ps -o rss=` over the engine PID plus any child/worker PIDs, rather than `RUSAGE_SELF` alone.
-- **Foreground Responsiveness:** A normal-priority thread sleeps for 2 ms intervals continuously throughout the 100-sandbox parallel burst and measures scheduling wakeup overshoot (`actual - 2 ms`). Because Vessel pins sandboxed processes to Apple Silicon Efficiency cores (`QOS_CLASS_BACKGROUND` + `IOPOL_THROTTLE`) and caps active executions at `cores - 2`, interactive foreground jitter stays at ~1.1–1.5 ms p99.
+- **Whole-Tree RSS:** Measured via `/bin/ps -o rss=` over the engine PID plus all parked worker PIDs (and cross-checked with `/proc/self/smaps_rollup` and `/proc/meminfo` `MemAvailable` on Linux in `--prove-scale`), rather than `RUSAGE_SELF` alone.
+- **Foreground Responsiveness:** A normal-priority thread sleeps in 2 ms intervals throughout parallel bursts and records wakeup overshoot (`actual - 2 ms`).
+- **macOS `git` performance:** `vessel-policy` places `/Library/Developer/CommandLineTools/usr/bin` ahead of `/usr/bin` in child `PATH` and sets `SDKROOT` automatically so `git`, `rustc`, `cc`, and `clang` bypass Apple's `xcrun` shims cleanly under minimal `mach-lookup`.

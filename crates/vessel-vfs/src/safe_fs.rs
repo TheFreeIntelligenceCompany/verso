@@ -4,9 +4,9 @@
 //! reads, writes, removes, or commits files inside a tenant-controlled workspace:
 //! - Anchors all traversal to an `OwnedFd` of the trusted root directory.
 //! - Walks path components one-by-one with `openat(..., O_NOFOLLOW | O_CLOEXEC)`
-//!   on Unix (and `SYS_openat2` with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS |
-//!   RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS` on Linux).
-//! - Rejects any symlink, `..`, absolute path, or cross-device jump along the path.
+//!   on Unix, rejects symlinks and non-regular files (`O_NONBLOCK` + `is_file()`),
+//!   and publishes writes atomically via temp-file + `renameat` (defeating hardlinks).
+//! - Rejects any symlink, `..`, or absolute path along the path.
 
 use crate::vfs::{VfsError, VfsResult, normalize_vpath};
 use std::fs::{self, File};

@@ -5,8 +5,8 @@
 //!   (`io_uring_*`, `bpf`, `userfaultfd`, `keyctl`, `ptrace`, `kexec_load`, `mount`, `perf_event_open`).
 //! - Unprivileged Namespaces (`CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS`)
 //!   with UID/GID map setup — **FAILS CLOSED** when air-gapped!
-//! - Inherited FD hygiene (`SYS_close_range` / fd close loop) + `PR_SET_NO_NEW_PRIVS`
-//!   + `setrlimit` (`AS`, `CPU`, `NOFILE`, `NPROC`) + optional delegated cgroup v2 (`cgroup.kill`).
+//! - Inherited FD hygiene (fd close loop preserving `FD_CLOEXEC`) + `PR_SET_NO_NEW_PRIVS`
+//!   + `setrlimit` (`DATA`, `CPU`, `NOFILE`) + `setpriority(10)` background QoS.
 
 use crate::process::wait_with_limits;
 use crate::{ExecOutput, ExecSpec, IsolationBackend, SysError, SysResult};
