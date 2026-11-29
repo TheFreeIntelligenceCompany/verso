@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-use verso_policy::{FsBridgeMode, SandboxPolicy};
+use verso_policy::{FsBridgeMode, IsolationTier, SandboxPolicy};
 use verso_runtime::{RuntimeConfig, VersoRuntime, serve_jsonl_rpc};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -30,6 +30,7 @@ COMMANDS:
   profiles                  List built-in toolchain/egress profiles resolved for this machine
   run [OPTIONS] -- <CMD>    Execute a command inside a kernel-confined CoW sandbox
   rpc [OPTIONS]             Start the concurrent duplex JSONL RPC server on stdin/stdout
+  vm <status|init>          Inspect or initialize optional Tier-2 MicroVM hypervisor assets
   bench [OPTIONS]           Run whole-host benchmarks, 100k-file torture test, or scale proofs
   help [COMMAND]            Show general help or detailed help for a specific subcommand
   version                   Print verso version
@@ -61,6 +62,10 @@ USAGE:
 OPTIONS:
   --dir <PATH>              Layer sandbox CoW filesystem over host directory (never mutates host
                             unless --commit is passed and exit code is 0)
+  --tier <TIER>             Isolation tier (default: native):
+                              native        OS kernel confinement (Seatbelt / Landlock+Seccomp / Job)
+                              microvm       Hardware-virtualized Linux microVM (requires --features microvm;
+                                            Apple Virtualization.framework on macOS, Firecracker on Linux)
   --mode <MODE>             Filesystem bridge mode (default: hybrid):
                               hybrid        In-memory HAMT VFS + macOS mux NFSv3 / Linux CoW
                               virtual-mount Dedicated per-sandbox loopback NFSv3 (macOS only)
@@ -271,6 +276,28 @@ Compose profiles in `verso run` with `--profile rust,typo` or repeatable `--prof
     )
 }
 
+fn write_vm_help<W: Write>(mut out: W) -> io::Result<()> {
+    writeln!(
+        out,
+        r#"verso vm - Inspect or initialize optional Tier-2 MicroVM hypervisor assets
+
+USAGE:
+  verso vm status [--json]   Check hypervisor readiness, helper/Firecracker paths, and guest SHA-256 assets
+  verso vm init              Compile macOS helper (`verso-vm-macos`) or print asset setup instructions
+
+NOTES:
+  The MicroVM tier is an optional zero-bloat Cargo feature (`--features microvm`, off by default).
+  Guest assets (Linux kernel + minimal static musl `verso-guest-init` initramfs) are stored outside
+  Git in `~/.cache/verso/vm/<arch>/` (build locally with `scripts/build-vm-assets.sh`).
+  Override paths or pin SHA-256 digests with:
+    VERSO_VM_KERNEL / VERSO_VM_KERNEL_SHA256
+    VERSO_VM_INITRD / VERSO_VM_INITRD_SHA256
+    VERSO_VM_ROOTFS / VERSO_VM_ROOTFS_SHA256
+    VERSO_VM_HELPER / VERSO_VM_HELPER_SHA256  (macOS)
+    VERSO_FIRECRACKER_BIN                      (Linux)"#
+    )
+}
+
 fn cmd_help(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.len() > 1 {
         return Err(format!(
@@ -284,6 +311,7 @@ fn cmd_help(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         None | Some("-h") | Some("--help") => write_global_help(stdout)?,
         Some("run") => write_run_help(stdout)?,
         Some("rpc") => write_rpc_help(stdout)?,
+        Some("vm") => write_vm_help(stdout)?,
         Some("bench") => write_bench_help(stdout)?,
         Some("info") => write_info_help(stdout)?,
         Some("profiles") => write_profiles_help(stdout)?,
@@ -293,12 +321,12 @@ fn cmd_help(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Some("help") => {
             writeln!(
                 io::stdout(),
-                "verso help [COMMAND] - Print general help or detailed help for info, profiles, run, rpc, bench, or version"
+                "verso help [COMMAND] - Print general help or detailed help for info, profiles, run, rpc, vm, bench, or version"
             )?;
         }
         Some(other) => {
             return Err(format!(
-                "unknown help topic '{other}' (expected: info, profiles, run, rpc, bench, version, help)"
+                "unknown help topic '{other}' (expected: info, profiles, run, rpc, vm, bench, version, help)"
             )
             .into());
         }
@@ -415,6 +443,7 @@ fn main() {
         "profiles" => cmd_profiles(&args[2..]),
         "run" => cmd_run(&args[2..]),
         "rpc" => cmd_rpc(&args[2..]),
+        "vm" => cmd_vm(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         "help" => cmd_help(&args[2..]),
         "version" => cmd_version(&args[2..]),
@@ -762,11 +791,133 @@ fn cmd_info(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         if rt.has_warm_pool() { "active" } else { "not needed (direct precompiled fast-path)" },
         rt.warm_pool_size()
     );
+    #[cfg(feature = "microvm")]
+    {
+        let st = verso_vm::inspect_vm_status();
+        println!(
+            "  MicroVM Tier:        enabled ({}; ready={})",
+            st.engine, st.ready
+        );
+    }
+    #[cfg(not(feature = "microvm"))]
+    {
+        println!("  MicroVM Tier:        not compiled in (optional: rebuild with --features microvm)");
+    }
     Ok(())
+}
+
+fn cmd_vm(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let sub = args.first().map(String::as_str).unwrap_or("--help");
+    match sub {
+        "-h" | "--help" => {
+            write_vm_help(io::stdout())?;
+            Ok(())
+        }
+        "status" => {
+            let as_json = args.get(1).is_some_and(|a| a == "--json");
+            #[cfg(feature = "microvm")]
+            {
+                let st = verso_vm::inspect_vm_status();
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!("Verso MicroVM Status ({} / {}):", st.os, st.arch);
+                    println!("  Engine:      {}", st.engine);
+                    println!("  Hypervisor:  {}", if st.hypervisor_available { "available" } else { "unavailable" });
+                    println!("  Cache dir:   {}", st.cache_dir.display());
+                    println!(
+                        "  Launcher:    {}",
+                        st.helper_or_vmm_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "<missing>".into())
+                    );
+                    println!(
+                        "  Kernel:      {}",
+                        st.kernel_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "<missing>".into())
+                    );
+                    println!(
+                        "  Initrd:      {}",
+                        st.initrd_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "<none>".into())
+                    );
+                    println!(
+                        "  Rootfs:      {}",
+                        st.rootfs_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "<none>".into())
+                    );
+                    println!("  Ready:       {}", st.ready);
+                    for note in &st.notes {
+                        println!("  Note:        {note}");
+                    }
+                }
+                Ok(())
+            }
+            #[cfg(not(feature = "microvm"))]
+            {
+                if as_json {
+                    println!(r#"{{"compiled":false,"ready":false,"hint":"rebuild with --features microvm"}}"#);
+                } else {
+                    println!("Verso MicroVM tier is not compiled into this binary.");
+                    println!("  Rebuild with: cargo build --release --features microvm");
+                }
+                Ok(())
+            }
+        }
+        "init" => {
+            #[cfg(not(feature = "microvm"))]
+            {
+                return Err(
+                    "MicroVM tier is not compiled into this binary (rebuild with --features microvm)"
+                        .into(),
+                );
+            }
+            #[cfg(feature = "microvm")]
+            {
+                let cache = verso_vm::default_cache_dir();
+                fs::create_dir_all(&cache)?;
+                #[cfg(target_os = "macos")]
+                {
+                    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+                    let vm_dir = manifest_dir
+                        .parent()
+                        .map(|p| p.join("verso-vm").join("helpers"))
+                        .unwrap_or_else(|| PathBuf::from("crates/verso-vm/helpers"));
+                    let swift_src = vm_dir.join("verso-vm-macos.swift");
+                    let ents = vm_dir.join("verso-vm-macos.entitlements");
+                    let dest = cache.join("verso-vm-macos");
+                    if swift_src.is_file() && ents.is_file() {
+                        verso_vm::macos_vf::build_and_sign_macos_helper(&swift_src, &ents, &dest)?;
+                        println!("Built & signed macOS helper: {}", dest.display());
+                    } else {
+                        println!(
+                            "macOS helper source not found at {}; run `scripts/build-vm-assets.sh` from the verso repo.",
+                            swift_src.display()
+                        );
+                    }
+                }
+                println!(
+                    "To build the minimal Linux kernel + static musl `verso-guest-init` initramfs into {}:",
+                    cache.display()
+                );
+                println!("  ./scripts/build-vm-assets.sh");
+                Ok(())
+            }
+        }
+        other => Err(format!("unknown `verso vm` subcommand '{other}' (expected: status, init)").into()),
+    }
 }
 
 fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut dir: Option<PathBuf> = None;
+    let mut tier = IsolationTier::NativeKernel;
     let mut mode = FsBridgeMode::HybridCow;
     let mut profiles: Vec<String> = Vec::new();
     let mut secrets: Vec<SecretSpec> = Vec::new();
@@ -795,6 +946,20 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             "--dir" => {
                 dir = Some(PathBuf::from(next_arg(args, i, "--dir", "run")?));
+                i += 2;
+            }
+            "--tier" => {
+                let raw = next_arg(args, i, "--tier", "run")?;
+                tier = match raw {
+                    "native" | "native_kernel" => IsolationTier::NativeKernel,
+                    "microvm" | "micro_vm" => IsolationTier::MicroVm,
+                    other => {
+                        return Err(format!(
+                            "unknown --tier '{other}' (expected: native, microvm)"
+                        )
+                        .into());
+                    }
+                };
                 i += 2;
             }
             "--mode" => {
@@ -916,10 +1081,12 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut cfg = RuntimeConfig::default();
     cfg.warm_pool_size = 0;
-    cfg.enable_multiplexed_vfs = mode == FsBridgeMode::HybridCow;
+    cfg.enable_multiplexed_vfs =
+        tier == IsolationTier::NativeKernel && mode == FsBridgeMode::HybridCow;
     let rt = VersoRuntime::new(cfg)?;
 
     let mut policy = SandboxPolicy::strict()
+        .with_tier(tier)
         .with_fs_mode(mode)
         .with_timeout(Duration::from_millis(timeout_ms))
         .with_strip_ansi(strip_ansi)

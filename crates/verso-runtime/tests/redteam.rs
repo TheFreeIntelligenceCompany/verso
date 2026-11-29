@@ -805,6 +805,40 @@ fn redteam_16_virtual_mount_rejects_unauthenticated_mount_and_git_indirection_bl
     drop(rt);
 }
 
+#[test]
+#[cfg(feature = "microvm")]
+fn redteam_17_optional_microvm_hardware_isolation_sync_and_airgap() {
+    let status = verso_vm::inspect_vm_status();
+    if !status.ready {
+        eprintln!("skipping live microVM test (assets not initialized): {:?}", status.notes);
+        return;
+    }
+    let rt = make_test_runtime("microvm-rt");
+    let mut sb = rt
+        .create_empty(SandboxPolicy::strict().with_tier(verso_policy::IsolationTier::MicroVm))
+        .unwrap();
+    sb.write_file("in.txt", b"from-host-vfs").unwrap();
+
+    let out = sb
+        .bash("uname -s && cat in.txt && printf 'from-linux-vm' > out.txt && chmod 755 out.txt && mkdir sub_empty")
+        .unwrap();
+    assert!(out.success(), "stderr={}", out.stderr_str());
+    let stdout = out.stdout_str();
+    assert!(stdout.contains("Linux"), "expected guest Linux kernel, got: {stdout}");
+    assert!(stdout.contains("from-host-vfs"), "expected synced input, got: {stdout}");
+    assert_eq!(sb.read_file("out.txt").unwrap(), "from-linux-vm");
+    assert!(sb.list_dir("sub_empty").unwrap().is_empty());
+
+    // Deferred-exec path written inside guest VM must fail closed transactionally!
+    let trap = sb.bash("mkdir -p .git/hooks && echo evil > .git/hooks/pre-commit && echo bad > out.txt");
+    assert!(trap.is_err(), "deferred-exec trap from guest microVM must be rejected!");
+    assert_eq!(
+        sb.read_file("out.txt").unwrap(),
+        "from-linux-vm",
+        "transactional VirtualFs rollback must preserve prior file state!"
+    );
+}
+
 fn base64_encode(input: &str) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes = input.as_bytes();

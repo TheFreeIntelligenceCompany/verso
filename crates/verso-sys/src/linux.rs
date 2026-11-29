@@ -117,7 +117,7 @@ fn blocked_syscalls() -> Option<&'static [u32]> {
             libc::SYS_swapon as u32,
             libc::SYS_swapoff as u32,
             libc::SYS_kexec_load as u32,
-            libc::SYS_kexec_file_load as u32,
+            320, // kexec_file_load (x86_64)
             libc::SYS_init_module as u32,
             libc::SYS_finit_module as u32,
             libc::SYS_delete_module as u32,
@@ -147,7 +147,7 @@ fn blocked_syscalls() -> Option<&'static [u32]> {
             libc::SYS_swapon as u32,
             libc::SYS_swapoff as u32,
             libc::SYS_kexec_load as u32,
-            libc::SYS_kexec_file_load as u32,
+            294, // kexec_file_load (not exported by libc on aarch64-musl)
             libc::SYS_init_module as u32,
             libc::SYS_finit_module as u32,
             libc::SYS_delete_module as u32,

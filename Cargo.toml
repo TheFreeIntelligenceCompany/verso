@@ -7,6 +7,16 @@ members = [
     "crates/verso-net",
     "crates/verso-runtime",
     "crates/verso-cli",
+    "crates/verso-vm",
+]
+# Keep default `cargo build` / `cargo test` 100% lean (zero hypervisor code compiled unless `--features microvm`!)
+default-members = [
+    "crates/verso-policy",
+    "crates/verso-vfs",
+    "crates/verso-sys",
+    "crates/verso-net",
+    "crates/verso-runtime",
+    "crates/verso-cli",
 ]
 
 [workspace.package]
@@ -23,6 +33,7 @@ verso-vfs = { path = "crates/verso-vfs" }
 verso-sys = { path = "crates/verso-sys" }
 verso-net = { path = "crates/verso-net" }
 verso-runtime = { path = "crates/verso-runtime" }
+verso-vm = { path = "crates/verso-vm" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

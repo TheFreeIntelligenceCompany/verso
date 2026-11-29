@@ -351,6 +351,7 @@ dependencies = [
  "verso-runtime",
  "verso-sys",
  "verso-vfs",
+ "verso-vm",
 ]
 
 [[package]]
@@ -386,6 +387,7 @@ dependencies = [
  "verso-policy",
  "verso-sys",
  "verso-vfs",
+ "verso-vm",
 ]
 
 [[package]]
@@ -410,6 +412,19 @@ dependencies = [
  "sha2",
  "thiserror",
  "verso-policy",
+]
+
+[[package]]
+name = "verso-vm"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "verso-policy",
+ "verso-sys",
 ]
 
 [[package]]

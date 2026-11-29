@@ -18,6 +18,7 @@ RUSTFLAGS="-D warnings" cargo build --release
 ```text
 verso info
 verso profiles
+verso vm [status|init]
 verso run [OPTIONS] -- <COMMAND> [ARGS...]
 verso rpc [--warm-pool <N>] [--max-concurrent <N>]
 verso bench [OPTIONS]
@@ -39,6 +40,7 @@ Boots a default `VersoRuntime`, prints host platform details and active subsyste
 - `Governor Max Execs` (`(cpus - 2).clamp(2, 16)`)
 - `Multiplexed VFS` (`active` on macOS when `mount_nfs` succeeds, `inactive` elsewhere)
 - `Pristine Warm Pool` (`active` with slot count on Linux/Windows when `verso-worker` is found; `not needed` on macOS when `mux-vfs` is active)
+- `MicroVM Tier 2` (`not compiled (build with --features microvm)` by default, or live backend/asset status when built with `--features microvm`)
 
 ---
 
@@ -79,6 +81,7 @@ verso run [OPTIONS] -- <COMMAND> [ARGS...]
 | Flag | Default | Description |
 |---|---|---|
 | `--dir <PATH>` | *(empty VFS)* | Layer the sandbox's CoW `VirtualFs` over host directory `<PATH>` without mutating it. |
+| `--tier <TIER>` | `native` | Isolation tier: `native` (Tier 1 kernel sandbox) or `microvm` (Tier 2 optional hardware microVM; requires building with `--features microvm` and rejects `--allow-ro` host mounts). |
 | `--mode <MODE>` | `hybrid` | Filesystem bridge mode: `hybrid` (`FsBridgeMode::HybridCow`), `virtual-mount` (`VirtualMount`, macOS NFSv3 only), `cow` (`EagerCow`), or `virtual` (`VirtualOnly`). Note: `verso run` disables the warm pool (`warm_pool_size = 0`) and only starts `mux-vfs` when `--mode hybrid`. |
 | `--profile <NAME>` | none | Repeatable or comma-separated built-in profile(s): `rust`, `node`, `python`, `go`, `dev`, `llm`, `typo`. |
 | `--secret <SPEC>` | none | Repeatable zero-exposure secret binding: `ENV_VAR@DOMAIN[/PATH]` (reads real secret from host `$ENV_VAR`) or `ENV_VAR=VAL@DOMAIN[/PATH]`. Generates a random placeholder `VERSO_SECRET_<ENV_VAR>_<16-hex>` inside the sandbox, automatically allows `DOMAIN`, and swaps the real secret only on the host broker when host and optional canonical `/PATH` prefix match inside allowed credential headers. |
@@ -153,7 +156,18 @@ verso run --dir /path/to/repo --profile python --commit -- /bin/sh -c 'python3 f
 
 ---
 
-## 5. `verso rpc`
+## 5. `verso vm`
+
+Inspects or initializes optional Tier 2 hardware microVM assets (`~/.cache/verso/vm/<arch>/`) when compiled with `--features microvm`. On default builds (without `--features microvm`), prints a clear message explaining how to enable the optional feature.
+
+```sh
+verso vm status   # Show compiled backend, cached kernel/initrd/helper assets, and readiness
+verso vm init     # On macOS, compile & ad-hoc sign verso-vm-macos helper; prints kernel/initrd build hint
+```
+
+---
+
+## 6. `verso rpc`
 
 Starts the concurrent, multiplexed duplex JSONL RPC server over `stdin`/`stdout`. See [docs/rpc.md](rpc.md) for the complete protocol specification.
 
@@ -168,7 +182,7 @@ verso rpc [--warm-pool <N>] [--max-concurrent <N>]
 
 ---
 
-## 6. `verso bench`
+## 7. `verso bench`
 
 Runs Verso's built-in whole-host benchmark suite, 100k-file torture test, extraordinary-evidence fleet scale proof, and truly simultaneous OS process concurrency proof.
 
@@ -189,7 +203,7 @@ verso bench [OPTIONS]
 
 ---
 
-## 7. `verso-worker` (Internal Helper Binary)
+## 8. `verso-worker` (Internal Helper Binary)
 
 `verso-worker` is spawned automatically by `WarmWorkerPool` and Linux `exec_via_runtime`. It is not meant to be invoked directly by end users, but its exact contract is documented here for auditing:
 

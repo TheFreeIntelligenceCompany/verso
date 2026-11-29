@@ -14,12 +14,17 @@ path = "src/main.rs"
 name = "verso-worker"
 path = "src/worker.rs"
 
+[features]
+default = []
+microvm = ["verso-runtime/microvm", "dep:verso-vm"]
+
 [dependencies]
 verso-policy.workspace = true
 verso-vfs.workspace = true
 verso-sys.workspace = true
 verso-net.workspace = true
 verso-runtime.workspace = true
+verso-vm = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

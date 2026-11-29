@@ -284,3 +284,47 @@ fn verso_worker_help_version_and_missing_args_never_panic() {
         "worker should exit cleanly without panicking: {stderr}"
     );
 }
+
+#[test]
+fn microvm_tier_flag_vm_subcommand_and_fail_closed_policy_validation() {
+    // 1. `verso vm --help` & `verso vm status --json` always succeed cleanly
+    let vm_help = Command::new(verso_bin()).args(["vm", "--help"]).output().unwrap();
+    assert!(vm_help.status.success());
+    assert!(String::from_utf8_lossy(&vm_help.stdout).contains("verso vm status"));
+
+    let vm_status = Command::new(verso_bin())
+        .args(["vm", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(vm_status.status.success());
+    let status_val: serde_json::Value =
+        serde_json::from_slice(&vm_status.stdout).expect("valid JSON from verso vm status --json");
+    assert!(status_val.is_object());
+
+    // 2. Host `--allow-ro` with `--tier microvm` must ALWAYS fail closed at policy validation!
+    let bad_ro = Command::new(verso_bin())
+        .args(["run", "--tier", "microvm", "--allow-ro", "/tmp", "--", "/bin/sh", "-c", "echo hi"])
+        .output()
+        .unwrap();
+    assert!(!bad_ro.status.success());
+    let bad_ro_err = String::from_utf8_lossy(&bad_ro.stderr);
+    assert!(
+        bad_ro_err.contains("not supported on IsolationTier::MicroVm"),
+        "expected policy rejection, got: {bad_ro_err}"
+    );
+
+    // 3. In default builds (without `--features microvm`), `--tier microvm` & RPC `tier: micro_vm` fail closed!
+    #[cfg(not(feature = "microvm"))]
+    {
+        let unavail = Command::new(verso_bin())
+            .args(["run", "--tier", "microvm", "--", "/bin/sh", "-c", "echo hi"])
+            .output()
+            .unwrap();
+        assert!(!unavail.status.success());
+        let err = String::from_utf8_lossy(&unavail.stderr);
+        assert!(
+            err.contains("unsupported isolation tier") || err.contains("MicroVm"),
+            "expected UnsupportedTier in default build, got: {err}"
+        );
+    }
+}

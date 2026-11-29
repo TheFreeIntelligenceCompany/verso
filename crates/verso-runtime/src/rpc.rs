@@ -40,6 +40,8 @@ struct RpcRequest {
     #[serde(default)]
     base_dir: Option<String>,
     #[serde(default)]
+    tier: Option<verso_policy::IsolationTier>,
+    #[serde(default)]
     fs_mode: Option<FsBridgeMode>,
     #[serde(default)]
     path: Option<String>,
@@ -430,6 +432,9 @@ fn handle_fast_request(
         "stats" => Ok(serde_json::to_value(runtime.stats()).unwrap()),
         "create" => {
             let mut pol = SandboxPolicy::strict();
+            if let Some(t) = req.tier {
+                pol.tier = t;
+            }
             if let Some(m) = req.fs_mode {
                 pol.fs_mode = m;
             }

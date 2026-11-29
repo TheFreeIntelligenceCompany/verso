@@ -302,6 +302,22 @@ impl VersoRuntime {
         vfs: VirtualFs,
         mut policy: SandboxPolicy,
     ) -> RuntimeResult<Sandbox> {
+        // Validate tier support BEFORE registering egress leases or mounting filesystems!
+        match policy.tier {
+            IsolationTier::NativeKernel => {}
+            IsolationTier::MicroVm => {
+                #[cfg(not(feature = "microvm"))]
+                {
+                    return Err(RuntimeError::Sys(SysError::UnsupportedTier(
+                        IsolationTier::MicroVm,
+                    )));
+                }
+            }
+            other => {
+                return Err(RuntimeError::Sys(SysError::UnsupportedTier(other)));
+            }
+        }
+
         let id = format!("sb-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         self.governor.record_sandbox_created();
 
@@ -321,6 +337,7 @@ impl VersoRuntime {
             // a private working `127.0.0.1` loopback (for `node --test`, `pytest`, etc.)
             // while remaining 100% isolated from host localhost and the direct internet!
             if cfg!(target_os = "linux")
+                && policy.tier == IsolationTier::NativeKernel
                 && self.worker_bin.is_some()
                 && let Some(sock) = self.egress_broker.unix_socket_path()
             {
@@ -344,7 +361,10 @@ impl VersoRuntime {
         };
 
         let shared_vfs = Arc::new(RwLock::new(vfs));
-        let eager_ws = if policy.fs_mode == FsBridgeMode::EagerCow {
+        // MicroVMs execute over vsock-synced private in-VM tmpfs; skip host EagerCow/NFS mounts!
+        let eager_ws = if policy.tier == IsolationTier::NativeKernel
+            && policy.fs_mode == FsBridgeMode::EagerCow
+        {
             let ws_dir = self.scratch_root.join(&id).join("ws");
             let vfs_guard = shared_vfs.read().unwrap();
             Some(MaterializedWorkspace::materialize(&vfs_guard, ws_dir, true)?)
@@ -352,7 +372,9 @@ impl VersoRuntime {
             None
         };
 
-        let nfs_mount = if policy.fs_mode == FsBridgeMode::VirtualMount {
+        let nfs_mount = if policy.tier == IsolationTier::NativeKernel
+            && policy.fs_mode == FsBridgeMode::VirtualMount
+        {
             let mnt_dir = self.scratch_root.join(&id).join("mnt");
             Some(NfsMount::mount(Arc::clone(&shared_vfs), mnt_dir, true)?)
         } else {
@@ -557,12 +579,26 @@ impl Sandbox {
         args: &[String],
         stdin: Option<Vec<u8>>,
     ) -> RuntimeResult<ExecOutput> {
+        // Acquire host-protecting concurrency permit before launching any OS process or VM
+        let _permit = self.runtime.governor.acquire();
+
+        // Optional Tier 2: Hardware-Virtualized MicroVM (`--features microvm`)
+        if self.policy.tier == IsolationTier::MicroVm {
+            #[cfg(feature = "microvm")]
+            {
+                return self.exec_microvm(program, args, stdin);
+            }
+            #[cfg(not(feature = "microvm"))]
+            {
+                return Err(RuntimeError::Sys(SysError::UnsupportedTier(
+                    IsolationTier::MicroVm,
+                )));
+            }
+        }
+
         if self.policy.tier != IsolationTier::NativeKernel {
             return Err(RuntimeError::Sys(SysError::UnsupportedTier(self.policy.tier)));
         }
-
-        // Acquire host-protecting concurrency permit before launching any OS process
-        let _permit = self.runtime.governor.acquire();
 
         // Path 1: Dedicated per-sandbox Virtual Mount (`FsBridgeMode::VirtualMount`)
         if let Some(ref mount) = self.nfs_mount {
@@ -743,6 +779,130 @@ impl Sandbox {
         drop(mat);
         Ok(out)
     }
+
+    #[cfg(feature = "microvm")]
+    fn exec_microvm(
+        &mut self,
+        program: &str,
+        args: &[String],
+        stdin: Option<Vec<u8>>,
+    ) -> RuntimeResult<ExecOutput> {
+        self.runtime.governor.record_cold_exec();
+        let bundle = {
+            let g = self.vfs.read().unwrap();
+            collect_workspace_bundle(&g)?
+        };
+        let egress_target = self.egress_lease.as_ref().map(|_| {
+            #[cfg(target_os = "linux")]
+            if let Some(sock) = self.runtime.egress_broker.unix_socket_path() {
+                return verso_vm::EgressTarget::Unix(sock.to_path_buf());
+            }
+            verso_vm::EgressTarget::Tcp(self.runtime.egress_broker.addr())
+        });
+        let vm_spec = verso_vm::VmExecSpec {
+            program: program.to_string(),
+            args: args.to_vec(),
+            stdin,
+            policy: self.policy.clone(),
+            egress_target,
+        };
+        let executor = verso_vm::MicroVmExecutor::new();
+        let (out, delta) = executor
+            .exec_with_workspace(&self.runtime.scratch_root, &bundle, &vm_spec)
+            .map_err(|e| RuntimeError::Sys(SysError::ConfinementFailed(e.to_string())))?;
+
+        // Transactionally stage EVERY guest delta onto `VirtualFs::fork()` before swapping!
+        {
+            let mut g = self.vfs.write().unwrap();
+            let mut staged = g.fork();
+            for del in &delta.deleted {
+                match staged.remove(del) {
+                    Ok(()) | Err(VfsError::NotFound(_)) => {}
+                    Err(e) => return Err(RuntimeError::Vfs(e)),
+                }
+            }
+            for d in &delta.dirs {
+                staged.mkdir_p(&d.path)?;
+                let _ = staged.chmod(&d.path, d.mode & 0o777);
+            }
+            for f in &delta.files {
+                staged.write_bytes_with_mode(&f.path, &f.bytes, f.mode & 0o777)?;
+            }
+            *g = staged;
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(feature = "microvm")]
+fn collect_workspace_bundle(vfs: &VirtualFs) -> RuntimeResult<verso_vm::WorkspaceBundle> {
+    let mut bundle = verso_vm::WorkspaceBundle::default();
+    let mut total_bytes = 0usize;
+    collect_dir_rec(vfs, "", &mut bundle, &mut total_bytes, 0)?;
+    Ok(bundle)
+}
+
+#[cfg(feature = "microvm")]
+fn collect_dir_rec(
+    vfs: &VirtualFs,
+    dir: &str,
+    out: &mut verso_vm::WorkspaceBundle,
+    total_bytes: &mut usize,
+    depth: usize,
+) -> RuntimeResult<()> {
+    if depth > 64 {
+        return Err(RuntimeError::Sys(SysError::ConfinementFailed(
+            "workspace directory nesting depth exceeds microVM sync limit (64)".into(),
+        )));
+    }
+    let names = vfs.list_dir_names(dir)?;
+    for name in names {
+        if out.entry_count() >= verso_vm::MAX_SYNC_ENTRIES {
+            return Err(RuntimeError::Sys(SysError::ConfinementFailed(format!(
+                "workspace entry count exceeds microVM sync limit ({})",
+                verso_vm::MAX_SYNC_ENTRIES
+            ))));
+        }
+        let rel = if dir.is_empty() {
+            name
+        } else {
+            format!("{dir}/{name}")
+        };
+        let meta = match vfs.metadata(&rel) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        match meta.file_type {
+            verso_vfs::FileType::Directory => {
+                out.dirs.push(verso_vm::SyncDirEntry {
+                    path: rel.clone(),
+                    mode: meta.mode & 0o777,
+                });
+                collect_dir_rec(vfs, &rel, out, total_bytes, depth + 1)?;
+            }
+            verso_vfs::FileType::File => {
+                let bytes = vfs.read_bytes(&rel)?;
+                if bytes.len() > verso_vm::MAX_VM_FILE_BYTES
+                    || total_bytes.saturating_add(bytes.len()) > verso_vm::MAX_SYNC_TOTAL_BYTES
+                {
+                    return Err(RuntimeError::Sys(SysError::ConfinementFailed(format!(
+                        "workspace size exceeds microVM sync budget ({} bytes)",
+                        verso_vm::MAX_SYNC_TOTAL_BYTES
+                    ))));
+                }
+                *total_bytes += bytes.len();
+                out.files.push(verso_vm::SyncFileEntry {
+                    path: rel,
+                    mode: meta.mode & 0o777,
+                    bytes: bytes.to_vec(),
+                });
+            }
+            verso_vfs::FileType::Symlink => {
+                // Skip symlinks when transferring into the guest VM (zero confused-deputy exposure)
+            }
+        }
+    }
+    Ok(())
 }
 
 fn exec_via_runtime(runtime: &VersoRuntime, spec: ExecSpec) -> RuntimeResult<ExecOutput> {

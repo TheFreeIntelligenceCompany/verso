@@ -362,6 +362,11 @@ impl SandboxPolicy {
         Self::default()
     }
 
+    pub fn with_tier(mut self, tier: IsolationTier) -> Self {
+        self.tier = tier;
+        self
+    }
+
     pub fn with_fs_mode(mut self, mode: FsBridgeMode) -> Self {
         self.fs_mode = mode;
         self
@@ -465,6 +470,18 @@ impl SandboxPolicy {
         }
         if self.limits.max_pids == 0 {
             return Err(PolicyError::Invalid("max_pids must be > 0".into()));
+        }
+        if self.tier == IsolationTier::MicroVm {
+            if !self.fs.read_only_paths.is_empty() || !self.fs.read_write_paths.is_empty() {
+                return Err(PolicyError::Invalid(
+                    "host read_only_paths / read_write_paths (--allow-ro / --profile) are not supported on IsolationTier::MicroVm".into(),
+                ));
+            }
+            if self.network.allow_direct_network {
+                return Err(PolicyError::Invalid(
+                    "allow_direct_network is not supported on IsolationTier::MicroVm; use allow_domain() through EgressBroker instead".into(),
+                ));
+            }
         }
         Ok(())
     }

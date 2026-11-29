@@ -14,9 +14,15 @@ Verso defends the host machine and sibling sandboxes against **compromised, bugg
 - **Network exfiltration & SSRF:** Default-deny air-gap at the kernel layer; optional multiplexed `EgressBroker` with strict domain allowlisting, anti-SSRF / anti-DNS-rebinding IP pinning (IPv4 + IPv6 mapped/compat/6to4/Teredo/NAT64), HTTP smuggling defenses, verified TLS 1.3 zero-exposure secret injection (refusing plaintext external secret injection and `TRACE` reflection), and capability-scoped inter-sandbox messaging (`$VERSO_BUS_URL`).
 - **Host availability (DoS):** Preventing CPU/output/sparse-file/header-flood/bus-memory/stalled-worker attacks from hanging or OOM-killing the host machine.
 
-### Honest Isolation Boundary (Tier 1 vs. Tier 2)
+### Honest Isolation Boundary (Tier 1 vs. Optional Tier 2 MicroVM)
 
-Verso currently implements **Tier 1 (`IsolationTier::NativeKernel`)** OS isolation behind the pluggable `IsolationBackend` trait (`crates/verso-sys/src/lib.rs`). Native kernel isolation shares the host OS kernel, enabling microsecond sandbox forks, KiB idle memory, and 100k–500k parked sandboxes on a single host. For **hostile untrusted multi-tenant cloud workloads** requiring defense against Linux/macOS kernel 0-day exploits, implement a **Tier 2 (`IsolationTier::MicroVm`: Firecracker / `libkrun` / Apple `Virtualization.framework`)** backend against `IsolationBackend`. (`IsolationTier::MicroVm` and `IsolationTier::Wasm` currently return `SysError::UnsupportedTier`.)
+Verso defaults to **Tier 1 (`IsolationTier::NativeKernel`)** OS confinement behind `IsolationBackend` ([crates/verso-sys/src/lib.rs](crates/verso-sys/src/lib.rs)), sharing the host OS kernel for sub-millisecond startup, KiB idle memory, and 100k–500k parked sandboxes on a single machine.
+
+For **hostile untrusted multi-tenant workloads** requiring hardware-virtualized kernel isolation, Verso also provides an **optional, zero-bloat Tier 2 (`IsolationTier::MicroVm`)** backend behind `--features microvm` (off by default — zero extra dependencies or entitlements in default builds):
+- **macOS:** Dedicated ad-hoc signed Apple `Virtualization.framework` helper (`verso-vm-macos`, holding `com.apple.security.virtualization` outside the main `verso` binary) with a STDIN parent-liveness pipe (zero orphan VMs on host `SIGKILL`).
+- **Linux:** Pure-Rust Firecracker controller (`/dev/kvm` Unix API socket, `--seccomp-level 2`, optional `jailer`).
+- **Shared Linux guest PID 1 (`verso-guest-init`):** Static musl binary over `virtio-vsock` (port `5000` binary workspace sync with strict size/entry/path caps and transactional `VirtualFs::fork()` staging; zero guest NICs; optional port `5001` bounded `EgressBroker` relay preserving TLS 1.3 zero-exposure secret injection and `$VERSO_BUS_URL`).
+- **Fail-closed:** Host `--allow-ro` / `read_only_paths` / `read_write_paths` / `allow_direct_network` are rejected on `IsolationTier::MicroVm`, and default builds without `--features microvm` return `SysError::UnsupportedTier` instead of silently downgrading. (`IsolationTier::Wasm` currently returns `SysError::UnsupportedTier`.)
 
 ---
 

@@ -6,11 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 description = "High-density Sandbox runtime, warm kernel-confined worker pool, adaptive host governor, and JSONL RPC server"
 
+[features]
+default = []
+microvm = ["dep:verso-vm"]
+
 [dependencies]
 verso-policy.workspace = true
 verso-vfs.workspace = true
 verso-sys.workspace = true
 verso-net.workspace = true
+verso-vm = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
