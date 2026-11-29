@@ -16,7 +16,58 @@ use vessel_policy::SandboxPolicy;
 use vessel_runtime::{WorkerExecRequest, WorkerExecResponse};
 use vessel_sys::process::wait_with_limits;
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn print_worker_help() {
+    println!(
+        r#"vessel-worker {VERSION} - Internal permanently kernel-confined disposable micro-exec worker
+
+USAGE:
+  vessel-worker --workspace <DIR> --tmp <DIR> [--policy-stdin | --policy-json <JSON>] [--one-shot]
+
+OPTIONS:
+  --workspace <DIR>         Confined sandbox workspace directory (required)
+  --tmp <DIR>               Confined private temp directory (required)
+  --policy-stdin            Read serialized SandboxPolicy JSON from line 1 of stdin
+  --policy-json <JSON>      Inline serialized SandboxPolicy JSON (defaults to SandboxPolicy::strict)
+  --one-shot                Serve exactly one WorkerExecRequest and exit immediately
+  -h, --help                Print this help message
+  -V, --version             Print version information
+
+NOTE:
+  `vessel-worker` is spawned automatically by `vessel` / `WarmWorkerPool` and is not normally
+  invoked directly. After entering fail-closed OS kernel confinement, it writes
+  `VESSEL_WORKER_READY` to stdout and processes JSONL WorkerExecRequest lines on stdin."#
+    );
+}
+
+fn worker_next_arg<'a>(args: &'a [String], idx: usize, flag: &str) -> &'a str {
+    match args.get(idx + 1) {
+        Some(v) if !v.starts_with("--") => v.as_str(),
+        Some(v) => {
+            eprintln!(
+                "vessel-worker error: option '{flag}' requires a value, got flag '{v}' (run `vessel-worker --help`)"
+            );
+            std::process::exit(2);
+        }
+        None => {
+            eprintln!("vessel-worker error: option '{flag}' requires a value (run `vessel-worker --help`)");
+            std::process::exit(2);
+        }
+    }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
+        print_worker_help();
+        return;
+    }
+    if args.iter().skip(1).any(|a| a == "-V" || a == "--version") {
+        println!("vessel-worker {VERSION}");
+        return;
+    }
+
     // Put this worker in its own process group immediately so the parent can spawn
     // us via O(1) `posix_spawn`/`vfork` (without `pre_exec` copying 1+ GiB page tables
     // at 500k sandboxes!) while still guaranteeing `killpg(pid)` reaps our entire tree.
@@ -32,7 +83,6 @@ fn main() {
         }
     }
 
-    let args: Vec<String> = std::env::args().collect();
     let mut workspace: Option<PathBuf> = None;
     let mut tmp: Option<PathBuf> = None;
     let mut policy_json: Option<String> = None;
@@ -42,16 +92,16 @@ fn main() {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--workspace" if i + 1 < args.len() => {
-                workspace = Some(PathBuf::from(&args[i + 1]));
+            "--workspace" => {
+                workspace = Some(PathBuf::from(worker_next_arg(&args, i, "--workspace")));
                 i += 2;
             }
-            "--tmp" if i + 1 < args.len() => {
-                tmp = Some(PathBuf::from(&args[i + 1]));
+            "--tmp" => {
+                tmp = Some(PathBuf::from(worker_next_arg(&args, i, "--tmp")));
                 i += 2;
             }
-            "--policy-json" if i + 1 < args.len() => {
-                policy_json = Some(args[i + 1].clone());
+            "--policy-json" => {
+                policy_json = Some(worker_next_arg(&args, i, "--policy-json").to_string());
                 i += 2;
             }
             "--policy-stdin" => {
@@ -62,25 +112,49 @@ fn main() {
                 one_shot = true;
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                eprintln!(
+                    "vessel-worker error: unknown option '{other}' (run `vessel-worker --help`)"
+                );
+                std::process::exit(2);
+            }
         }
     }
 
-    let workspace = workspace.expect("missing --workspace");
-    let tmp = tmp.expect("missing --tmp");
+    let Some(workspace) = workspace else {
+        eprintln!("vessel-worker error: missing required --workspace <DIR> (run `vessel-worker --help`)");
+        std::process::exit(2);
+    };
+    let Some(tmp) = tmp else {
+        eprintln!("vessel-worker error: missing required --tmp <DIR> (run `vessel-worker --help`)");
+        std::process::exit(2);
+    };
     let stdin = io::stdin();
     let mut stdin_lock = stdin.lock();
     let policy: SandboxPolicy = if policy_stdin {
         let mut line = String::new();
-        stdin_lock
-            .read_line(&mut line)
-            .expect("failed to read policy line from stdin");
-        serde_json::from_str(line.trim()).expect("invalid policy JSON on stdin")
+        if let Err(e) = stdin_lock.read_line(&mut line) {
+            eprintln!("vessel-worker error: failed to read policy line from stdin: {e}");
+            std::process::exit(2);
+        }
+        match serde_json::from_str(line.trim()) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("vessel-worker error: invalid policy JSON on stdin: {e}");
+                std::process::exit(2);
+            }
+        }
     } else {
-        policy_json
-            .as_deref()
-            .map(|s| serde_json::from_str(s).expect("invalid --policy-json"))
-            .unwrap_or_else(SandboxPolicy::strict)
+        match policy_json.as_deref() {
+            Some(s) => match serde_json::from_str(s) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("vessel-worker error: invalid --policy-json: {e}");
+                    std::process::exit(2);
+                }
+            },
+            None => SandboxPolicy::strict(),
+        }
     };
 
     // Fail-closed: permanently enter OS kernel confinement BEFORE accepting any command!

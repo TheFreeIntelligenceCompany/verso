@@ -15,78 +15,343 @@ use std::time::{Duration, Instant};
 use vessel_policy::{FsBridgeMode, SandboxPolicy};
 use vessel_runtime::{RuntimeConfig, VesselRuntime, serve_jsonl_rpc};
 
-fn print_usage() {
-    eprintln!(
-        r#"vessel - Ultra-fast, high-density Rust sandbox engine for AI coding agents
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn write_global_help<W: Write>(mut out: W) -> io::Result<()> {
+    writeln!(
+        out,
+        r#"vessel {VERSION} - High-density Rust OS sandbox engine for AI coding agents
+
+USAGE:
+  vessel <COMMAND> [OPTIONS]
+
+COMMANDS:
+  info                      Inspect host OS backend, governor cap, NFSv3 VFS, and warm pool
+  profiles                  List built-in toolchain/egress profiles resolved for this machine
+  run [OPTIONS] -- <CMD>    Execute a command inside a kernel-confined CoW sandbox
+  rpc [OPTIONS]             Start the concurrent duplex JSONL RPC server on stdin/stdout
+  bench [OPTIONS]           Run whole-host benchmarks, 100k-file torture test, or scale proofs
+  help [COMMAND]            Show general help or detailed help for a specific subcommand
+  version                   Print vessel version
+
+GLOBAL OPTIONS:
+  -h, --help                Print help information (writes to stdout)
+  -V, --version             Print version information
+
+QUICK EXAMPLES:
+  vessel info
+  vessel profiles
+  vessel run --dir . --diff -- /bin/sh -c 'git status --short && echo hi > note.txt'
+  vessel run --dir . --profile rust -- cargo test --offline
+  vessel run --dir . --profile rust,typo --secret MORPH_API_KEY@api.morphllm.com/v1 --diff -- typo -p "fix tests"
+  vessel rpc --max-concurrent 8
+
+Run `vessel help <COMMAND>` or `vessel <COMMAND> --help` for full details on any subcommand."#
+    )
+}
+
+fn write_run_help<W: Write>(mut out: W) -> io::Result<()> {
+    writeln!(
+        out,
+        r#"vessel run - Execute a command inside a kernel-confined CoW sandbox
+
+USAGE:
+  vessel run [OPTIONS] -- <COMMAND> [ARGS...]
+
+OPTIONS:
+  --dir <PATH>              Layer sandbox CoW filesystem over host directory (never mutates host
+                            unless --commit is passed and exit code is 0)
+  --mode <MODE>             Filesystem bridge mode (default: hybrid):
+                              hybrid        In-memory HAMT VFS + macOS mux NFSv3 / Linux CoW
+                              virtual-mount Dedicated per-sandbox loopback NFSv3 (macOS only)
+                              cow           Eager native CoW workspace (APFS clonefile / FICLONE)
+                              virtual       Pure in-memory VFS (falls back to transient CoW on exec)
+  --profile <NAME>          Apply built-in toolchain/egress preset (repeatable or comma-separated):
+                            rust | node | python | go | dev | llm | typo
+                            Run `vessel profiles` to inspect exact paths/domains on this machine.
+  --secret <SPEC>           Zero-exposure host-side secret injection (repeatable; implicitly
+                            allows DOMAIN in egress policy):
+                              ENV_VAR@DOMAIN[/PATH]      reads real secret from host $ENV_VAR
+                              ENV_VAR=VAL@DOMAIN[/PATH]  uses explicit value VAL
+                            Real secret NEVER enters sandbox env/RAM; sandbox sees a random
+                            placeholder substituted on the host via HTTP proxy or verified TLS 1.3
+                            at $VESSEL_HTTPS_GATEWAY/<DOMAIN>/... ONLY inside credential headers
+                            (Authorization, X-Api-Key, Api-Key, X-Goog-Api-Key, X-Auth-Token)
+                            when host and optional canonical /PATH prefix match (use trailing
+                            `/` like `/v1/` to avoid matching `/v1other`).
+  --allow-ro <PATH>         Grant read-only access to an extra host path (repeatable; on Linux
+                            Landlock avoid passing $HOME directly)
+  --allow-domain <HOST>     Allow outbound domain via zero-trust egress broker (repeatable;
+                            supports exact match, *.example.com, or *)
+  --allow-private-ips       Allow egress broker to reach loopback/RFC1918 IPs (e.g. Ollama);
+                            blocked by default for anti-SSRF protection
+  --env <KEY=VAL>           Set an explicit environment variable inside the sandbox (repeatable)
+  --env-pass <KEY>          Forward an existing host environment variable by name (repeatable)
+  --timeout <MS>            Wall-clock command timeout in milliseconds (default: 30000; exit 124)
+  --memory <MIB>            Memory limit in MiB (default: 512; RLIMIT_DATA on Linux, Job limit
+                            on Windows; not enforced via rlimit on macOS)
+  --max-pids <N>            Process limit (default: 64; enforced via Windows Job ACTIVE_PROCESS;
+                            Unix uses timeout + host watchdog + killpg)
+  --strip-ansi              Strip ANSI/CSI/OSC (incl. OSC 52) escape sequences from stdout/stderr
+  --diff                    Print changed file paths, kinds (Created/Modified/Deleted), and byte
+                            sizes to stderr after execution
+  --commit                  Atomically & symlink-safely commit overlay changes back to --dir on
+                            exit code 0 (rejects symlinks and deferred-exec traps like .git/hooks)
+  -h, --help                Print this help message
+
+SANDBOX ENVIRONMENT VARIABLES:
+  VESSEL_SANDBOX=1          Always set inside confined processes
+  HOME, TMPDIR, PATH        Clean-room workspace root, private tmp, and safe toolchain PATH
+  SDKROOT                   Auto-detected macOS SDK path (so rustc/cc/clang link cleanly)
+  HTTP_PROXY, HTTPS_PROXY   Authenticated egress broker URL (when --allow-domain/--secret set)
+  VESSEL_HTTPS_GATEWAY      Zero-exposure TLS 1.3 gateway base URL (when egress/secrets active)
+
+EXIT CODES:
+  0..255                    Child process exit code
+  124                       Command timed out or host watchdog reaped a stalled worker
+  128 + signal              Child terminated by Unix signal
+  1                         CLI argument or runtime initialization error
+
+EXAMPLES:
+  vessel run --dir . --diff -- /bin/sh -c 'git status --short && echo ok > note.txt'
+  vessel run --dir . --profile rust -- cargo test --offline
+  vessel run --dir . --profile node --memory 1024 -- node --test
+  vessel run --allow-domain api.github.com -- curl -sS https://api.github.com/zen
+  vessel run --dir . --profile rust,typo --secret MORPH_API_KEY@api.morphllm.com/v1 --diff -- typo -p "fix tests""#
+    )
+}
+
+fn write_rpc_help<W: Write>(mut out: W) -> io::Result<()> {
+    writeln!(
+        out,
+        r#"vessel rpc - Start the concurrent duplex JSONL RPC server over stdin/stdout
+
+USAGE:
+  vessel rpc [OPTIONS]
+
+OPTIONS:
+  --warm-pool <N>           Number of pristine pre-confined workers (default: (cpus-2).clamp(2, 8);
+                            0 disables warm pool; unused on macOS when mux-vfs is active)
+  --max-concurrent <N>      HostGovernor cap on simultaneous OS executions
+                            (default: (cpus-2).clamp(2, 16))
+  -h, --help                Print this help message
+
+PROTOCOL OVERVIEW:
+  Reads one JSON request per line on stdin; writes one JSON response per line on stdout.
+  `"id"` may be any JSON value (integer, string, etc.) and is echoed back verbatim.
+  Fast VFS/lifecycle ops run inline in microseconds; `bash` and `exec` run concurrently
+  (up to 256 in-flight RPC execs), so responses may arrive out of order — match by `"id"`.
+  Await in-flight `bash`/`exec` replies before calling `destroy` on the same sandbox (inline
+  `destroy` can otherwise cancel a queued exec with `"sandbox destroyed"`). Closing stdin
+  drains all in-flight execs and cleans up remaining sandboxes before exiting 0.
+
+  Request:  {{"id": 1, "op": "<op>", ...}}
+  Response: {{"id": 1, "ok": true, "result": ...}}  |  {{"id": 1, "ok": false, "error": "..."}}
+
+OPERATIONS (15) & RESULT SHAPES:
+  stats      -> RuntimeStats object (active_sandboxes, total_execs, unique_blobs, ...)
+  create     -> {{"sandbox_id": "sb-1", "virtual_mount": null|"<path>"}}
+                Optional request fields (omit `base_dir` for empty VFS; default `fs_mode`:
+                `"hybrid_cow"`):
+                  base_dir (string), fs_mode ("hybrid_cow"|"virtual_mount"|"virtual_only"|"eager_cow"),
+                  timeout_ms (u64), allowed_domains ([string]), allow_private_ips (bool),
+                  bus_channels ([string]), sender_id (string), read_only_paths ([string]),
+                  env ({{"K": "V"}}), secrets ([{{"env_var","host","path_prefix"?,"value"?}}])
+  fork       -> {{"sandbox_id": "sb-2"}}  (req: `sandbox_id`; O(1) CoW fork; child inherits
+                `bus_channels` and receives a fresh internal egress token & default sender_id)
+  destroy    -> {{"destroyed": bool}}     (req: `sandbox_id`; revokes egress lease)
+  read       -> {{"content": "<utf8>"}}   (req: `sandbox_id`, `path`)
+  write      -> {{"written": true}}       (req: `sandbox_id`, `path`, `content`)
+  edit       -> {{"edited": true}}        (req: `sandbox_id`, `path`, `old_text`, `new_text`)
+  ls         -> [{{"name","path","file_type","size"}}]  (req: `sandbox_id`, optional `path`)
+  grep       -> [{{"path","line_number","line"}}]       (req: `sandbox_id`, `pattern`, opt `path`; cap 200)
+  find       -> ["<path>", ...]                         (req: `sandbox_id`, `pattern`; cap 500)
+  snapshot   -> {{"snapshot": "<name>", "created_at_secs": u64}}  (req: `sandbox_id`, `snapshot`)
+  restore    -> {{"restored": true}}                    (req: `sandbox_id`, `snapshot`)
+  diff       -> [{{"path","kind","file_type","size"}}]  (req: `sandbox_id`)
+  bash       -> [Concurrent] {{"exit_code","timed_out","stdout","stderr","duration_us","truncated"}}
+                (req: `sandbox_id`, `command`)
+  exec       -> [Concurrent] same result shape as `bash` (req: `sandbox_id`, `program`, opt `args`)
+
+INTER-SANDBOX MESSAGE BUS:
+  Pass `"bus_channels": ["swarm"]` (and optional `"sender_id": "coder"`) to `create`.
+  Sandboxes receive `$VESSEL_BUS_URL` (token embedded in URL; no auth header or
+  `allow_private_ips` needed):
+    POST $VESSEL_BUS_URL/<channel>
+      Body: raw UTF-8 payload (<= 64 KiB)
+      200 JSON: {{"seq": 1, "from": "coder", "channel": "swarm", "ts_ms": ..., "body": "..."}}
+    GET  $VESSEL_BUS_URL/<channel>?after=0&wait_ms=5000
+      `seq` is 1-based (`after=0` reads from start); `wait_ms` capped at 30000 ms.
+      200 JSON: array of message objects `[...]` (returns `[]` on timeout; 403 if unauthorized).
+
+EXAMPLE:
+  printf '{{"id":1,"op":"create"}}\n{{"id":2,"op":"write","sandbox_id":"sb-1","path":"hi.txt","content":"hello\\n"}}\n{{"id":3,"op":"bash","sandbox_id":"sb-1","command":"cat hi.txt"}}\n' | vessel rpc"#
+    )
+}
+
+fn write_bench_help<W: Write>(mut out: W) -> io::Result<()> {
+    writeln!(
+        out,
+        r#"vessel bench - Run whole-host benchmarks, torture tests, and kernel scale proofs
+
+USAGE:
+  vessel bench [OPTIONS]
+
+OPTIONS:
+  --sandboxes <N>           Simultaneous live sandboxes in standard suite (default: 1000)
+  --execs <N>               Parallel governed executions in standard suite (default: 100)
+  --dir <PATH>              Real git repository for CoW + `git status` benchmark (or base repo
+                            for --prove-scale)
+  --torture-100k            Generate 100,000 files, pin in O(1), fork 1,000 branches, and run
+                            confined `/bin/cat` across all 1,000 branches with zero repo walks
+  --prove-scale <N>         Extraordinary-evidence fleet proof on N live sandboxes:
+                            audits /proc/self/smaps_rollup, /proc/meminfo MemAvailable, `ps` RSS,
+                            open FDs, CAS disk spill, and runs 200 real confined OS executions
+                            across indices 0..N-1 while all N sandboxes remain live
+  --payload-bytes <B>       Unique per-sandbox payload size for --prove-scale (default: 64)
+  --with-egress             Attach an active EgressLease token to every sandbox in --prove-scale
+  --concurrent-procs <M>    Launch M truly simultaneous overlapping confined OS processes behind
+                            a barrier (`sleep 0.35 && cat id.txt && echo $$`) + jitter probe
+  -h, --help                Print this help message
+
+NOTE:
+  Passing `--prove-scale` and/or `--concurrent-procs` runs those proof modes instead of the
+  default `--sandboxes`/`--execs` suite. Both flags may be combined in a single invocation.
+
+EXAMPLES:
+  vessel bench --sandboxes 1000 --execs 100 --dir /path/to/repo --torture-100k
+  vessel bench --prove-scale 100000 --payload-bytes 4096
+  vessel bench --prove-scale 1000 --payload-bytes 256 --concurrent-procs 8
+  vessel bench --prove-scale 500000"#
+    )
+}
+
+fn write_info_help<W: Write>(mut out: W) -> io::Result<()> {
+    writeln!(
+        out,
+        r#"vessel info - Inspect host OS kernel backend and runtime capabilities
 
 USAGE:
   vessel info
+
+Prints OS/arch, logical CPUs, active IsolationBackend (`macos-seatbelt-precompiled`,
+`linux-landlock-seccomp-ns`, or `windows-job-sandbox`), HostGovernor concurrency cap,
+macOS multiplexed NFSv3 status, and Pristine WarmWorkerPool slot count."#
+    )
+}
+
+fn write_profiles_help<W: Write>(mut out: W) -> io::Result<()> {
+    writeln!(
+        out,
+        r#"vessel profiles - Inspect built-in composable toolchain and egress profiles
+
+USAGE:
   vessel profiles
-  vessel run [OPTIONS] -- <COMMAND> [ARGS...]
-  vessel rpc [--warm-pool <N>] [--max-concurrent <N>]
-  vessel bench [OPTIONS]
 
-RUN OPTIONS:
-  --dir <PATH>              Layer sandbox CoW filesystem over host directory
-  --mode <MODE>             hybrid (default) | virtual-mount | cow
-  --profile <NAME>          Apply built-in toolchain/egress preset (repeatable or comma-separated):
-                            rust | node | python | go | dev | llm | typo
-  --secret <SPEC>           Zero-exposure secret injection (repeatable):
-                            ENV_VAR@DOMAIN[/PATH]  (reads secret from host $ENV_VAR)
-                            ENV_VAR=VAL@DOMAIN[/PATH]
-                            Sandbox only sees a placeholder; Vessel injects the real secret
-                            via HTTP proxy or $VESSEL_HTTPS_GATEWAY/<DOMAIN>/... (TLS 1.3).
-  --allow-ro <PATH>         Grant read-only access to an extra host path (repeatable)
-  --allow-domain <HOST>     Allow outbound domain via zero-trust egress proxy (repeatable)
-  --allow-private-ips       Allow egress broker to connect to localhost/private IPs (e.g. Ollama)
-  --env <KEY=VAL>           Pass an explicit environment variable into the sandbox (repeatable)
-  --env-pass <KEY>          Forward an existing host environment variable by name (repeatable)
-  --timeout <MS>            Command timeout in milliseconds (default 30000)
-  --memory <MIB>            Max sandbox virtual/RSS memory in MiB (default 512)
-  --max-pids <N>            Max sandbox processes/threads (default 64)
-  --strip-ansi              Strip ANSI/OSC terminal escape sequences from output
-  --diff                    Print structured filesystem diff after execution
-  --commit                  Commit sandbox file changes back to --dir on exit code 0
+Probes the current machine and displays exact read-only host paths and allowed egress
+domains resolved for each built-in profile:
+  rust      $RUSTUP_HOME / ~/.rustup + $CARGO_HOME / ~/.cargo
+  node      ~/.nvm, ~/.fnm, ~/.volta, ~/.nodenv + `node` binary directory
+  python    ~/.pyenv, ~/.local/share/uv + `python3` binary directory
+  go        /usr/local/go, /opt/homebrew/opt/go/libexec + `go` binary directory
+  dev       Composition of rust + node + python + go
+  llm       Outbound HTTPS allowlist for OpenAI, Anthropic, Gemini, Morph, OpenRouter
+  typo      Directory containing $TYPO_BIN or `typo` on host PATH
 
-BENCH OPTIONS:
-  --sandboxes <N>           Number of simultaneous live sandboxes (default 1000)
-  --execs <N>               Number of parallel governed executions (default 100)
-  --dir <PATH>              Real repository directory for CoW + git status benchmark
-  --torture-100k            Run the 100,000-file repo × 1,000-branch zero-walk torture test
-  --prove-scale <N>         Run the extraordinary-evidence fleet proof on N live sandboxes:
-                            verifies /proc smaps_rollup + MemAvailable + CAS disk spill +
-                            200 confined OS executions across indices 0..N-1 while all N live
-  --payload-bytes <B>       Unique per-sandbox payload size for --prove-scale (default 64)
-  --with-egress             Give every sandbox in --prove-scale an active EgressLease token
-  --concurrent-procs <M>    Run M truly simultaneous overlapping confined OS processes
+Compose profiles in `vessel run` with `--profile rust,typo` or repeatable `--profile` flags."#
+    )
+}
 
-EXAMPLES:
-  vessel run --dir . --profile rust -- cargo test --offline
-  vessel run --dir . --profile rust,typo --secret MORPH_API_KEY@api.morphllm.com/v1 --diff -- typo -p "fix tests"
-"#
-    );
+fn cmd_help(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let stdout = io::stdout();
+    match args.first().map(String::as_str) {
+        None | Some("-h") | Some("--help") => write_global_help(stdout)?,
+        Some("run") => write_run_help(stdout)?,
+        Some("rpc") => write_rpc_help(stdout)?,
+        Some("bench") => write_bench_help(stdout)?,
+        Some("info") => write_info_help(stdout)?,
+        Some("profiles") => write_profiles_help(stdout)?,
+        Some("version") => {
+            writeln!(io::stdout(), "vessel version - Print the installed vessel version")?;
+        }
+        Some("help") => {
+            writeln!(
+                io::stdout(),
+                "vessel help [COMMAND] - Print general help or detailed help for info, profiles, run, rpc, bench, or version"
+            )?;
+        }
+        Some(other) => {
+            return Err(format!(
+                "unknown help topic '{other}' (expected: info, profiles, run, rpc, bench, version, help)"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn next_arg<'a>(
+    args: &'a [String],
+    idx: usize,
+    flag: &str,
+    subcmd: &str,
+) -> Result<&'a str, Box<dyn std::error::Error>> {
+    args.get(idx + 1).map(String::as_str).ok_or_else(|| {
+        format!("option '{flag}' requires a value (run `vessel {subcmd} --help`)").into()
+    })
+}
+
+fn parse_uint_arg<T: std::str::FromStr>(
+    args: &[String],
+    idx: usize,
+    flag: &str,
+    subcmd: &str,
+    min: usize,
+) -> Result<T, Box<dyn std::error::Error>>
+where
+    T: Copy + TryInto<usize>,
+{
+    let raw = next_arg(args, idx, flag, subcmd)?;
+    if raw.starts_with('-') {
+        return Err(
+            format!("option '{flag}' requires a numeric value, got flag '{raw}' (run `vessel {subcmd} --help`)").into(),
+        );
+    }
+    let val = raw.parse::<T>().map_err(|_| {
+        format!("invalid value '{raw}' for '{flag}' (expected integer >= {min}; run `vessel {subcmd} --help`)")
+    })?;
+    if let Ok(as_usize) = val.try_into()
+        && as_usize < min
+    {
+        return Err(format!(
+            "value '{raw}' for '{flag}' must be >= {min} (run `vessel {subcmd} --help`)"
+        )
+        .into());
+    }
+    Ok(val)
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        print_usage();
+        let _ = write_global_help(io::stderr());
         std::process::exit(1);
     }
 
     let res = match args[1].as_str() {
-        "info" => cmd_info(),
-        "profiles" => cmd_profiles(),
+        "info" => cmd_info(&args[2..]),
+        "profiles" => cmd_profiles(&args[2..]),
         "run" => cmd_run(&args[2..]),
         "rpc" => cmd_rpc(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
-        "-h" | "--help" | "help" => {
-            print_usage();
+        "help" => cmd_help(&args[2..]),
+        "-h" | "--help" => write_global_help(io::stdout()).map_err(Into::into),
+        "-V" | "--version" | "version" => {
+            println!("vessel {VERSION}");
             Ok(())
         }
         other => {
-            eprintln!("unknown subcommand: {other}");
-            print_usage();
+            eprintln!("vessel error: unknown subcommand '{other}' (run `vessel --help`)");
             std::process::exit(1);
         }
     };
@@ -196,6 +461,17 @@ fn apply_profile(
     policy: &mut SandboxPolicy,
     extra_path_dirs: &mut Vec<String>,
 ) -> Result<(), String> {
+    let push_ro = |pol: &mut SandboxPolicy, path: PathBuf| {
+        if !pol.fs.read_only_paths.contains(&path) {
+            pol.fs.read_only_paths.push(path);
+        }
+    };
+    let push_path_dir = |dirs: &mut Vec<String>, dir: String| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+
     let home = std::env::var_os("HOME").map(PathBuf::from);
     match name {
         "rust" => {
@@ -209,17 +485,17 @@ fn apply_profile(
                 && r.exists()
             {
                 policy.env.insert("RUSTUP_HOME".into(), r.display().to_string());
-                policy.fs.read_only_paths.push(r);
+                push_ro(policy, r);
             }
             if let Some(c) = cargo
                 && c.exists()
             {
                 let bin = c.join("bin");
                 if bin.exists() {
-                    extra_path_dirs.push(bin.display().to_string());
+                    push_path_dir(extra_path_dirs, bin.display().to_string());
                 }
                 policy.env.insert("CARGO_HOME".into(), c.display().to_string());
-                policy.fs.read_only_paths.push(c);
+                push_ro(policy, c);
             }
         }
         "node" => {
@@ -227,15 +503,15 @@ fn apply_profile(
                 for rel in [".nvm", ".fnm", ".volta", ".nodenv"] {
                     let p = h.join(rel);
                     if p.exists() {
-                        policy.fs.read_only_paths.push(p);
+                        push_ro(policy, p);
                     }
                 }
             }
             if let Some(node_bin) = find_on_host_path("node")
                 && let Some(parent) = node_bin.parent()
             {
-                extra_path_dirs.push(parent.display().to_string());
-                policy.fs.read_only_paths.push(parent.to_path_buf());
+                push_path_dir(extra_path_dirs, parent.display().to_string());
+                push_ro(policy, parent.to_path_buf());
             }
         }
         "python" => {
@@ -243,15 +519,15 @@ fn apply_profile(
                 for rel in [".pyenv", ".local/share/uv"] {
                     let p = h.join(rel);
                     if p.exists() {
-                        policy.fs.read_only_paths.push(p);
+                        push_ro(policy, p);
                     }
                 }
             }
             if let Some(py_bin) = find_on_host_path("python3")
                 && let Some(parent) = py_bin.parent()
             {
-                extra_path_dirs.push(parent.display().to_string());
-                policy.fs.read_only_paths.push(parent.to_path_buf());
+                push_path_dir(extra_path_dirs, parent.display().to_string());
+                push_ro(policy, parent.to_path_buf());
             }
         }
         "go" => {
@@ -260,16 +536,16 @@ fn apply_profile(
                 if pb.exists() {
                     let bin = pb.join("bin");
                     if bin.exists() {
-                        extra_path_dirs.push(bin.display().to_string());
+                        push_path_dir(extra_path_dirs, bin.display().to_string());
                     }
-                    policy.fs.read_only_paths.push(pb);
+                    push_ro(policy, pb);
                 }
             }
             if let Some(go_bin) = find_on_host_path("go")
                 && let Some(parent) = go_bin.parent()
             {
-                extra_path_dirs.push(parent.display().to_string());
-                policy.fs.read_only_paths.push(parent.to_path_buf());
+                push_path_dir(extra_path_dirs, parent.display().to_string());
+                push_ro(policy, parent.to_path_buf());
             }
         }
         "dev" => {
@@ -296,8 +572,8 @@ fn apply_profile(
             if let Some(bin) = discover_typo_binary()
                 && let Some(parent) = bin.parent()
             {
-                extra_path_dirs.push(parent.display().to_string());
-                policy.fs.read_only_paths.push(parent.to_path_buf());
+                push_path_dir(extra_path_dirs, parent.display().to_string());
+                push_ro(policy, parent.to_path_buf());
             } else {
                 return Err(
                     "profile 'typo' could not find `typo` on PATH (set TYPO_BIN=/path/to/typo)"
@@ -314,7 +590,20 @@ fn apply_profile(
     Ok(())
 }
 
-fn cmd_profiles() -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_profiles(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                write_profiles_help(io::stdout())?;
+                return Ok(());
+            }
+            other => {
+                return Err(
+                    format!("unknown profiles option '{other}' (run `vessel profiles --help`)").into(),
+                );
+            }
+        }
+    }
     println!("Built-in Vessel profiles (composable via --profile rust,llm):");
     for name in ["rust", "node", "python", "go", "dev", "llm", "typo"] {
         let mut pol = SandboxPolicy::strict();
@@ -337,7 +626,18 @@ fn cmd_profiles() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn cmd_info() -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_info(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                write_info_help(io::stdout())?;
+                return Ok(());
+            }
+            other => {
+                return Err(format!("unknown info option '{other}' (run `vessel info --help`)").into());
+            }
+        }
+    }
     let rt = VesselRuntime::new(RuntimeConfig::default())?;
     let cpus = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     println!("Vessel v{}", env!("CARGO_PKG_VERSION"));
@@ -382,29 +682,36 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                print_usage();
+                write_run_help(io::stdout())?;
                 return Ok(());
             }
             "--" => {
                 cmd_start = Some(i + 1);
                 break;
             }
-            "--dir" if i + 1 < args.len() => {
-                dir = Some(PathBuf::from(&args[i + 1]));
+            "--dir" => {
+                dir = Some(PathBuf::from(next_arg(args, i, "--dir", "run")?));
                 i += 2;
             }
-            "--mode" if i + 1 < args.len() => {
-                mode = match args[i + 1].as_str() {
+            "--mode" => {
+                let raw = next_arg(args, i, "--mode", "run")?;
+                mode = match raw {
                     "hybrid" => FsBridgeMode::HybridCow,
                     "virtual-mount" => FsBridgeMode::VirtualMount,
                     "cow" => FsBridgeMode::EagerCow,
                     "virtual" => FsBridgeMode::VirtualOnly,
-                    other => return Err(format!("unknown --mode '{other}'").into()),
+                    other => {
+                        return Err(format!(
+                            "unknown --mode '{other}' (expected: hybrid, virtual-mount, cow, virtual)"
+                        )
+                        .into());
+                    }
                 };
                 i += 2;
             }
-            "--profile" if i + 1 < args.len() => {
-                for p in args[i + 1].split(',') {
+            "--profile" => {
+                let raw = next_arg(args, i, "--profile", "run")?;
+                for p in raw.split(',') {
                     let trimmed = p.trim();
                     if !trimmed.is_empty() {
                         profiles.push(trimmed.to_string());
@@ -412,48 +719,48 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 i += 2;
             }
-            "--secret" if i + 1 < args.len() => {
-                secrets.push(parse_secret_spec(&args[i + 1])?);
+            "--secret" => {
+                secrets.push(parse_secret_spec(next_arg(args, i, "--secret", "run")?)?);
                 i += 2;
             }
-            "--allow-ro" if i + 1 < args.len() => {
-                allow_ro.push(PathBuf::from(&args[i + 1]));
+            "--allow-ro" => {
+                allow_ro.push(PathBuf::from(next_arg(args, i, "--allow-ro", "run")?));
                 i += 2;
             }
-            "--allow-domain" if i + 1 < args.len() => {
-                allow_domains.push(args[i + 1].clone());
+            "--allow-domain" => {
+                allow_domains.push(next_arg(args, i, "--allow-domain", "run")?.to_string());
                 i += 2;
             }
             "--allow-private-ips" => {
                 allow_private_ips = true;
                 i += 1;
             }
-            "--env" if i + 1 < args.len() => {
-                let kv = &args[i + 1];
+            "--env" => {
+                let kv = next_arg(args, i, "--env", "run")?;
                 let (k, v) = kv
                     .split_once('=')
                     .ok_or_else(|| format!("--env expects KEY=VAL, got '{kv}'"))?;
                 extra_env.push((k.to_string(), v.to_string()));
                 i += 2;
             }
-            "--env-pass" if i + 1 < args.len() => {
-                let k = &args[i + 1];
+            "--env-pass" => {
+                let k = next_arg(args, i, "--env-pass", "run")?;
                 let v = std::env::var(k).map_err(|_| {
                     format!("--env-pass '{k}': host environment variable '{k}' is not set")
                 })?;
                 extra_env.push((k.to_string(), v));
                 i += 2;
             }
-            "--timeout" if i + 1 < args.len() => {
-                timeout_ms = args[i + 1].parse()?;
+            "--timeout" => {
+                timeout_ms = parse_uint_arg(args, i, "--timeout", "run", 1)?;
                 i += 2;
             }
-            "--memory" if i + 1 < args.len() => {
-                max_memory_mib = Some(args[i + 1].parse()?);
+            "--memory" => {
+                max_memory_mib = Some(parse_uint_arg(args, i, "--memory", "run", 0)?);
                 i += 2;
             }
-            "--max-pids" if i + 1 < args.len() => {
-                max_pids = Some(args[i + 1].parse()?);
+            "--max-pids" => {
+                max_pids = Some(parse_uint_arg(args, i, "--max-pids", "run", 1)?);
                 i += 2;
             }
             "--strip-ansi" => {
@@ -588,21 +895,21 @@ fn cmd_rpc(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                print_usage();
+                write_rpc_help(io::stdout())?;
                 return Ok(());
             }
-            "--warm-pool" if i + 1 < args.len() => {
-                cfg.warm_pool_size = args[i + 1].parse()?;
+            "--warm-pool" => {
+                cfg.warm_pool_size = parse_uint_arg(args, i, "--warm-pool", "rpc", 0)?;
                 i += 2;
             }
-            "--max-concurrent" if i + 1 < args.len() => {
-                cfg.max_concurrent_execs = Some(args[i + 1].parse()?);
+            "--max-concurrent" => {
+                cfg.max_concurrent_execs =
+                    Some(parse_uint_arg(args, i, "--max-concurrent", "rpc", 1)?);
                 i += 2;
             }
-            other if other.starts_with('-') => {
-                return Err(format!("unknown rpc option '{other}'").into());
+            other => {
+                return Err(format!("unknown rpc option '{other}' (run `vessel rpc --help`)").into());
             }
-            _ => i += 1,
         }
     }
     let rt = VesselRuntime::new(cfg)?;
@@ -661,45 +968,46 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                print_usage();
+                write_bench_help(io::stdout())?;
                 return Ok(());
             }
-            "--sandboxes" if i + 1 < args.len() => {
-                num_sandboxes = args[i + 1].parse()?;
+            "--sandboxes" => {
+                num_sandboxes = parse_uint_arg(args, i, "--sandboxes", "bench", 1)?;
                 i += 2;
             }
-            "--execs" if i + 1 < args.len() => {
-                num_execs = args[i + 1].parse()?;
+            "--execs" => {
+                num_execs = parse_uint_arg(args, i, "--execs", "bench", 1)?;
                 i += 2;
             }
-            "--dir" if i + 1 < args.len() => {
-                base_dir = Some(PathBuf::from(&args[i + 1]));
+            "--dir" => {
+                base_dir = Some(PathBuf::from(next_arg(args, i, "--dir", "bench")?));
                 i += 2;
             }
             "--torture-100k" => {
                 torture_100k = true;
                 i += 1;
             }
-            "--prove-scale" if i + 1 < args.len() => {
-                prove_scale = Some(args[i + 1].parse()?);
+            "--prove-scale" => {
+                prove_scale = Some(parse_uint_arg(args, i, "--prove-scale", "bench", 1)?);
                 i += 2;
             }
-            "--payload-bytes" if i + 1 < args.len() => {
-                payload_bytes = args[i + 1].parse()?;
+            "--payload-bytes" => {
+                payload_bytes = parse_uint_arg(args, i, "--payload-bytes", "bench", 1)?;
                 i += 2;
             }
             "--with-egress" => {
                 with_egress = true;
                 i += 1;
             }
-            "--concurrent-procs" if i + 1 < args.len() => {
-                concurrent_procs = Some(args[i + 1].parse()?);
+            "--concurrent-procs" => {
+                concurrent_procs = Some(parse_uint_arg(args, i, "--concurrent-procs", "bench", 1)?);
                 i += 2;
             }
-            other if other.starts_with('-') => {
-                return Err(format!("unknown bench option '{other}'").into());
+            other => {
+                return Err(
+                    format!("unknown bench option '{other}' (run `vessel bench --help`)").into(),
+                );
             }
-            _ => i += 1,
         }
     }
 

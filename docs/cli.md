@@ -21,8 +21,11 @@ vessel profiles
 vessel run [OPTIONS] -- <COMMAND> [ARGS...]
 vessel rpc [--warm-pool <N>] [--max-concurrent <N>]
 vessel bench [OPTIONS]
-vessel help | -h | --help
+vessel help [COMMAND] | -h | --help
+vessel version | -V | --version
 ```
+
+Every subcommand supports `-h` / `--help` (and `vessel help <COMMAND>`) writing detailed, subcommand-specific documentation to **`stdout`** (so `vessel run --help | less` and `vessel rpc --help | grep bus` work cleanly) and exiting `0`. Missing option values and unknown flags print concise actionable errors to **`stderr`** and exit `1`.
 
 ---
 
@@ -192,6 +195,7 @@ vessel bench [OPTIONS]
 
 ```text
 vessel-worker --workspace <DIR> --tmp <DIR> [--policy-stdin | --policy-json <JSON>] [--one-shot]
+vessel-worker --help | -h | --version | -V
 ```
 
 Startup sequence (`crates/vessel-cli/src/worker.rs`):
