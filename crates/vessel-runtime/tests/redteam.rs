@@ -549,14 +549,152 @@ fn integration_13_jsonl_rpc_server_end_to_end() {
     let mut out = Vec::new();
     vessel_runtime::serve_jsonl_rpc(rt, std::io::Cursor::new(reqs.as_bytes()), &mut out).unwrap();
     let text = String::from_utf8(out).unwrap();
-    let lines: Vec<serde_json::Value> = text
+    let by_id: std::collections::HashMap<u64, serde_json::Value> = text
         .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
+        .map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            (v["id"].as_u64().unwrap(), v)
+        })
         .collect();
-    assert_eq!(lines.len(), 7);
-    assert!(lines.iter().all(|v| v["ok"] == true), "rpc responses: {lines:?}");
-    assert_eq!(lines[4]["result"]["stdout"].as_str(), Some("hello vessel"));
-    assert_eq!(lines[5]["result"]["content"].as_str(), Some("hello world"));
+    assert_eq!(by_id.len(), 7);
+    assert!(by_id.values().all(|v| v["ok"] == true), "rpc responses: {by_id:?}");
+    assert_eq!(by_id[&5]["result"]["stdout"].as_str(), Some("hello vessel"));
+    assert_eq!(by_id[&6]["result"]["content"].as_str(), Some("hello world"));
+}
+
+#[test]
+#[cfg(unix)]
+fn integration_14_cross_sandbox_subagent_bus_and_acl() {
+    let rt = make_test_runtime("bus-acl");
+
+    let mut sb_alpha = rt
+        .create_empty(
+            SandboxPolicy::strict()
+                .allow_bus_channel("swarm-room")
+                .with_bus_sender_id("agent-alpha"),
+        )
+        .unwrap();
+    let mut sb_beta = rt
+        .create_empty(
+            SandboxPolicy::strict()
+                .allow_bus_channel("swarm-room")
+                .with_bus_sender_id("agent-beta"),
+        )
+        .unwrap();
+    let mut sb_intruder = rt
+        .create_empty(
+            SandboxPolicy::strict()
+                .allow_bus_channel("other-room")
+                .with_bus_sender_id("agent-intruder"),
+        )
+        .unwrap();
+
+    // Start beta long-polling BEFORE alpha publishes -> proves instant Condvar wakeup across sandboxes!
+    let beta_handle = thread::spawn(move || {
+        let out = sb_beta
+            .bash(
+                r#"
+msg=$(curl -sS --max-time 5 "$VESSEL_BUS_URL/swarm-room?after=0&wait_ms=4000")
+echo "BETA_GOT=$msg"
+curl -sS --max-time 5 -X POST "$VESSEL_BUS_URL/swarm-room" -d "ack-from-beta" >/dev/null
+"#,
+            )
+            .unwrap();
+        assert!(out.success(), "beta stderr={}", out.stderr_str());
+        out.stdout_str()
+    });
+
+    thread::sleep(Duration::from_millis(80));
+    let alpha_pub = sb_alpha
+        .bash(
+            r#"
+curl -sS --max-time 5 -X POST "$VESSEL_BUS_URL/swarm-room" -d "task-from-alpha"
+"#,
+        )
+        .unwrap();
+    assert!(alpha_pub.success(), "alpha pub stderr={}", alpha_pub.stderr_str());
+
+    let beta_out = beta_handle.join().unwrap();
+    assert!(
+        beta_out.contains("agent-alpha") && beta_out.contains("task-from-alpha"),
+        "beta must receive authenticated message from alpha: {beta_out}"
+    );
+
+    // Alpha receives beta's reply
+    let alpha_recv = sb_alpha
+        .bash(r#"curl -sS --max-time 5 "$VESSEL_BUS_URL/swarm-room?after=1&wait_ms=2000""#)
+        .unwrap();
+    assert!(alpha_recv.success());
+    let recv_str = alpha_recv.stdout_str();
+    assert!(
+        recv_str.contains("agent-beta") && recv_str.contains("ack-from-beta"),
+        "alpha must receive beta reply: {recv_str}"
+    );
+
+    // Intruder authorized ONLY on `other-room` MUST get HTTP 403 on `swarm-room`!
+    let intr = sb_intruder
+        .bash(
+            r#"
+c_get=$(curl -s -o /dev/null -w '%{http_code}' "$VESSEL_BUS_URL/swarm-room")
+c_post=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$VESSEL_BUS_URL/swarm-room" -d "hijack")
+echo "GET=$c_get POST=$c_post"
+"#,
+        )
+        .unwrap();
+    assert!(intr.success(), "intruder stderr={}", intr.stderr_str());
+    assert_eq!(intr.stdout_str().trim(), "GET=403 POST=403");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn redteam_15_linux_seccomp_and_landlock_v6_scopes() {
+    let rt = make_test_runtime("linux-v6-seccomp");
+    let mut sb = rt.create_empty(SandboxPolicy::strict()).unwrap();
+    let host_pid = std::process::id();
+
+    // Verify Seccomp-BPF blocks `ptrace` (EPERM) and `mount` (EPERM) and `io_uring_setup` (EPERM),
+    // and verify Landlock ABI v6 (on kernel >= 6.12) blocks signaling host_pid!
+    let script = format!(
+        r#"python3 - <<'PY'
+import ctypes, errno, os, platform, signal, sys
+
+libc = ctypes.CDLL(None, use_errno=True)
+arch = platform.machine()
+
+# 1. ptrace(PTRACE_TRACEME=0) MUST fail with EPERM (Seccomp-BPF!)
+rc = libc.ptrace(0, 0, 0, 0)
+e = ctypes.get_errno()
+assert rc == -1 and e == errno.EPERM, f"ptrace must be blocked by Seccomp with EPERM, got rc={{rc}} errno={{e}}"
+
+# 2. mount() MUST fail with EPERM (Seccomp-BPF!)
+rc = libc.mount(b"none", b"/tmp", b"tmpfs", 0, None)
+e = ctypes.get_errno()
+assert rc == -1 and e == errno.EPERM, f"mount must be blocked by Seccomp with EPERM, got rc={{rc}} errno={{e}}"
+
+# 3. io_uring_setup (425 on both x86_64 and aarch64) MUST fail with EPERM!
+rc = libc.syscall(425, 1, 0)
+e = ctypes.get_errno()
+assert rc == -1 and e == errno.EPERM, f"io_uring_setup must be blocked with EPERM, got rc={{rc}} errno={{e}}"
+
+# 4. On Linux >= 6.12 (Landlock ABI v6), signaling host PID must fail with EPERM!
+rel = platform.release().split('.')
+major, minor = int(rel[0]), int(rel[1])
+if (major, minor) >= (6, 12):
+    try:
+        os.kill({host_pid}, 0)
+        raise AssertionError("Landlock ABI v6 must block signaling host PID!")
+    except PermissionError:
+        pass
+print("LINUX_SECCOMP_AND_LANDLOCK_V6_VERIFIED")
+PY"#
+    );
+    let out = sb.bash(&script).unwrap();
+    assert!(
+        out.success() && out.stdout_str().contains("LINUX_SECCOMP_AND_LANDLOCK_V6_VERIFIED"),
+        "stdout={} stderr={}",
+        out.stdout_str(),
+        out.stderr_str()
+    );
 }
 
 fn base64_encode(input: &str) -> String {

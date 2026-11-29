@@ -17,10 +17,26 @@ use vessel_runtime::{WorkerExecRequest, WorkerExecResponse};
 use vessel_sys::process::wait_with_limits;
 
 fn main() {
+    // Put this worker in its own process group immediately so the parent can spawn
+    // us via O(1) `posix_spawn`/`vfork` (without `pre_exec` copying 1+ GiB page tables
+    // at 500k sandboxes!) while still guaranteeing `killpg(pid)` reaps our entire tree.
+    #[cfg(unix)]
+    unsafe {
+        let _ = libc::setpgid(0, 0);
+        // Close any non-CLOEXEC inherited host FDs >= 3 before reading policy or tenant input!
+        for fd in 3..4096 {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+                let _ = libc::close(fd);
+            }
+        }
+    }
+
     let args: Vec<String> = std::env::args().collect();
     let mut workspace: Option<PathBuf> = None;
     let mut tmp: Option<PathBuf> = None;
     let mut policy_json: Option<String> = None;
+    let mut policy_stdin = false;
     let mut one_shot = false;
 
     let mut i = 1;
@@ -38,6 +54,10 @@ fn main() {
                 policy_json = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--policy-stdin" => {
+                policy_stdin = true;
+                i += 1;
+            }
             "--one-shot" => {
                 one_shot = true;
                 i += 1;
@@ -48,15 +68,40 @@ fn main() {
 
     let workspace = workspace.expect("missing --workspace");
     let tmp = tmp.expect("missing --tmp");
-    let policy: SandboxPolicy = policy_json
-        .as_deref()
-        .map(|s| serde_json::from_str(s).expect("invalid --policy-json"))
-        .unwrap_or_else(SandboxPolicy::strict);
+    let stdin = io::stdin();
+    let mut stdin_lock = stdin.lock();
+    let policy: SandboxPolicy = if policy_stdin {
+        let mut line = String::new();
+        stdin_lock
+            .read_line(&mut line)
+            .expect("failed to read policy line from stdin");
+        serde_json::from_str(line.trim()).expect("invalid policy JSON on stdin")
+    } else {
+        policy_json
+            .as_deref()
+            .map(|s| serde_json::from_str(s).expect("invalid --policy-json"))
+            .unwrap_or_else(SandboxPolicy::strict)
+    };
 
     // Fail-closed: permanently enter OS kernel confinement BEFORE accepting any command!
     if let Err(e) = vessel_sys::confine_current_process(&workspace, &tmp, &policy, &[]) {
         eprintln!("vessel-worker confinement failed: {e}");
         std::process::exit(2);
+    }
+
+    // On Linux with private `CLONE_NEWNET` + host Unix egress socket, bridge the private
+    // loopback `127.0.0.1:<proxy_port>` to the host `EgressBroker` Unix socket so tools
+    // (`typo`, `curl`, `node`, `cargo`) get BOTH $HTTP_PROXY/$VESSEL_HTTPS_GATEWAY AND
+    // full private `127.0.0.1:*` test servers with ZERO access to host localhost or internet!
+    #[cfg(target_os = "linux")]
+    if let (Some(sock_path), Some(port)) = (
+        policy.network.proxy_socket_path.clone(),
+        policy.network.proxy_port,
+    ) {
+        if let Err(e) = start_netns_egress_bridge(sock_path, port) {
+            eprintln!("vessel-worker netns egress bridge failed: {e}");
+            std::process::exit(3);
+        }
     }
 
     let stdout = io::stdout();
@@ -65,8 +110,7 @@ fn main() {
         std::process::exit(1);
     }
 
-    let stdin = io::stdin();
-    for line in stdin.lock().lines() {
+    for line in stdin_lock.lines() {
         let Ok(line) = line else {
             break;
         };
@@ -96,6 +140,37 @@ fn main() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn start_netns_egress_bridge(sock_path: PathBuf, port: u16) -> io::Result<()> {
+    use std::net::{Shutdown, TcpListener};
+    use std::os::unix::net::UnixStream;
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(mut tcp) = incoming else {
+                continue;
+            };
+            let sp = sock_path.clone();
+            std::thread::spawn(move || {
+                let Ok(mut unix) = UnixStream::connect(&sp) else {
+                    return;
+                };
+                let (Ok(mut tcp_r), Ok(mut unix_w)) = (tcp.try_clone(), unix.try_clone()) else {
+                    return;
+                };
+                let t = std::thread::spawn(move || {
+                    let _ = io::copy(&mut tcp_r, &mut unix_w);
+                    let _ = unix_w.shutdown(Shutdown::Write);
+                });
+                let _ = io::copy(&mut unix, &mut tcp);
+                let _ = tcp.shutdown(Shutdown::Write);
+                let _ = t.join();
+            });
+        }
+    });
+    Ok(())
+}
+
 fn run_request(workspace: &PathBuf, req: WorkerExecRequest) -> WorkerExecResponse {
     let started = Instant::now();
     let cwd = if req.rel_cwd.is_empty() {
@@ -122,7 +197,19 @@ fn run_request(workspace: &PathBuf, req: WorkerExecRequest) -> WorkerExecRespons
         use std::os::unix::process::CommandExt;
         unsafe {
             cmd.pre_exec(|| {
-                let _ = libc::setpgid(0, 0);
+                // Keep child in worker's own process group so host `killpg(worker_pid, SIGKILL)`
+                // reaps BOTH worker AND every descendant atomically! On Linux, also bind
+                // PR_SET_PDEATHSIG(SIGKILL) so even `kill -9 $PPID` kills the child instantly.
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                }
+                for fd in 3..4096 {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+                        let _ = libc::close(fd);
+                    }
+                }
                 Ok(())
             });
         }

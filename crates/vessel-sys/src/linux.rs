@@ -373,8 +373,13 @@ fn apply_landlock_fail_closed(
             0
         };
 
+        // Restrict Landlock TCP connect ONLY when NOT already isolated in a private CLONE_NEWNET
+        // (when `proxy_socket_path` is set, the process enters `CLONE_NEWNET` with a private `lo`
+        // so it can run local HTTP test servers on 127.0.0.1:* while remaining physically isolated
+        // from the internet and host localhost!).
         let restrict_tcp_to_proxy = !policy.network.allow_direct_network
             && policy.network.proxy_port.is_some()
+            && policy.network.proxy_socket_path.is_none()
             && abi >= 4;
         let attr = LandlockRulesetAttr {
             handled_access_fs: handled_fs,
@@ -438,6 +443,9 @@ fn apply_landlock_fail_closed(
             for rw in policy.fs.read_write_paths.iter().chain(extra_rw.iter()) {
                 add_landlock_path(ruleset_fd, rw, rw_access, handled_fs)?;
             }
+            if let Some(ref sock) = policy.network.proxy_socket_path {
+                add_landlock_path(ruleset_fd, sock, rw_access, handled_fs)?;
+            }
             if restrict_tcp_to_proxy
                 && let Some(port) = policy.network.proxy_port
             {
@@ -467,12 +475,31 @@ fn apply_landlock_fail_closed(
     }
 }
 
+fn bring_up_loopback() {
+    unsafe {
+        let sock = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if sock >= 0 {
+            let mut ifr: libc::ifreq = std::mem::zeroed();
+            ifr.ifr_name[0] = b'l' as libc::c_char;
+            ifr.ifr_name[1] = b'o' as libc::c_char;
+            if libc::ioctl(sock, libc::SIOCGIFFLAGS as _, &mut ifr) == 0 {
+                ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+                let _ = libc::ioctl(sock, libc::SIOCSIFFLAGS as _, &ifr);
+            }
+            libc::close(sock);
+        }
+    }
+}
+
 fn apply_namespaces_fail_closed(policy: &SandboxPolicy) -> std::io::Result<()> {
-    if !policy.network.allow_direct_network
+    let airgapped = !policy.network.allow_direct_network
         && !policy.network.allow_loopback
         && policy.network.proxy_port.is_none()
-        && policy.network.proxy_socket_path.is_none()
-    {
+        && policy.network.proxy_socket_path.is_none();
+    let private_netns_via_unix_bridge =
+        !policy.network.allow_direct_network && policy.network.proxy_socket_path.is_some();
+
+    if airgapped || private_netns_via_unix_bridge {
         unsafe {
             let uid = libc::geteuid();
             let gid = libc::getegid();
@@ -486,6 +513,10 @@ fn apply_namespaces_fail_closed(policy: &SandboxPolicy) -> std::io::Result<()> {
             fs::write("/proc/self/uid_map", format!("{uid} {uid} 1\n"))?;
             fs::write("/proc/self/gid_map", format!("{gid} {gid} 1\n"))?;
         }
+        // Enable the isolated private `lo` interface (`127.0.0.1`) inside this netns so
+        // sandboxed test suites (`node --test`, `pytest`, `cargo test`) can bind & fetch
+        // ephemeral localhost servers with ZERO access to host localhost or the internet!
+        bring_up_loopback();
     }
     Ok(())
 }
@@ -519,19 +550,23 @@ pub fn apply_resource_limits(policy: &SandboxPolicy) {
         };
         let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &nofile);
 
-        let nproc = libc::rlimit {
-            rlim_cur: policy.limits.max_pids,
-            rlim_max: policy.limits.max_pids,
-        };
-        let _ = libc::setrlimit(libc::RLIMIT_NPROC, &nproc);
+        // NOTE: Do NOT clamp per-UID `RLIMIT_NPROC` to a low `max_pids` value!
+        // On Linux, `RLIMIT_NPROC` counts ALL processes AND threads owned by the same
+        // real UID across the entire host (even across user namespaces), so setting 64
+        // breaks any multi-threaded host runtime or parallel sandbox burst with EAGAIN.
+        // Per-sandbox process trees are reaped via dedicated process groups (`killpg`)
+        // and bounded wall-clock timeouts (and cgroup v2 `pids.max` when delegated).
 
-        let as_bytes = policy.limits.max_memory_mib.saturating_mul(1024 * 1024);
-        if as_bytes > 0 {
-            let mem = libc::rlimit {
-                rlim_cur: as_bytes,
-                rlim_max: as_bytes,
+        // Use `RLIMIT_DATA` rather than tight `RLIMIT_AS` for default limits so runtimes
+        // that reserve multi-GiB `PROT_NONE` virtual address arenas (Node.js V8 pointer
+        // compression cage, Go runtime, rustc/LLVM) run cleanly inside Landlock+Seccomp!
+        let mem_bytes = policy.limits.max_memory_mib.saturating_mul(1024 * 1024);
+        if mem_bytes > 0 {
+            let data = libc::rlimit {
+                rlim_cur: mem_bytes,
+                rlim_max: mem_bytes,
             };
-            let _ = libc::setrlimit(libc::RLIMIT_AS, &mem);
+            let _ = libc::setrlimit(libc::RLIMIT_DATA, &data);
         }
     }
 }

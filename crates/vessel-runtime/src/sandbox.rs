@@ -13,7 +13,7 @@
 //!   host listener with anti-SSRF/DNS-pinning and scoped secret injection!
 
 use crate::governor::{HostGovernor, RuntimeStats};
-use crate::warm_pool::WarmWorkerPool;
+use crate::warm_pool::{PristineWorker, WarmWorkerPool};
 use crate::worker_protocol::WorkerExecRequest;
 use std::collections::VecDeque;
 use std::fs;
@@ -66,7 +66,16 @@ pub struct RuntimeConfig {
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
-        let scratch_root = std::env::temp_dir().join(format!("vessel-rt-{}", std::process::id()));
+        static RT_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = RT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut rnd = [0u8; 8];
+        let _ = std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut rnd));
+        let tag = u64::from_le_bytes(rnd);
+        let scratch_root = std::env::temp_dir().join(format!(
+            "vessel-rt-{}-{seq}-{tag:016x}",
+            std::process::id()
+        ));
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
@@ -127,6 +136,7 @@ pub struct VesselRuntime {
     backend: Arc<dyn IsolationBackend>,
     mux_nfs: Option<Arc<MultiplexedNfsMount>>,
     buckets: BucketPool,
+    worker_bin: Option<PathBuf>,
     warm_pool: Option<Arc<WarmWorkerPool>>,
     egress_broker: Arc<EgressBroker>,
     next_id: AtomicU64,
@@ -136,6 +146,15 @@ impl VesselRuntime {
     /// Initialize a `VesselRuntime` with bounded disk-backed CAS, multiplexed NFSv3
     /// router (macOS), pristine disposable warm pool, and multiplexed egress broker.
     pub fn new(config: RuntimeConfig) -> RuntimeResult<Arc<Self>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            let mut b = fs::DirBuilder::new();
+            b.recursive(true).mode(0o700);
+            b.create(&config.scratch_root)?;
+            let _ = fs::set_permissions(&config.scratch_root, fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(not(unix))]
         fs::create_dir_all(&config.scratch_root)?;
         let governor = match config.max_concurrent_execs {
             Some(max) => HostGovernor::with_max_concurrent(max),
@@ -147,7 +166,12 @@ impl VesselRuntime {
             config.max_blob_ram_bytes,
             Some(cas_dir),
         ));
-        let egress_broker = EgressBroker::start()?;
+        let egress_sock = if cfg!(target_os = "linux") {
+            Some(config.scratch_root.join("egress.sock"))
+        } else {
+            None
+        };
+        let egress_broker = EgressBroker::start_with_unix_socket(egress_sock)?;
 
         // Mount ONE shared loopback NFSv3 router on macOS for O(1) zero-repo-walk slot binding!
         let mux_nfs = if config.enable_multiplexed_vfs && cfg!(target_os = "macos") {
@@ -160,18 +184,19 @@ impl VesselRuntime {
             None
         };
 
+        let worker_bin = config
+            .worker_bin
+            .or_else(WarmWorkerPool::discover_worker_binary);
+
         // On macOS with multiplexed NFSv3 active, direct precompiled Seatbelt execution
         // (`sandbox_apply` cached per bucket + unique per-lease path) is BOTH faster (~2-4 ms
         // sustained) AND uses 0 MiB of parked worker RAM AND never reuses any process!
         // Use the Pristine Disposable WarmWorkerPool on non-macOS or when mux_nfs is disabled.
         let warm_pool = if config.warm_pool_size > 0 && mux_nfs.is_none() {
-            let worker_bin = config
-                .worker_bin
-                .or_else(WarmWorkerPool::discover_worker_binary);
-            if let Some(bin) = worker_bin {
+            if let Some(ref bin) = worker_bin {
                 let pool_root = config.scratch_root.join("warm-pool");
                 match WarmWorkerPool::start(
-                    bin,
+                    bin.clone(),
                     pool_root,
                     None,
                     config.warm_pool_size,
@@ -196,6 +221,7 @@ impl VesselRuntime {
             backend,
             mux_nfs,
             buckets: BucketPool::new(bucket_count),
+            worker_bin,
             warm_pool,
             egress_broker,
             next_id: AtomicU64::new(1),
@@ -280,11 +306,25 @@ impl VesselRuntime {
         // Register in the SINGLE multiplexed egress broker (zero per-sandbox listener threads!)
         let egress_lease = if !policy.network.allowed_domains.is_empty()
             || !policy.network.secret_rules.is_empty()
+            || !policy.network.allowed_bus_channels.is_empty()
         {
+            if policy.network.bus_sender_id.is_none() {
+                policy.network.bus_sender_id = Some(id.clone());
+            }
             let lease = self.egress_broker.register(policy.network.clone());
             policy.network.proxy_port = Some(lease.proxy_port());
             policy.network.allow_loopback = true;
-            // Expose authenticated proxy URL and zero-exposure TLS-upgrading secret gateway
+            // On Linux, when `vessel-worker` is available, route egress over the broker's
+            // Unix socket so the sandbox runs inside its own isolated `CLONE_NEWNET` with
+            // a private working `127.0.0.1` loopback (for `node --test`, `pytest`, etc.)
+            // while remaining 100% isolated from host localhost and the direct internet!
+            if cfg!(target_os = "linux")
+                && self.worker_bin.is_some()
+                && let Some(sock) = self.egress_broker.unix_socket_path()
+            {
+                policy.network.proxy_socket_path = Some(sock.to_path_buf());
+            }
+            // Expose authenticated proxy URL, zero-exposure TLS gateway, and bus URL
             let url = lease.proxy_url();
             policy.env.insert("HTTP_PROXY".into(), url.clone());
             policy.env.insert("HTTPS_PROXY".into(), url.clone());
@@ -293,6 +333,9 @@ impl VesselRuntime {
             policy
                 .env
                 .insert("VESSEL_HTTPS_GATEWAY".into(), lease.https_gateway_url());
+            if !policy.network.allowed_bus_channels.is_empty() {
+                policy.env.insert("VESSEL_BUS_URL".into(), lease.bus_url());
+            }
             Some(lease)
         } else {
             None
@@ -328,8 +371,9 @@ impl VesselRuntime {
 
 impl Drop for VesselRuntime {
     fn drop(&mut self) {
-        // Ensure warm workers exit BEFORE unmounting multiplexed NFSv3!
+        // Ensure warm workers and egress broker wake/exit BEFORE removing scratch_root!
         self.warm_pool = None;
+        self.egress_broker.shutdown();
         self.mux_nfs = None;
         let _ = fs::remove_dir_all(&self.scratch_root);
     }
@@ -377,10 +421,14 @@ impl Sandbox {
         let forked_vfs = self.vfs.read().unwrap().fork();
         let mut pol = self.policy.clone();
         pol.network.proxy_port = None;
+        pol.network.proxy_socket_path = None;
+        pol.network.bus_sender_id = None;
         pol.env.remove("HTTP_PROXY");
         pol.env.remove("HTTPS_PROXY");
         pol.env.remove("http_proxy");
         pol.env.remove("https_proxy");
+        pol.env.remove("VESSEL_HTTPS_GATEWAY");
+        pol.env.remove("VESSEL_BUS_URL");
         self.runtime.wrap_sandbox(forked_vfs, pol)
     }
 
@@ -517,15 +565,18 @@ impl Sandbox {
             }
             let tmp_dir = self.runtime.scratch_root.join(&self.id).join("tmp");
             fs::create_dir_all(&tmp_dir)?;
-            let out = self.runtime.backend.exec(&ExecSpec {
-                program: program.to_string(),
-                args: args.to_vec(),
-                cwd: ws.root().to_path_buf(),
-                workspace_root: ws.root().to_path_buf(),
-                tmp_dir,
-                policy: self.policy.clone(),
-                stdin,
-            })?;
+            let out = exec_via_runtime(
+                &self.runtime,
+                ExecSpec {
+                    program: program.to_string(),
+                    args: args.to_vec(),
+                    cwd: ws.root().to_path_buf(),
+                    workspace_root: ws.root().to_path_buf(),
+                    tmp_dir,
+                    policy: self.policy.clone(),
+                    stdin,
+                },
+            )?;
             {
                 let mut g = self.vfs.write().unwrap();
                 ws.sync_back_to_vfs(&mut g)?;
@@ -621,15 +672,18 @@ impl Sandbox {
             let g = self.vfs.read().unwrap();
             MaterializedWorkspace::materialize(&g, &ws_dir, true)?
         };
-        let out = self.runtime.backend.exec(&ExecSpec {
-            program: program.to_string(),
-            args: args.to_vec(),
-            cwd: ws_dir.clone(),
-            workspace_root: ws_dir,
-            tmp_dir: tmp_dir.clone(),
-            policy: self.policy.clone(),
-            stdin,
-        })?;
+        let out = exec_via_runtime(
+            &self.runtime,
+            ExecSpec {
+                program: program.to_string(),
+                args: args.to_vec(),
+                cwd: ws_dir.clone(),
+                workspace_root: ws_dir,
+                tmp_dir: tmp_dir.clone(),
+                policy: self.policy.clone(),
+                stdin,
+            },
+        )?;
         {
             let mut g = self.vfs.write().unwrap();
             mat.sync_back_to_vfs(&mut g)?;
@@ -638,6 +692,35 @@ impl Sandbox {
         let _ = fs::remove_dir_all(&run_dir);
         Ok(out)
     }
+}
+
+fn exec_via_runtime(runtime: &VesselRuntime, spec: ExecSpec) -> RuntimeResult<ExecOutput> {
+    if cfg!(target_os = "linux")
+        && spec.policy.network.proxy_socket_path.is_some()
+        && let Some(ref bin) = runtime.worker_bin
+    {
+        let env = spec
+            .policy
+            .build_child_env(&spec.workspace_root, &spec.tmp_dir);
+        let req = WorkerExecRequest {
+            program: spec.program,
+            args: spec.args,
+            rel_cwd: String::new(),
+            env,
+            timeout_ms: spec.policy.limits.timeout_ms,
+            max_output_bytes: spec.policy.limits.max_output_bytes,
+            strip_ansi: spec.policy.limits.strip_ansi_output,
+            stdin: spec.stdin,
+        };
+        return Ok(PristineWorker::run_one_shot_in_dir(
+            bin,
+            &spec.workspace_root,
+            &spec.tmp_dir,
+            &spec.policy,
+            &req,
+        )?);
+    }
+    Ok(runtime.backend.exec(&spec)?)
 }
 
 struct BucketLeaseGuard<'a> {

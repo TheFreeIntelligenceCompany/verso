@@ -358,6 +358,8 @@ name = "vessel-net"
 version = "0.1.0"
 dependencies = [
  "rustls",
+ "serde",
+ "serde_json",
  "thiserror",
  "vessel-policy",
  "webpki-roots 0.26.11",

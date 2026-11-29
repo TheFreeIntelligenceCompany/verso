@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// 256-bit SHA-256 content hash identifying an immutable file blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -34,6 +34,17 @@ impl BlobHash {
         }
         s
     }
+
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        if hex.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        Some(Self(out))
+    }
 }
 
 #[derive(Debug)]
@@ -51,6 +62,7 @@ pub struct BlobStore {
     ram_bytes: AtomicUsize,
     disk_blobs: AtomicUsize,
     clock: AtomicU64,
+    gc_lock: Mutex<()>,
 }
 
 impl Default for BlobStore {
@@ -77,6 +89,7 @@ impl BlobStore {
             ram_bytes: AtomicUsize::new(0),
             disk_blobs: AtomicUsize::new(0),
             clock: AtomicU64::new(1),
+            gc_lock: Mutex::new(()),
         }
     }
 
@@ -163,6 +176,8 @@ impl BlobStore {
         let Some(_) = self.spill_dir else {
             return;
         };
+        // Serialize eviction vs GC (never races with GC deleting a spilled file or double-counting disk_blobs!)
+        let _gc_guard = self.gc_lock.lock().unwrap_or_else(|e| e.into_inner());
         let target_free = needed.max(self.max_ram_bytes / 8);
         let mut freed = 0usize;
 
@@ -170,26 +185,36 @@ impl BlobStore {
             if freed >= target_free {
                 break;
             }
-            let Ok(mut guard) = shard.write() else {
-                continue;
-            };
-            if guard.is_empty() {
-                continue;
-            }
-            let mut order: Vec<(BlobHash, u64, usize)> = guard
-                .iter()
-                .map(|(h, b)| (*h, b.last_touch, b.data.len()))
-                .collect();
-            order.sort_by_key(|x| x.1);
-
-            for (h, _, sz) in order {
-                if freed >= target_free {
-                    break;
-                }
-                let Some(p) = self.spill_path(&h) else {
+            // Select coldest candidates under read lock, then spill to disk WITHOUT holding shard lock!
+            let candidates: Vec<(BlobHash, u64, Arc<[u8]>)> = {
+                let Ok(guard) = shard.read() else {
                     continue;
                 };
-                let Some(blob_data) = guard.get(&h).map(|b| Arc::clone(&b.data)) else {
+                if guard.is_empty() {
+                    continue;
+                }
+                let mut order: Vec<(BlobHash, u64, usize)> = guard
+                    .iter()
+                    .map(|(h, b)| (*h, b.last_touch, b.data.len()))
+                    .collect();
+                order.sort_by_key(|x| x.1);
+                let mut picked = Vec::new();
+                let mut planned = freed;
+                for (h, touch, sz) in order {
+                    if planned >= target_free {
+                        break;
+                    }
+                    if let Some(b) = guard.get(&h) {
+                        picked.push((h, touch, Arc::clone(&b.data)));
+                        planned += sz;
+                    }
+                }
+                picked
+            };
+
+            let mut published_hashes: Vec<(BlobHash, u64, PathBuf)> = Vec::new();
+            for (h, orig_touch, blob_data) in candidates {
+                let Some(p) = self.spill_path(&h) else {
                     continue;
                 };
                 // Atomic spill-before-evict: NEVER drop the only RAM copy unless disk publication succeeds!
@@ -199,7 +224,10 @@ impl BlobStore {
                     if let Some(parent) = p.parent() {
                         let _ = fs::create_dir_all(parent);
                     }
-                    let tmp = p.with_extension(format!("tmp.{}", self.clock.fetch_add(1, Ordering::Relaxed)));
+                    let tmp = p.with_extension(format!(
+                        "tmp.{}",
+                        self.clock.fetch_add(1, Ordering::Relaxed)
+                    ));
                     match fs::write(&tmp, &blob_data).and_then(|()| fs::rename(&tmp, &p)) {
                         Ok(()) => {
                             self.disk_blobs.fetch_add(1, Ordering::Relaxed);
@@ -211,9 +239,22 @@ impl BlobStore {
                         }
                     }
                 };
-                if published && guard.remove(&h).is_some() {
-                    self.ram_bytes.fetch_sub(sz, Ordering::Relaxed);
-                    freed += sz;
+                if published {
+                    published_hashes.push((h, orig_touch, p));
+                }
+            }
+
+            if !published_hashes.is_empty()
+                && let Ok(mut guard) = shard.write()
+            {
+                for (h, orig_touch, p) in published_hashes {
+                    // Only evict if the RAM entry has the exact same touch tick AND disk file exists!
+                    let same_gen = guard.get(&h).is_some_and(|b| b.last_touch == orig_touch);
+                    if same_gen && p.exists() && let Some(evicted) = guard.remove(&h) {
+                        let sz = evicted.data.len();
+                        self.ram_bytes.fetch_sub(sz, Ordering::Relaxed);
+                        freed += sz;
+                    }
                 }
             }
         }
@@ -222,6 +263,7 @@ impl BlobStore {
     /// Garbage-collect any blobs NOT in `live_hashes` (from both RAM and disk spill).
     /// Returns `(reclaimed_blobs, reclaimed_bytes)`.
     pub fn gc(&self, live_hashes: &HashSet<BlobHash>) -> (usize, usize) {
+        let _gc_guard = self.gc_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut reclaimed_blobs = 0usize;
         let mut reclaimed_bytes = 0usize;
 
@@ -245,6 +287,49 @@ impl BlobStore {
                         && fs::remove_file(&p).is_ok()
                     {
                         self.disk_blobs.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        // Also sweep dead blobs that were already evicted from RAM to on-disk CAS!
+        if let Some(ref root) = self.spill_dir
+            && let Ok(buckets) = fs::read_dir(root)
+        {
+            for b_entry in buckets.flatten() {
+                let prefix = b_entry.file_name();
+                let prefix_str = prefix.to_string_lossy();
+                if prefix_str.len() != 2 || !b_entry.path().is_dir() {
+                    continue;
+                }
+                if let Ok(files) = fs::read_dir(b_entry.path()) {
+                    for f_entry in files.flatten() {
+                        let fname = f_entry.file_name();
+                        let fname_str = fname.to_string_lossy();
+                        if fname_str.len() != 62 {
+                            continue;
+                        }
+                        let full_hex = format!("{prefix_str}{fname_str}");
+                        if let Some(h) = BlobHash::from_hex(&full_hex)
+                            && !live_hashes.contains(&h)
+                        {
+                            let sz = f_entry.metadata().map(|m| m.len() as usize).unwrap_or(0);
+                            if fs::remove_file(f_entry.path()).is_ok() {
+                                let mut cur = self.disk_blobs.load(Ordering::Relaxed);
+                                while cur > 0 {
+                                    match self.disk_blobs.compare_exchange_weak(
+                                        cur,
+                                        cur - 1,
+                                        Ordering::Relaxed,
+                                        Ordering::Relaxed,
+                                    ) {
+                                        Ok(_) => break,
+                                        Err(next) => cur = next,
+                                    }
+                                }
+                                reclaimed_blobs += 1;
+                                reclaimed_bytes += sz;
+                            }
+                        }
                     }
                 }
             }

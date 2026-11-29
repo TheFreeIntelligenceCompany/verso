@@ -14,17 +14,25 @@
 //! - **Scoped Secret Injection:** Swaps secret placeholders for real host credentials
 //!   ONLY when target host, HTTP method, and URL path prefix all match `SecretInjectionRule`.
 
-use std::collections::HashMap;
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use vessel_policy::{NetworkPolicy, domain_matches};
 
 const TLS_GATEWAY_PREFIX: &str = "/__vessel_tls__/";
+const BUS_GATEWAY_PREFIX: &str = "/__vessel_bus__/";
+const MAX_BUS_MSGS_PER_CHANNEL: usize = 128;
+const MAX_BUS_BODY_BYTES: usize = 64 * 1024;
+const MAX_BUS_CHANNELS: usize = 256;
+const MAX_BUS_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BUS_RETURN_MSGS: usize = 64;
+const MAX_BROKER_CONNS: usize = 512;
 
 fn shared_tls_config() -> Arc<rustls::ClientConfig> {
     static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
@@ -146,13 +154,144 @@ pub fn resolve_and_validate(
     Ok(addrs[0])
 }
 
+/// Authenticated, untrusted-data message delivered over Vessel's capability-scoped
+/// inter-sandbox message bus (`/__vessel_bus__/<token>/<channel>`).
+#[derive(Debug, Clone, Serialize)]
+pub struct BusMessage {
+    pub seq: u64,
+    pub from: String,
+    pub channel: String,
+    pub ts_ms: u64,
+    pub body: String,
+}
+
+#[derive(Default)]
+struct BusState {
+    next_seq: u64,
+    total_bytes: usize,
+    channels: HashMap<String, VecDeque<BusMessage>>,
+}
+
+/// Event-driven, capability-scoped inter-sandbox message bus hosted inside `EgressBroker`.
+/// Globally memory-bounded (`MAX_BUS_TOTAL_BYTES`) and channel-bounded (`MAX_BUS_CHANNELS`)
+/// so no sandbox can ever OOM the host.
+#[derive(Default)]
+pub struct MessageBus {
+    state: Mutex<BusState>,
+    cvar: Condvar,
+}
+
+impl MessageBus {
+    pub fn publish(&self, channel: &str, from: String, body: String) -> Result<BusMessage, &'static str> {
+        let mut st_guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = &mut *st_guard;
+        if !st.channels.contains_key(channel) && st.channels.len() >= MAX_BUS_CHANNELS {
+            return Err("maximum bus channel count reached");
+        }
+        let body_len = body.len();
+        // Evict oldest messages across channels if global memory cap would be exceeded
+        while st.total_bytes.saturating_add(body_len) > MAX_BUS_TOTAL_BYTES {
+            let oldest_ch = st
+                .channels
+                .iter()
+                .filter_map(|(k, q)| q.front().map(|m| (k.clone(), m.seq)))
+                .min_by_key(|(_, seq)| *seq)
+                .map(|(k, _)| k);
+            let Some(ch_key) = oldest_ch else {
+                break;
+            };
+            let mut empty = false;
+            if let Some(q) = st.channels.get_mut(&ch_key)
+                && let Some(evicted) = q.pop_front()
+            {
+                st.total_bytes = st.total_bytes.saturating_sub(evicted.body.len());
+                empty = q.is_empty();
+            }
+            if empty {
+                st.channels.remove(&ch_key);
+            }
+        }
+
+        st.next_seq += 1;
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let msg = BusMessage {
+            seq: st.next_seq,
+            from,
+            channel: channel.to_string(),
+            ts_ms,
+            body,
+        };
+        let q = st.channels.entry(channel.to_string()).or_default();
+        if q.len() >= MAX_BUS_MSGS_PER_CHANNEL
+            && let Some(old) = q.pop_front()
+        {
+            st.total_bytes = st.total_bytes.saturating_sub(old.body.len());
+        }
+        st.total_bytes = st.total_bytes.saturating_add(body_len);
+        q.push_back(msg.clone());
+        self.cvar.notify_all();
+        Ok(msg)
+    }
+
+    pub fn recv(&self, channel: &str, after_seq: u64, wait_ms: u64) -> Vec<BusMessage> {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms.min(30_000));
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let matching: Vec<BusMessage> = st
+                .channels
+                .get(channel)
+                .map(|q| {
+                    q.iter()
+                        .filter(|m| m.seq > after_seq)
+                        .take(MAX_BUS_RETURN_MSGS)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !matching.is_empty() || wait_ms == 0 {
+                return matching;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Vec::new();
+            }
+            let (guard, timeout) = self
+                .cvar
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+            if timeout.timed_out() {
+                return st
+                    .channels
+                    .get(channel)
+                    .map(|q| {
+                        q.iter()
+                            .filter(|m| m.seq > after_seq)
+                            .take(MAX_BUS_RETURN_MSGS)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
+        }
+    }
+}
+
 /// Multiplexed zero-trust egress broker shared across an entire `VesselRuntime`.
 pub struct EgressBroker {
     addr: SocketAddr,
+    #[cfg(unix)]
+    unix_path: Option<std::path::PathBuf>,
     policies: Arc<RwLock<HashMap<String, NetworkPolicy>>>,
+    bus: Arc<MessageBus>,
     token_seq: AtomicU64,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    #[cfg(unix)]
+    unix_handle: Option<JoinHandle<()>>,
 }
 
 /// Registration lease returned for a sandbox; automatically revokes its policy on `Drop`.
@@ -189,6 +328,18 @@ impl EgressLease {
             self.proxy_port, TLS_GATEWAY_PREFIX, self.token
         )
     }
+
+    /// Capability-scoped Inter-Sandbox Message Bus base URL:
+    /// `http://127.0.0.1:<port>/__vessel_bus__/<token>`
+    ///
+    /// - `POST $VESSEL_BUS_URL/<channel>` publishes an authenticated message
+    /// - `GET $VESSEL_BUS_URL/<channel>?after=<seq>&wait_ms=<ms>` long-polls for messages
+    pub fn bus_url(&self) -> String {
+        format!(
+            "http://127.0.0.1:{}{}{}",
+            self.proxy_port, BUS_GATEWAY_PREFIX, self.token
+        )
+    }
 }
 
 impl Drop for EgressLease {
@@ -199,37 +350,143 @@ impl Drop for EgressLease {
 
 impl EgressBroker {
     pub fn start() -> Result<Arc<Self>, NetError> {
+        Self::start_with_unix_socket(None)
+    }
+
+    /// Start the multiplexed egress broker on localhost TCP, plus an optional Unix
+    /// domain socket (`egress.sock`) so sandboxes inside isolated Linux `CLONE_NEWNET`
+    /// network namespaces can still reach the broker while keeping a 100% private `127.0.0.1`!
+    pub fn start_with_unix_socket(
+        unix_socket: Option<std::path::PathBuf>,
+    ) -> Result<Arc<Self>, NetError> {
+        // Bind BOTH TCP and optional Unix listeners BEFORE spawning ANY background threads
+        // so a fallible bind can NEVER leak a listener or accept thread!
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
+
+        #[cfg(unix)]
+        let bound_unix = if let Some(path) = unix_socket {
+            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::net::UnixListener;
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::remove_file(&path);
+            let ulistener = UnixListener::bind(&path)?;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            Some((path, ulistener))
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let _ = unix_socket;
+
         let policies: Arc<RwLock<HashMap<String, NetworkPolicy>>> =
             Arc::new(RwLock::new(HashMap::new()));
+        let bus = Arc::new(MessageBus::default());
         let stop = Arc::new(AtomicBool::new(false));
+        let active_conns = Arc::new(AtomicUsize::new(0));
 
         let pol_bg = Arc::clone(&policies);
+        let bus_bg = Arc::clone(&bus);
         let stop_bg = Arc::clone(&stop);
+        let conns_bg = Arc::clone(&active_conns);
         let handle = thread::spawn(move || {
             for incoming in listener.incoming() {
                 if stop_bg.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Ok(stream) = incoming {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                if let Ok(mut stream) = incoming {
+                    if conns_bg.fetch_add(1, Ordering::AcqRel) >= MAX_BROKER_CONNS {
+                        conns_bg.fetch_sub(1, Ordering::AcqRel);
+                        let _ = send_error(&mut stream, 503, "Service Unavailable", "broker connection limit reached");
+                        continue;
+                    }
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(35)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(35)));
                     let table = Arc::clone(&pol_bg);
-                    thread::spawn(move || {
-                        let _ = handle_broker_client(stream, &table, None);
-                    });
+                    let b = Arc::clone(&bus_bg);
+                    let c = Arc::clone(&conns_bg);
+                    if thread::Builder::new()
+                        .spawn(move || {
+                            struct ConnGuard(Arc<AtomicUsize>);
+                            impl Drop for ConnGuard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            }
+                            let _guard = ConnGuard(c);
+                            let _ = handle_broker_client(stream, &table, &b, None);
+                        })
+                        .is_err()
+                    {
+                        conns_bg.fetch_sub(1, Ordering::AcqRel);
+                    }
                 }
             }
         });
 
+        #[cfg(unix)]
+        let (unix_path, unix_handle) = if let Some((path, ulistener)) = bound_unix {
+            let pol_u = Arc::clone(&policies);
+            let bus_u = Arc::clone(&bus);
+            let stop_u = Arc::clone(&stop);
+            let conns_u = Arc::clone(&active_conns);
+            let uhandle = thread::spawn(move || {
+                for incoming in ulistener.incoming() {
+                    if stop_u.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Ok(mut stream) = incoming {
+                        if conns_u.fetch_add(1, Ordering::AcqRel) >= MAX_BROKER_CONNS {
+                            conns_u.fetch_sub(1, Ordering::AcqRel);
+                            let _ = send_error(&mut stream, 503, "Service Unavailable", "broker connection limit reached");
+                            continue;
+                        }
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(35)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(35)));
+                        let table = Arc::clone(&pol_u);
+                        let b = Arc::clone(&bus_u);
+                        let c = Arc::clone(&conns_u);
+                        if thread::Builder::new()
+                            .spawn(move || {
+                                struct ConnGuard(Arc<AtomicUsize>);
+                                impl Drop for ConnGuard {
+                                    fn drop(&mut self) {
+                                        self.0.fetch_sub(1, Ordering::AcqRel);
+                                    }
+                                }
+                                let _guard = ConnGuard(c);
+                                let _ = handle_broker_client(stream, &table, &b, None);
+                            })
+                            .is_err()
+                        {
+                            conns_u.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+            });
+            (Some(path), Some(uhandle))
+        } else {
+            (None, None)
+        };
+
         Ok(Arc::new(Self {
             addr,
+            #[cfg(unix)]
+            unix_path,
             policies,
+            bus,
             token_seq: AtomicU64::new(1),
             stop,
             handle: Some(handle),
+            #[cfg(unix)]
+            unix_handle,
         }))
+    }
+
+    pub fn bus(&self) -> &Arc<MessageBus> {
+        &self.bus
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -238,6 +495,17 @@ impl EgressBroker {
 
     pub fn port(&self) -> u16 {
         self.addr.port()
+    }
+
+    pub fn unix_socket_path(&self) -> Option<&std::path::Path> {
+        #[cfg(unix)]
+        {
+            self.unix_path.as_deref()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     /// Register a sandbox policy in O(1) with a 128-bit OS-random bearer token.
@@ -258,14 +526,38 @@ impl EgressBroker {
     fn revoke(&self, token: &str) {
         self.policies.write().unwrap().remove(token);
     }
+
+    /// Gracefully wake and stop broker listener threads before scratch dirs are deleted.
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.addr);
+        #[cfg(unix)]
+        if let Some(ref p) = self.unix_path {
+            let _ = std::os::unix::net::UnixStream::connect(p);
+        }
+    }
 }
 
 impl Drop for EgressBroker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(self.addr);
-        if let Some(h) = self.handle.take() {
+        if TcpStream::connect(self.addr).is_ok()
+            && let Some(h) = self.handle.take()
+        {
             let _ = h.join();
+        }
+        #[cfg(unix)]
+        {
+            let woke = self
+                .unix_path
+                .as_ref()
+                .is_some_and(|p| std::os::unix::net::UnixStream::connect(p).is_ok());
+            if woke && let Some(h) = self.unix_handle.take() {
+                let _ = h.join();
+            }
+            if let Some(ref p) = self.unix_path {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
 }
@@ -284,6 +576,7 @@ impl EgressProxy {
         let stop = Arc::new(AtomicBool::new(false));
         let policy = Arc::new(policy);
         let empty = Arc::new(RwLock::new(HashMap::new()));
+        let bus = Arc::new(MessageBus::default());
 
         let stop_bg = Arc::clone(&stop);
         let handle = thread::spawn(move || {
@@ -296,8 +589,9 @@ impl EgressProxy {
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                     let pol = Arc::clone(&policy);
                     let tbl = Arc::clone(&empty);
+                    let b = Arc::clone(&bus);
                     thread::spawn(move || {
-                        let _ = handle_broker_client(stream, &tbl, Some(&pol));
+                        let _ = handle_broker_client(stream, &tbl, &b, Some(&pol));
                     });
                 }
             }
@@ -358,7 +652,31 @@ fn is_host_allowed(policy: &NetworkPolicy, host: &str) -> bool {
         .any(|pat| domain_matches(pat, host))
 }
 
-fn send_error(stream: &mut TcpStream, code: u16, reason: &str, body: &str) -> io::Result<()> {
+trait BrokerStream: Read + Write + Send + Sized + 'static {
+    fn try_clone_stream(&self) -> io::Result<Self>;
+    fn shutdown_write(&self);
+}
+
+impl BrokerStream for TcpStream {
+    fn try_clone_stream(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+    fn shutdown_write(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+#[cfg(unix)]
+impl BrokerStream for std::os::unix::net::UnixStream {
+    fn try_clone_stream(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+    fn shutdown_write(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+fn send_error<S: Write>(stream: &mut S, code: u16, reason: &str, body: &str) -> io::Result<()> {
     let resp = format!(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -448,12 +766,13 @@ fn is_secret_header_allowed(header_name: &str) -> bool {
         || header_name.eq_ignore_ascii_case("x-auth-token")
 }
 
-fn handle_broker_client(
-    mut client: TcpStream,
+fn handle_broker_client<S: BrokerStream>(
+    mut client: S,
     policies: &RwLock<HashMap<String, NetworkPolicy>>,
+    bus: &MessageBus,
     fixed_policy: Option<&NetworkPolicy>,
 ) -> io::Result<()> {
-    let mut reader = BufReader::new(client.try_clone()?);
+    let mut reader = BufReader::new(client.try_clone_stream()?);
     let request_line = match read_line_bounded(&mut reader, 8192) {
         Ok(Some(l)) => l,
         Ok(None) => return Ok(()),
@@ -517,6 +836,76 @@ fn handle_broker_client(
             "Bad Request",
             "conflicting Content-Length and Transfer-Encoding headers",
         );
+    }
+
+    // Check for capability-scoped Inter-Sandbox Message Bus route:
+    //   `/__vessel_bus__/<token>/<channel>[?after=<seq>&wait_ms=<ms>]`
+    if let Some(bus_route) = parse_bus_target(target) {
+        let policy_owned: NetworkPolicy;
+        let policy: &NetworkPolicy = if let Some(p) = fixed_policy {
+            p
+        } else {
+            let Some(p) = policies.read().unwrap().get(&bus_route.token).cloned() else {
+                return send_error(
+                    &mut client,
+                    407,
+                    "Proxy Authentication Required",
+                    "invalid or revoked Vessel bus token",
+                );
+            };
+            policy_owned = p;
+            &policy_owned
+        };
+
+        let ch_allowed = policy
+            .allowed_bus_channels
+            .iter()
+            .any(|c| c == "*" || c == &bus_route.channel);
+        if !ch_allowed {
+            return send_error(
+                &mut client,
+                403,
+                "Forbidden",
+                &format!("bus channel '{}' not authorized for this sandbox", bus_route.channel),
+            );
+        }
+
+        if method.eq_ignore_ascii_case("POST") {
+            let body = match read_request_body(&mut reader, &content_lengths, is_chunked) {
+                Ok(b) if b.len() <= MAX_BUS_BODY_BYTES => b,
+                Ok(_) => return send_error(&mut client, 413, "Payload Too Large", "bus message too large"),
+                Err(code) => return send_error(&mut client, code, "Bad Request", "invalid bus body"),
+            };
+            let sender = policy
+                .bus_sender_id
+                .clone()
+                .unwrap_or_else(|| bus_route.token.chars().take(12).collect());
+            let body_str = String::from_utf8_lossy(&body).into_owned();
+            let msg = match bus.publish(&bus_route.channel, sender, body_str) {
+                Ok(m) => m,
+                Err(reason) => return send_error(&mut client, 429, "Too Many Requests", reason),
+            };
+            let json = serde_json::to_string(&msg).unwrap_or_else(|_| "{}".to_string());
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            );
+            client.write_all(resp.as_bytes())?;
+            client.flush()?;
+            return Ok(());
+        } else if method.eq_ignore_ascii_case("GET") {
+            let msgs = bus.recv(&bus_route.channel, bus_route.after_seq, bus_route.wait_ms);
+            let json = serde_json::to_string(&msgs).unwrap_or_else(|_| "[]".to_string());
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            );
+            client.write_all(resp.as_bytes())?;
+            client.flush()?;
+            return Ok(());
+        } else {
+            return send_error(&mut client, 405, "Method Not Allowed", "use GET or POST on bus channel");
+        }
     }
 
     // Check for zero-exposure TLS-Upgrading Secret Gateway route:
@@ -704,14 +1093,14 @@ fn handle_broker_client(
         client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
         client.flush()?;
 
-        let mut c_read = client.try_clone()?;
+        let mut c_read = client.try_clone_stream()?;
         let mut u_write = upstream.try_clone()?;
         let t1 = thread::spawn(move || {
             let _ = io::copy(&mut c_read, &mut u_write);
             let _ = u_write.shutdown(std::net::Shutdown::Write);
         });
         let _ = io::copy(&mut upstream, &mut client);
-        let _ = client.shutdown(std::net::Shutdown::Write);
+        client.shutdown_write();
         let _ = t1.join();
         return Ok(());
     }
@@ -788,6 +1177,61 @@ fn handle_broker_client(
     let _ = io::copy(&mut upstream, &mut client);
     let _ = client.flush();
     Ok(())
+}
+
+struct BusRoute {
+    token: String,
+    channel: String,
+    after_seq: u64,
+    wait_ms: u64,
+}
+
+fn parse_bus_target(target: &str) -> Option<BusRoute> {
+    let raw_path = if target.starts_with(BUS_GATEWAY_PREFIX) {
+        target
+    } else if let Some(rest) = target.strip_prefix("http://") {
+        let idx = rest.find('/')?;
+        let p = &rest[idx..];
+        if !p.starts_with(BUS_GATEWAY_PREFIX) {
+            return None;
+        }
+        p
+    } else {
+        return None;
+    };
+
+    let after = raw_path.strip_prefix(BUS_GATEWAY_PREFIX)?;
+    let (token, rest) = after.split_once('/')?;
+    if token.is_empty() || rest.is_empty() {
+        return None;
+    }
+    let (channel_raw, query) = match rest.split_once('?') {
+        Some((c, q)) => (c, Some(q)),
+        None => (rest, None),
+    };
+    let channel = channel_raw.trim_matches('/');
+    if channel.is_empty() || channel.contains("..") || channel.contains('\0') {
+        return None;
+    }
+    let mut after_seq = 0u64;
+    let mut wait_ms = 0u64;
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "after" {
+                    after_seq = v.parse().unwrap_or(0);
+                } else if k == "wait_ms" {
+                    wait_ms = v.parse().unwrap_or(0);
+                }
+            }
+        }
+    }
+    Some(BusRoute {
+        token: token.to_string(),
+        channel: channel.to_string(),
+        after_seq,
+        wait_ms,
+    })
 }
 
 struct TlsGatewayRoute {

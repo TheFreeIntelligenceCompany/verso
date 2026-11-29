@@ -167,8 +167,8 @@ pub struct SecretInjectionRule {
     pub env_var: String,
     /// Dummy placeholder token visible inside the sandbox.
     pub placeholder: String,
-    /// Real secret held strictly on the host (never enters sandbox memory/env).
-    #[serde(skip_serializing)]
+    /// Real secret held strictly on the host (never enters sandbox memory/env/argv).
+    #[serde(default, skip_serializing)]
     pub real_value: String,
     /// Exact upstream hostnames authorized to receive the real secret.
     pub allowed_hosts: Vec<String>,
@@ -199,6 +199,13 @@ pub struct NetworkPolicy {
     pub proxy_socket_path: Option<PathBuf>,
     /// Zero-trust secret injection rules enforced by the egress broker.
     pub secret_rules: Vec<SecretInjectionRule>,
+    /// Capability-scoped inter-sandbox message bus channels this sandbox may send/read on
+    /// via `$VESSEL_BUS_URL/<channel>` (default empty = cross-sandbox messaging denied!).
+    #[serde(default)]
+    pub allowed_bus_channels: Vec<String>,
+    /// Authenticated sender identity stamped on messages published to the inter-sandbox bus.
+    #[serde(default)]
+    pub bus_sender_id: Option<String>,
 }
 
 impl Default for NetworkPolicy {
@@ -211,6 +218,8 @@ impl Default for NetworkPolicy {
             proxy_port: None,
             proxy_socket_path: None,
             secret_rules: Vec::new(),
+            allowed_bus_channels: Vec::new(),
+            bus_sender_id: None,
         }
     }
 }
@@ -315,6 +324,21 @@ impl SandboxPolicy {
 
     pub fn allow_private_ips(mut self, allow: bool) -> Self {
         self.network.allow_private_ips = allow;
+        self
+    }
+
+    /// Grant capability to send & receive async messages on a named inter-sandbox bus channel.
+    pub fn allow_bus_channel(mut self, channel: impl Into<String>) -> Self {
+        let ch = channel.into();
+        if !self.network.allowed_bus_channels.contains(&ch) {
+            self.network.allowed_bus_channels.push(ch);
+        }
+        self.network.allow_loopback = true;
+        self
+    }
+
+    pub fn with_bus_sender_id(mut self, sender: impl Into<String>) -> Self {
+        self.network.bus_sender_id = Some(sender.into());
         self
     }
 

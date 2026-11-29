@@ -1,14 +1,35 @@
-//! Duplex JSONL RPC server (`vessel rpc`) allowing any external language
-//! (TypeScript, Python, Go, Rust) to drive hundreds or thousands of Vessel
-//! sandboxes over a single stdin/stdout pipe.
+//! Concurrent, multiplexed duplex JSONL RPC server (`vessel rpc`) allowing any
+//! external language (TypeScript, Python, Go, Rust) to drive hundreds or thousands
+//! of Vessel sandboxes — including simultaneous `exec`/`bash` runs and real-time
+//! `$VESSEL_BUS_URL` cross-sandbox coordination — over a single stdin/stdout pipe.
 
 use crate::sandbox::{Sandbox, VesselRuntime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 use vessel_policy::{FsBridgeMode, SandboxPolicy};
+
+const MAX_RPC_INFLIGHT_EXECS: usize = 256;
+
+struct RpcSandboxEntry {
+    sb: Mutex<Sandbox>,
+    destroyed: AtomicBool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RpcSecretSpec {
+    env_var: String,
+    host: String,
+    #[serde(default)]
+    path_prefix: Option<String>,
+    #[serde(default)]
+    value: Option<String>,
+}
 
 #[derive(Debug, Deserialize)]
 struct RpcRequest {
@@ -38,6 +59,22 @@ struct RpcRequest {
     program: Option<String>,
     #[serde(default)]
     args: Option<Vec<String>>,
+    #[serde(default)]
+    allowed_domains: Option<Vec<String>>,
+    #[serde(default)]
+    allow_private_ips: Option<bool>,
+    #[serde(default)]
+    bus_channels: Option<Vec<String>>,
+    #[serde(default)]
+    sender_id: Option<String>,
+    #[serde(default)]
+    read_only_paths: Option<Vec<String>>,
+    #[serde(default)]
+    env: Option<HashMap<String, String>>,
+    #[serde(default)]
+    secrets: Option<Vec<RpcSecretSpec>>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -50,61 +87,197 @@ struct RpcResponse {
     error: Option<String>,
 }
 
-/// Serve newline-delimited JSON RPC requests from `reader` and write replies to `writer`.
-pub fn serve_jsonl_rpc<R: BufRead, W: Write>(
-    runtime: Arc<VesselRuntime>,
-    reader: R,
-    mut writer: W,
-) -> std::io::Result<()> {
-    let mut sandboxes: HashMap<String, Sandbox> = HashMap::new();
-
-    for line in reader.lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let req: RpcRequest = match serde_json::from_str(trimmed) {
-            Ok(r) => r,
-            Err(e) => {
-                let resp = RpcResponse {
-                    id: None,
-                    ok: false,
-                    result: None,
-                    error: Some(format!("invalid JSON request: {e}")),
-                };
-                writeln!(writer, "{}", serde_json::to_string(&resp).unwrap())?;
-                writer.flush()?;
-                continue;
-            }
-        };
-
-        let id = req.id.clone();
-        let outcome = handle_request(&runtime, &mut sandboxes, req);
-        let resp = match outcome {
-            Ok(val) => RpcResponse {
-                id,
-                ok: true,
-                result: Some(val),
-                error: None,
-            },
-            Err(err) => RpcResponse {
-                id,
-                ok: false,
-                result: None,
-                error: Some(err),
-            },
-        };
-        writeln!(writer, "{}", serde_json::to_string(&resp).unwrap())?;
-        writer.flush()?;
+fn write_response<W: Write>(writer: &Mutex<W>, resp: &RpcResponse) {
+    if let Ok(mut w) = writer.lock() {
+        let _ = writeln!(w, "{}", serde_json::to_string(resp).unwrap());
+        let _ = w.flush();
     }
-
-    Ok(())
 }
 
-fn handle_request(
+fn generate_rpc_placeholder(env_var: &str, idx: usize) -> String {
+    use std::io::Read;
+    let mut rnd = [0u8; 8];
+    let got = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut rnd))
+        .is_ok();
+    if !got {
+        rnd = ((idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)).to_le_bytes();
+    }
+    let mut hex = String::with_capacity(16);
+    for b in &rnd {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("VESSEL_SECRET_{env_var}_{hex}")
+}
+
+/// Serve newline-delimited JSON RPC requests from `reader` and write replies to `writer`.
+///
+/// Fast VFS operations execute inline in microseconds; OS execution operations (`bash`,
+/// `exec`) run concurrently on scoped worker threads so multiple sandboxes can execute
+/// and communicate over `$VESSEL_BUS_URL` simultaneously without head-of-line blocking!
+pub fn serve_jsonl_rpc<R: BufRead, W: Write + Send>(
+    runtime: Arc<VesselRuntime>,
+    reader: R,
+    writer: W,
+) -> std::io::Result<()> {
+    let sandboxes: Mutex<HashMap<String, Arc<RpcSandboxEntry>>> = Mutex::new(HashMap::new());
+    let writer = Mutex::new(writer);
+    let inflight = Arc::new(AtomicUsize::new(0));
+
+    thread::scope(|scope| -> std::io::Result<()> {
+        for line in reader.lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let req: RpcRequest = match serde_json::from_str(trimmed) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_response(
+                        &writer,
+                        &RpcResponse {
+                            id: None,
+                            ok: false,
+                            result: None,
+                            error: Some(format!("invalid JSON request: {e}")),
+                        },
+                    );
+                    continue;
+                }
+            };
+
+            let id = req.id.clone();
+
+            // Dispatch OS executions concurrently with bounded inflight admission!
+            if req.op == "bash" || req.op == "exec" {
+                let sid = match req.sandbox_id.clone() {
+                    Some(s) => s,
+                    None => {
+                        write_response(
+                            &writer,
+                            &RpcResponse {
+                                id,
+                                ok: false,
+                                result: None,
+                                error: Some("missing sandbox_id".into()),
+                            },
+                        );
+                        continue;
+                    }
+                };
+                let entry_arc = {
+                    sandboxes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&sid)
+                        .cloned()
+                };
+                let Some(entry_arc) = entry_arc else {
+                    write_response(
+                        &writer,
+                        &RpcResponse {
+                            id,
+                            ok: false,
+                            result: None,
+                            error: Some("sandbox not found".into()),
+                        },
+                    );
+                    continue;
+                };
+
+                if inflight.fetch_add(1, Ordering::AcqRel) >= MAX_RPC_INFLIGHT_EXECS {
+                    inflight.fetch_sub(1, Ordering::AcqRel);
+                    write_response(
+                        &writer,
+                        &RpcResponse {
+                            id,
+                            ok: false,
+                            result: None,
+                            error: Some("max inflight RPC executions reached".into()),
+                        },
+                    );
+                    continue;
+                }
+
+                let w_ref = &writer;
+                let inflight_c = Arc::clone(&inflight);
+                scope.spawn(move || {
+                    struct InflightGuard(Arc<AtomicUsize>);
+                    impl Drop for InflightGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _g = InflightGuard(inflight_c);
+                    let outcome = run_exec_request(&entry_arc, req);
+                    let resp = match outcome {
+                        Ok(val) => RpcResponse {
+                            id,
+                            ok: true,
+                            result: Some(val),
+                            error: None,
+                        },
+                        Err(err) => RpcResponse {
+                            id,
+                            ok: false,
+                            result: None,
+                            error: Some(err),
+                        },
+                    };
+                    write_response(w_ref, &resp);
+                });
+                continue;
+            }
+
+            let outcome = handle_fast_request(&runtime, &sandboxes, req);
+            let resp = match outcome {
+                Ok(val) => RpcResponse {
+                    id,
+                    ok: true,
+                    result: Some(val),
+                    error: None,
+                },
+                Err(err) => RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some(err),
+                },
+            };
+            write_response(&writer, &resp);
+        }
+        Ok(())
+    })
+}
+
+fn run_exec_request(entry: &Arc<RpcSandboxEntry>, req: RpcRequest) -> Result<Value, String> {
+    let mut sb = entry.sb.lock().unwrap_or_else(|e| e.into_inner());
+    if entry.destroyed.load(Ordering::Acquire) {
+        return Err("sandbox destroyed".into());
+    }
+    let out = if req.op == "bash" {
+        let cmd = req.command.ok_or("missing command")?;
+        sb.bash(&cmd).map_err(|e| e.to_string())?
+    } else {
+        let prog = req.program.ok_or("missing program")?;
+        let args = req.args.unwrap_or_default();
+        sb.exec(&prog, &args, None).map_err(|e| e.to_string())?
+    };
+    Ok(json!({
+        "exit_code": out.exit_code,
+        "timed_out": out.timed_out,
+        "stdout": out.stdout_str(),
+        "stderr": out.stderr_str(),
+        "duration_us": out.duration_us,
+        "truncated": out.truncated,
+    }))
+}
+
+fn handle_fast_request(
     runtime: &Arc<VesselRuntime>,
-    sandboxes: &mut HashMap<String, Sandbox>,
+    sandboxes: &Mutex<HashMap<String, Arc<RpcSandboxEntry>>>,
     req: RpcRequest,
 ) -> Result<Value, String> {
     match req.op.as_str() {
@@ -114,6 +287,55 @@ fn handle_request(
             if let Some(m) = req.fs_mode {
                 pol.fs_mode = m;
             }
+            if let Some(t) = req.timeout_ms {
+                pol = pol.with_timeout(Duration::from_millis(t));
+            }
+            if let Some(priv_ips) = req.allow_private_ips {
+                pol = pol.allow_private_ips(priv_ips);
+            }
+            if let Some(domains) = req.allowed_domains {
+                for d in domains {
+                    pol = pol.allow_domain(d);
+                }
+            }
+            if let Some(channels) = req.bus_channels {
+                for ch in channels {
+                    pol = pol.allow_bus_channel(ch);
+                }
+            }
+            if let Some(sender) = req.sender_id {
+                pol = pol.with_bus_sender_id(sender);
+            }
+            if let Some(ros) = req.read_only_paths {
+                for ro in ros {
+                    pol = pol.allow_read_only(ro);
+                }
+            }
+            if let Some(env_map) = req.env {
+                for (k, v) in env_map {
+                    pol = pol.with_env(k, v);
+                }
+            }
+            if let Some(secs) = req.secrets {
+                for (idx, sec) in secs.into_iter().enumerate() {
+                    let real = match sec.value {
+                        Some(v) => v,
+                        None => std::env::var(&sec.env_var).map_err(|_| {
+                            format!("secret env var '{}' not set on host", sec.env_var)
+                        })?,
+                    };
+                    let placeholder = generate_rpc_placeholder(&sec.env_var, idx);
+                    let paths = sec.path_prefix.into_iter().collect();
+                    pol = pol.inject_secret_scoped(
+                        sec.env_var,
+                        placeholder,
+                        real,
+                        vec![sec.host],
+                        Vec::new(),
+                        paths,
+                    );
+                }
+            }
             let sb = match req.base_dir {
                 Some(dir) => runtime.create_from_dir(dir, pol),
                 None => runtime.create_empty(pol),
@@ -121,35 +343,82 @@ fn handle_request(
             .map_err(|e| e.to_string())?;
             let sid = sb.id().to_string();
             let mount = sb.virtual_mount_path().map(|p| p.display().to_string());
-            sandboxes.insert(sid.clone(), sb);
+            sandboxes.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                sid.clone(),
+                Arc::new(RpcSandboxEntry {
+                    sb: Mutex::new(sb),
+                    destroyed: AtomicBool::new(false),
+                }),
+            );
             Ok(json!({ "sandbox_id": sid, "virtual_mount": mount }))
         }
         "fork" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
-            let src = sandboxes.get(&sid).ok_or("sandbox not found")?;
-            let child = src.fork().map_err(|e| e.to_string())?;
+            let src_arc = sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&sid)
+                .cloned()
+                .ok_or("sandbox not found")?;
+            let child = src_arc
+                .sb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .fork()
+                .map_err(|e| e.to_string())?;
             let cid = child.id().to_string();
-            sandboxes.insert(cid.clone(), child);
+            sandboxes.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                cid.clone(),
+                Arc::new(RpcSandboxEntry {
+                    sb: Mutex::new(child),
+                    destroyed: AtomicBool::new(false),
+                }),
+            );
             Ok(json!({ "sandbox_id": cid }))
         }
         "destroy" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
-            let removed = sandboxes.remove(&sid).is_some();
-            Ok(json!({ "destroyed": removed }))
+            let entry = sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&sid);
+            if let Some(ref e) = entry {
+                e.destroyed.store(true, Ordering::Release);
+            }
+            Ok(json!({ "destroyed": entry.is_some() }))
         }
         "read" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
             let path = req.path.ok_or("missing path")?;
-            let sb = sandboxes.get(&sid).ok_or("sandbox not found")?;
-            let content = sb.read_file(&path).map_err(|e| e.to_string())?;
+            let sb_arc = sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&sid)
+                .cloned()
+                .ok_or("sandbox not found")?;
+            let content = sb_arc
+                .sb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .read_file(&path)
+                .map_err(|e| e.to_string())?;
             Ok(json!({ "content": content }))
         }
         "write" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
             let path = req.path.ok_or("missing path")?;
             let content = req.content.ok_or("missing content")?;
-            let sb = sandboxes.get(&sid).ok_or("sandbox not found")?;
-            sb.write_file(&path, content.as_bytes())
+            let sb_arc = sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&sid)
+                .cloned()
+                .ok_or("sandbox not found")?;
+            sb_arc
+                .sb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .write_file(&path, content.as_bytes())
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "written": true }))
         }
@@ -158,23 +427,50 @@ fn handle_request(
             let path = req.path.ok_or("missing path")?;
             let old_text = req.old_text.ok_or("missing old_text")?;
             let new_text = req.new_text.ok_or("missing new_text")?;
-            let sb = sandboxes.get(&sid).ok_or("sandbox not found")?;
-            sb.edit_file(&path, &old_text, &new_text)
+            let sb_arc = sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&sid)
+                .cloned()
+                .ok_or("sandbox not found")?;
+            sb_arc
+                .sb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .edit_file(&path, &old_text, &new_text)
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "edited": true }))
         }
         "ls" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
             let path = req.path.unwrap_or_default();
-            let sb = sandboxes.get(&sid).ok_or("sandbox not found")?;
-            let entries = sb.list_dir(&path).map_err(|e| e.to_string())?;
+            let sb_arc = sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&sid)
+                .cloned()
+                .ok_or("sandbox not found")?;
+            let entries = sb_arc
+                .sb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .list_dir(&path)
+                .map_err(|e| e.to_string())?;
             Ok(serde_json::to_value(entries).unwrap())
         }
         "grep" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
             let pattern = req.pattern.ok_or("missing pattern")?;
-            let sb = sandboxes.get(&sid).ok_or("sandbox not found")?;
-            let hits = sb
+            let sb_arc = sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&sid)
+                .cloned()
+                .ok_or("sandbox not found")?;
+            let hits = sb_arc
+                .sb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .grep(&pattern, req.path.as_deref(), 200)
                 .map_err(|e| e.to_string())?;
             Ok(serde_json::to_value(hits).unwrap())
@@ -182,57 +478,67 @@ fn handle_request(
         "find" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
             let pattern = req.pattern.ok_or("missing pattern")?;
-            let sb = sandboxes.get(&sid).ok_or("sandbox not found")?;
-            let files = sb.find_glob(&pattern, 500).map_err(|e| e.to_string())?;
+            let sb_arc = sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&sid)
+                .cloned()
+                .ok_or("sandbox not found")?;
+            let files = sb_arc
+                .sb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .find_glob(&pattern, 500)
+                .map_err(|e| e.to_string())?;
             Ok(serde_json::to_value(files).unwrap())
         }
         "snapshot" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
             let name = req.snapshot.ok_or("missing snapshot")?;
-            let sb = sandboxes.get(&sid).ok_or("sandbox not found")?;
-            let snap = sb.snapshot(name);
+            let sb_arc = sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&sid)
+                .cloned()
+                .ok_or("sandbox not found")?;
+            let snap = sb_arc
+                .sb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(name);
             Ok(json!({ "snapshot": snap.id, "created_at_secs": snap.created_at_secs }))
         }
         "restore" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
             let name = req.snapshot.ok_or("missing snapshot")?;
-            let sb = sandboxes.get(&sid).ok_or("sandbox not found")?;
-            sb.restore(&name).map_err(|e| e.to_string())?;
+            let sb_arc = sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&sid)
+                .cloned()
+                .ok_or("sandbox not found")?;
+            sb_arc
+                .sb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .restore(&name)
+                .map_err(|e| e.to_string())?;
             Ok(json!({ "restored": true }))
         }
         "diff" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
-            let sb = sandboxes.get(&sid).ok_or("sandbox not found")?;
-            Ok(serde_json::to_value(sb.diff()).unwrap())
-        }
-        "bash" => {
-            let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
-            let cmd = req.command.ok_or("missing command")?;
-            let sb = sandboxes.get_mut(&sid).ok_or("sandbox not found")?;
-            let out = sb.bash(&cmd).map_err(|e| e.to_string())?;
-            Ok(json!({
-                "exit_code": out.exit_code,
-                "timed_out": out.timed_out,
-                "stdout": out.stdout_str(),
-                "stderr": out.stderr_str(),
-                "duration_us": out.duration_us,
-                "truncated": out.truncated,
-            }))
-        }
-        "exec" => {
-            let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
-            let prog = req.program.ok_or("missing program")?;
-            let args = req.args.unwrap_or_default();
-            let sb = sandboxes.get_mut(&sid).ok_or("sandbox not found")?;
-            let out = sb.exec(&prog, &args, None).map_err(|e| e.to_string())?;
-            Ok(json!({
-                "exit_code": out.exit_code,
-                "timed_out": out.timed_out,
-                "stdout": out.stdout_str(),
-                "stderr": out.stderr_str(),
-                "duration_us": out.duration_us,
-                "truncated": out.truncated,
-            }))
+            let sb_arc = sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&sid)
+                .cloned()
+                .ok_or("sandbox not found")?;
+            let diff = sb_arc
+                .sb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .diff();
+            Ok(serde_json::to_value(diff).unwrap())
         }
         other => Err(format!("unknown op '{other}'")),
     }
