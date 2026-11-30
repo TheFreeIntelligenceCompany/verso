@@ -864,16 +864,12 @@ impl MicroVmWarmPool {
                 self.inner.wake_replenish.notify_all();
                 vm
             };
-            match popped {
-                None => return None,
-                Some(mut vm) => {
-                    if vm.is_alive() {
-                        return Some(vm);
-                    }
-                    // Discard dead/tainted VM immediately (Drop cleans up child & run dir).
-                    drop(vm);
-                }
+            let mut vm = popped?;
+            if vm.is_alive() {
+                return Some(vm);
             }
+            // Discard dead/tainted VM immediately (Drop cleans up child & run dir).
+            drop(vm);
         }
     }
 

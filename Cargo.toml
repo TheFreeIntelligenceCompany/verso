@@ -26,7 +26,6 @@ rust-version = "1.89"
 license = "MIT"
 authors = ["dennisonbertram"]
 repository = "https://github.com/TheFreeIntelligenceCompany/verso"
-homepage = "https://github.com/TheFreeIntelligenceCompany/verso"
 readme = "README.md"
 keywords = ["sandbox", "isolation", "security", "ai-agents", "copy-on-write"]
 categories = ["os", "development-tools", "virtualization"]

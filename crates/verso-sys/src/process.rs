@@ -239,17 +239,17 @@ pub fn wait_with_limits_and_reap<F: FnMut()>(
     } else if timed_out {
         124
     } else if let Some(st) = status {
-        st.code().unwrap_or_else(|| {
-            #[cfg(unix)]
-            {
+        #[cfg(unix)]
+        {
+            st.code().unwrap_or_else(|| {
                 use std::os::unix::process::ExitStatusExt;
                 st.signal().map(|s| 128 + s).unwrap_or(-1)
-            }
-            #[cfg(not(unix))]
-            {
-                -1
-            }
-        })
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            st.code().unwrap_or(-1)
+        }
     } else {
         -1
     };
