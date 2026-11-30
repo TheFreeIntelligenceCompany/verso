@@ -398,6 +398,9 @@ jobs:
             --out-dir dist-npm
 
           # Smoke-test the bundled Linux x86_64 Python wheel inside a fresh venv
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
           python3 -m venv /tmp/verso-whl-smoke
           /tmp/verso-whl-smoke/bin/pip install --no-deps --force-reinstall \
             "dist-pypi/verso_sdk-${VERSION}-py3-none-manylinux_2_35_x86_64.whl"
