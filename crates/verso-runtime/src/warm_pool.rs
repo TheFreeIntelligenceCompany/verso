@@ -58,6 +58,8 @@ struct WorkerWatchdog {
 
 impl WorkerWatchdog {
     fn start(worker_pid: u32, deadline: Duration) -> Self {
+        #[cfg(not(unix))]
+        let _ = worker_pid;
         let state = Arc::new((Mutex::new(false), Condvar::new()));
         let timed_out = Arc::new(AtomicBool::new(false));
         let st_bg = Arc::clone(&state);
