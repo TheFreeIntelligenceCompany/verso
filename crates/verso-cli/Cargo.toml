@@ -1,10 +1,25 @@
 [package]
 name = "verso-cli"
+default-run = "verso"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities", "os", "development-tools", "virtualization"]
 description = "Verso CLI, warm sandbox worker binary, JSONL RPC daemon, and 1,000-sandbox benchmark suite"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/verso-v{ version }-{ target }.tar.gz"
+bin-dir = "verso-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/verso-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
 
 [[bin]]
 name = "verso"

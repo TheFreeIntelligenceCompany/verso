@@ -8,20 +8,22 @@
 
 *In bookbinding, the **verso** is the reverse side of a printed leaf — the safe, isolated page where edits happen before they ever touch your real repository.*
 
-Verso is written in Rust (`edition = "2024"`, MSRV `1.89`) and is **100% harness-agnostic**. Run one-shot commands from the CLI (`verso run`), orchestrate fleets of concurrent sandboxes over duplex JSONL RPC (`verso rpc`), or embed `verso-runtime` directly in Rust with **Typo**, Claude Code, Codex, `bash`, `cargo`, `git`, `node`, `python`, `go`, or any native binary.
+Verso is written in Rust (`edition = "2024"`, MSRV `1.89`) and is **100% harness-agnostic**. Run one-shot commands from the CLI (`verso run`), connect any MCP client directly (`verso mcp`), orchestrate fleets of concurrent sandboxes over duplex JSONL RPC (`verso rpc`) using the zero-dependency **TypeScript, Python, and Go SDKs** ([sdks/](sdks/README.md)), or embed `verso-runtime` directly in Rust with **Typo**, Claude Code, Codex, `bash`, `cargo`, `git`, `node`, `python`, `go`, or any native binary.
 
 > [!IMPORTANT]
 > **Pre-1.0 / Unaudited Status & Platform Caveats:**
 > Verso (`v0.1.0`) is pre-1.0 software and has **not** undergone an independent third-party human security audit.
-> - **macOS (`arm64`)** and **Linux (`>= 5.13`, `>= 6.12` recommended for Landlock ABI v6)** enforce OS kernel confinement (Seatbelt / Landlock + Seccomp-BPF + user/net/ipc/uts namespaces). macOS `x86_64` is not verified in CI.
-> - **Windows** currently enforces Win32 Job Object resource and process-tree limits only — it does **not** yet provide filesystem or network confinement (AppContainer ACLs are not implemented). Do not rely on Windows for untrusted or hostile workloads.
-> - **Optional Tier 2 MicroVM (`--features microvm`):** Live-verified on Apple Silicon (`Virtualization.framework`); the Linux Firecracker controller is unit-tested against mock Unix sockets (live `/dev/kvm` CI verification is pending). See [SECURITY.md](SECURITY.md) for the full threat model and honest limitations.
+> - **macOS (`arm64`)** enforces precompiled Seatbelt + loopback NFSv3 confinement. macOS `x86_64` is not verified in CI.
+> - **Linux (`>= 5.13`, `>= 6.12` recommended for Landlock ABI v6)** enforces Landlock + Seccomp-BPF + user/net/ipc/uts namespaces, automatic unprivileged userns OverlayFS zero-repo-walk execution, and delegated cgroup v2 (`pids.max`, `memory.max`, `cgroup.kill`) when available.
+> - **Windows** enforces per-exec Win32 **AppContainer** filesystem/network isolation + race-free `CREATE_SUSPENDED` Job Object limits (with least-privilege Modify DACLs excluding `WRITE_DAC`/`WRITE_OWNER` and NTFS junction protection). Per-port loopback egress proxy confinement inside AppContainer fails closed rather than widening to unrestricted internet (see [SECURITY.md](SECURITY.md)).
+> - **Optional Tier 2 MicroVM (`--features microvm`):** Live-verified on Apple Silicon (`Virtualization.framework`, including `MicroVmWarmPool` at **5.7 ms p50** warm checkout vs **2.3 s** cold boot — **408x speedup**); Linux Firecracker (with `jailer` chroot support) is unit-tested against mock Unix sockets and mock jailer processes (live `/dev/kvm` CI verification is pending). See [SECURITY.md](SECURITY.md) for the full threat model and honest limitations.
 
 ### Why Verso?
-- **Copy-on-write by default:** Layer a sandbox over any host directory in microseconds without mutating it. Inspect changes with `-D`/`--diff`, roll back snapshots in O(1), or apply verified changes with `-c`/`--commit` (only on exit code `0`, with symlink and `.git/hooks` protection).
+- **Copy-on-write by default:** Layer a sandbox over any host directory in microseconds without mutating it. Inspect changes with `-D`/`--diff`, roll back snapshots in O(1), or apply verified changes with `-c`/`--commit` (only on exit code `0`, with symlink, NTFS junction, and `.git/hooks` protection).
 - **Two isolation tiers — zero bloat by default:**
-  - **Tier 1 (Default — `native`):** Sub-millisecond OS kernel confinement via macOS Seatbelt + loopback NFSv3, Linux Landlock (ABI v1–v6) + Seccomp-BPF + namespaces, or Windows Job Objects.
-  - **Tier 2 (Optional — `--features microvm`):** Hardware-virtualized Linux microVMs via **Apple `Virtualization.framework`** (macOS) and **Firecracker** (Linux `/dev/kvm`) over `virtio-vsock` with zero guest NICs. Excluded from default builds (`0` lines of `verso-vm` compiled unless opted in).
+  - **Tier 1 (Default — `native`):** Sub-millisecond OS kernel confinement via macOS Seatbelt + loopback NFSv3, Linux Landlock (ABI v1–v6) + Seccomp-BPF + namespaces + userns OverlayFS + delegated cgroup v2, or Windows AppContainer + `CREATE_SUSPENDED` Job Objects.
+  - **Tier 2 (Optional — `--features microvm`):** Hardware-virtualized Linux microVMs via **Apple `Virtualization.framework`** (macOS) and **Firecracker + `jailer`** (Linux `/dev/kvm`) over `virtio-vsock` with zero guest NICs and an optional pristine **`MicroVmWarmPool`** (`--vm-warm-pool` / `VERSO_VM_WARM_POOL`). Excluded from default builds (`0` lines of `verso-vm` compiled unless opted in).
+- **First-class MCP & zero-dep SDKs:** Built-in `verso mcp` stdio JSON-RPC 2.0 server for Claude Desktop / Cursor / Claude Code / MCP clients, plus zero-dependency TypeScript/Bun/Node, Python, and Go SDKs under [sdks/](sdks/README.md).
 - **Zero-exposure secrets (`-s`/`--secret`):** Keep real API keys on the host — sandboxes receive CSPRNG placeholders and Verso's host-side verified TLS 1.3 gateway (`$VERSO_HTTPS_GATEWAY`) injects real credentials only inside credential headers for matching hosts and canonical paths.
 - **Massive density:** Parked sandboxes are immutable copy-on-write values (~2.5 KiB RAM each), so a single machine can hold hundreds of thousands of live branches while bounding active OS processes with `HostGovernor`.
 
@@ -29,8 +31,8 @@ Verso is written in Rust (`edition = "2024"`, MSRV `1.89`) and is **100% harness
 
 ## Quickstart (60 Seconds)
 
-### 1. Build & Inspect Your Host
-Requires **Rust `1.89+`** (`rustup update stable`).
+### 1. Install or Build & Inspect Your Host
+Install prebuilt binaries from [GitHub Releases](https://github.com/TheFreeIntelligenceCompany/verso/releases) (or `cargo binstall verso-cli`), or build from source with **Rust `1.89+`** (`rustup update stable`):
 
 ```sh
 git clone https://github.com/TheFreeIntelligenceCompany/verso.git
@@ -99,8 +101,8 @@ export OPENAI_API_KEY="sk-..."
   '
 ```
 
-### Drive Concurrent Sandbox Fleets Over JSONL RPC (`verso rpc`)
-Use any language (TypeScript/Bun, Go, Python, Rust) to create, O(1)-fork, read/write/grep, run commands concurrently, and coordinate agents over the capability-scoped message bus (`$VERSO_BUS_URL`):
+### Drive Concurrent Sandbox Fleets Over JSONL RPC (`verso rpc`), MCP (`verso mcp`), & SDKs
+Use any language (TypeScript/Bun/Node, Python, Go, Rust) to create, O(1)-fork, read/write/edit/delete/grep, run commands concurrently, coordinate agents over `$VERSO_BUS_URL`, and optionally commit diffs (explicitly opt-in via `--allow-commit`):
 
 ```sh
 printf '%s\n' \
@@ -110,7 +112,14 @@ printf '%s\n' \
   | ./target/release/verso rpc -c 8
 ```
 
-See [docs/rpc.md](docs/rpc.md) for all 15 operations and [examples/README.md](examples/README.md) for full runnable multi-agent swarms in Rust, TypeScript (Bun), Go, and Python.
+Or connect any **MCP (Model Context Protocol)** client (Claude Desktop, Cursor, Claude Code, custom harnesses) directly over stdio with zero external dependencies:
+
+```sh
+./target/release/verso mcp -d .                 # 14 sandbox tools (commit disabled by default)
+./target/release/verso mcp -d . --allow-commit  # + sandbox_commit (symlink & deny_paths safe)
+```
+
+See [sdks/README.md](sdks/README.md) for the zero-dependency **TypeScript, Python, and Go SDKs**, [docs/rpc.md](docs/rpc.md) for all 17 RPC operations, and [examples/README.md](examples/README.md) for full runnable multi-agent swarms.
 
 ### Embed as a Rust Library (`verso-runtime`)
 
@@ -138,17 +147,20 @@ For hostile workloads needing a separate Linux kernel and hardware virtualizatio
 # 1. Build with optional microVM support (virtual workspace requires `-p verso-cli`)
 cargo build --release -p verso-cli --features microvm
 
-# 2. Build local guest kernel, initramfs, and (on macOS) signed Virtualization.framework helper
-#    Stored outside Git in ~/.cache/verso/vm/<arch>/
-./scripts/build-vm-assets.sh
+# 2. Download SHA-256-verified prebuilt guest assets (or build locally with ./scripts/build-vm-assets.sh)
+#    Stored outside Git in ~/.cache/verso/vm/<arch>/ (macOS also compiles & signs verso-vm-macos)
+./target/release/verso vm init --download
 ./target/release/verso vm          # defaults to `verso vm status`
 
 # 3. Execute inside a hardware-virtualized, air-gapped Linux microVM
 ./target/release/verso run --tier microvm -d . -D -- \
   /bin/sh -c 'uname -a && ls -la'
+
+# 4. Pre-boot a pristine single-use MicroVM warm pool for ~5.7 ms p50 checkout (408x faster than cold boot!)
+./target/release/verso rpc --vm-warm-pool 2
 ```
 
-See [docs/microvm.md](docs/microvm.md) for full Apple `Virtualization.framework` and Linux Firecracker details.
+See [docs/microvm.md](docs/microvm.md) for full Apple `Virtualization.framework`, Linux Firecracker + `jailer`, and `MicroVmWarmPool` details.
 
 ---
 
@@ -180,8 +192,8 @@ Traditional containers and VMs pay RAM, boot latency, and kernel overhead **per 
 
 | Tier | Backend | Best For | Default? |
 |---|---|---|---|
-| **Tier 1 (`native`)** | macOS precompiled Seatbelt + loopback NFSv3 · Linux Landlock v1–v6 + Seccomp-BPF + namespaces + pristine `WarmWorkerPool` · Windows Job Objects *(resource limits only)* | Coding agents, local dev toolchains (`-p rust/node/python/go`), 100k-file repos, millisecond startup, massive sandbox density | **Yes** |
-| **Tier 2 (`microvm`)** | Apple `Virtualization.framework` (macOS) · Firecracker `/dev/kvm` (Linux) · static musl `verso-guest-init` over `virtio-vsock` (zero NIC) | Hostile untrusted code needing hardware CPU/MMU + separate Linux kernel isolation | Opt-in (`--features microvm`) |
+| **Tier 1 (`native`)** | macOS precompiled Seatbelt + loopback NFSv3 · Linux Landlock v1–v6 + Seccomp-BPF + namespaces + userns OverlayFS + delegated cgroup v2 · Windows AppContainer + `CREATE_SUSPENDED` Job Objects | Coding agents, local dev toolchains (`-p rust/node/python/go`), 100k-file repos, millisecond startup, massive sandbox density | **Yes** |
+| **Tier 2 (`microvm`)** | Apple `Virtualization.framework` (macOS) · Firecracker + `jailer` `/dev/kvm` (Linux) · static musl `verso-guest-init` over `virtio-vsock` (zero NIC) · optional pristine `MicroVmWarmPool` (5.7 ms p50 warm) | Hostile untrusted code needing hardware CPU/MMU + separate Linux kernel isolation | Opt-in (`--features microvm`) |
 
 ---
 
@@ -201,17 +213,18 @@ Verso reports **four distinct empirical axes** so parked sandbox state is never 
 ## Documentation Map
 
 ### Top-Level Guides
+- [sdks/README.md](sdks/README.md) — Zero-dependency SDKs wrapping `verso rpc` in **TypeScript (Bun/Node)**, **Python 3.10+**, and **Go**
 - [examples/README.md](examples/README.md) — Runnable zero-dependency LLM agent swarm examples in **Rust** (64 sandboxes), **TypeScript / Bun** (32 sandboxes), **Go** (24 sandboxes), and **Python** (16 `$VERSO_BUS_URL` sandboxes)
 - [SECURITY.md](SECURITY.md) — Threat model, Tier 1 OS kernel controls & optional Tier 2 microVM isolation, zero-exposure TLS 1.3 gateway, `$VERSO_BUS_URL` ACLs, `safe_fs`, automated red-team & fuzz suites, and honest limitations
 - [EVIDENCE.md](EVIDENCE.md) — Raw empirical kernel proofs (500k live sandboxes, CAS disk spill, 300 simultaneous `typo` agents, live-LLM apps & cross-sandbox swarms)
 - [BENCHMARKS.md](BENCHMARKS.md) — Apple M1 Pro (macOS 26.6), Linux 6.8 (`aarch64`), and Linux 6.18 (`x86_64`) benchmark methodology and percentile tables
 
 ### Technical Reference (`docs/`)
-- [docs/cli.md](docs/cli.md) — Complete reference for `verso` (`run`, `rpc`, `info`, `profiles`, `vm`, `bench`) and `verso-worker`, every flag/short-flag/default, profile matrix, injected env vars, and exit codes
-- [docs/microvm.md](docs/microvm.md) — Optional Tier 2 hardware microVMs (`--features microvm`): Apple `Virtualization.framework` & Linux Firecracker, `virtio-vsock` binary sync, `verso-guest-init`, and asset building
+- [docs/cli.md](docs/cli.md) — Complete reference for `verso` (`run`, `rpc`, `mcp`, `info`, `profiles`, `vm`, `bench`) and `verso-worker`, every flag/short-flag/default, profile matrix, injected env vars, and exit codes
+- [docs/microvm.md](docs/microvm.md) — Optional Tier 2 hardware microVMs (`--features microvm`): Apple `Virtualization.framework` & Linux Firecracker + `jailer`, `MicroVmWarmPool`, `virtio-vsock` binary sync, `verso-guest-init`, and verified asset downloads
 - [docs/architecture.md](docs/architecture.md) — Crate dependency graph, sandbox-as-value model, Tier 1 & Tier 2 execution routing, `HostGovernor`, O(1) `vfork` worker spawning, and Linux `CLONE_NEWNET` bridge
 - [docs/networking-and-bus.md](docs/networking-and-bus.md) — `EgressBroker`, forward HTTP/CONNECT proxy, anti-SSRF CIDRs, zero-exposure TLS 1.3 secret gateway (`$VERSO_HTTPS_GATEWAY`), and Inter-Sandbox Message Bus (`$VERSO_BUS_URL`)
-- [docs/rpc.md](docs/rpc.md) — Complete duplex concurrent JSONL RPC protocol specification (all 15 ops, `tier` selection, Python client example)
+- [docs/rpc.md](docs/rpc.md) — Complete duplex concurrent JSONL RPC protocol specification (all 17 ops including `delete` and `--allow-commit`-gated `commit`, `tier` selection, Python client example)
 - [docs/vfs.md](docs/vfs.md) — 16-way Persistent HAMT, disk-backed CAS (`BlobStore`) + GC, `VirtualFs`, confused-deputy-proof `safe_fs`, selective CoW, and pure-Rust RFC 1813 NFSv3 server
 - [docs/rust-api.md](docs/rust-api.md) — Embedding `verso-runtime`, `verso-policy`, `verso-vfs`, `verso-net`, `verso-sys`, and optional `verso-vm` in Rust
 - [docs/testing-and-roadmap.md](docs/testing-and-roadmap.md) — Running default and `--features microvm` test suites, platform readiness matrix, and engineering roadmap
@@ -222,14 +235,14 @@ Verso reports **four distinct empirical axes** so parked sandbox state is never 
 
 Core crates (built by default via workspace `default-members`):
 - `crates/verso-policy` — Default-deny policies, `FsBridgeMode`, `IsolationTier`, Unicode-folding deferred-exec path guard, ANSI/C1 escape stripper, secret injection rules, strict domain validation
-- `crates/verso-vfs` — 16-way Persistent HAMT `VirtualFs`, sharded disk-backed CAS with true LRU + GC, descriptor-relative `safe_fs`, selective native CoW, pure-Rust loopback NFSv3 + MOUNTv3 server
+- `crates/verso-vfs` — 16-way Persistent HAMT `VirtualFs`, sharded disk-backed CAS with true LRU + GC, descriptor-relative & NTFS-junction-safe `safe_fs`, selective native CoW + Linux OverlayFS upperdir sync, pure-Rust loopback NFSv3 + MOUNTv3 server
 - `crates/verso-net` — Multiplexed anti-SSRF / DNS-pinning `EgressBroker`, verified TLS 1.3 secret gateway (`rustls` + `webpki-roots`), capability-scoped `MessageBus`
-- `crates/verso-sys` — OS kernel confinement backends (`macos` Seatbelt, `linux` Landlock v1–v6 + Seccomp-BPF + namespaces, `windows` Job Objects) + `IsolationBackend` trait
-- `crates/verso-runtime` — `VersoRuntime`, `Sandbox`, `HostGovernor`, `BucketLeaseGuard`, pristine `WarmWorkerPool`, concurrent JSONL RPC server, and `tests/redteam.rs`
-- `crates/verso-cli` — Standalone `verso` CLI + `verso-worker` disposable confined micro-exec binary
+- `crates/verso-sys` — OS kernel confinement backends (`macos` Seatbelt, `linux` Landlock v1–v6 + Seccomp-BPF + namespaces + userns OverlayFS + delegated cgroup v2, `windows` Win32 AppContainer + `CREATE_SUSPENDED` Job Objects) + `IsolationBackend` trait
+- `crates/verso-runtime` — `VersoRuntime`, `Sandbox`, `HostGovernor`, `BucketLeaseGuard`, pristine `WarmWorkerPool`, concurrent JSONL RPC server (`RpcOptions`), and `tests/redteam.rs`
+- `crates/verso-cli` — Standalone `verso` CLI (including zero-dep `verso mcp` server) + `verso-worker` disposable confined micro-exec binary
 
 Optional opt-in crate (excluded from default builds; enabled only with `--features microvm`):
-- `crates/verso-vm` — Zero-bloat Tier 2 hardware microVM backend: bounded binary `vsock` protocol, static musl `verso-guest-init` PID 1, macOS `Virtualization.framework` helper (`verso-vm-macos`), pure-Rust Linux Firecracker controller, and `vsock:5001` egress relay
+- `crates/verso-vm` — Zero-bloat Tier 2 hardware microVM backend: bounded binary `vsock` protocol, static musl `verso-guest-init` PID 1, macOS `Virtualization.framework` helper (`verso-vm-macos`, embedded via `include_str!`), pure-Rust Linux Firecracker + `jailer` controller, pristine disposable `MicroVmWarmPool`, fail-closed HTTPS asset downloader, and `vsock:5001` egress relay
 
 ---
 

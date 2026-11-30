@@ -56,6 +56,9 @@ pub struct RuntimeConfig {
     pub max_concurrent_execs: Option<usize>,
     /// Number of pre-warmed **pristine** kernel-confined worker slots (0 = disable warm pool).
     pub warm_pool_size: usize,
+    /// Number of pre-booted **pristine** air-gapped Tier-2 MicroVMs (0 = cold-boot on demand;
+    /// requires `--features microvm` when > 0).
+    pub vm_warm_pool_size: usize,
     /// Explicit path to `verso-worker` binary (auto-discovered if `None`).
     pub worker_bin: Option<PathBuf>,
     /// Enable the single-mount multiplexed loopback NFSv3 router on macOS for zero-repo-walk exec.
@@ -81,6 +84,7 @@ impl Default for RuntimeConfig {
             scratch_root,
             max_concurrent_execs: None,
             warm_pool_size: cpus.saturating_sub(2).clamp(2, 8),
+            vm_warm_pool_size: 0,
             worker_bin: None,
             enable_multiplexed_vfs: cfg!(target_os = "macos"),
             max_blob_ram_bytes: 256 * 1024 * 1024,
@@ -141,9 +145,15 @@ pub struct VersoRuntime {
     governor: Arc<HostGovernor>,
     backend: Arc<dyn IsolationBackend>,
     mux_nfs: Option<Arc<MultiplexedNfsMount>>,
+    #[cfg(target_os = "linux")]
+    linux_overlayfs: bool,
+    #[cfg(target_os = "linux")]
+    cgroup_v2: Option<verso_sys::CgroupV2Info>,
     buckets: BucketPool,
     worker_bin: Option<PathBuf>,
     warm_pool: Option<Arc<WarmWorkerPool>>,
+    #[cfg(feature = "microvm")]
+    vm_executor: verso_vm::MicroVmExecutor,
     egress_broker: Arc<EgressBroker>,
     next_id: AtomicU64,
 }
@@ -152,6 +162,13 @@ impl VersoRuntime {
     /// Initialize a `VersoRuntime` with bounded disk-backed CAS, multiplexed NFSv3
     /// router (macOS), pristine disposable warm pool, and multiplexed egress broker.
     pub fn new(config: RuntimeConfig) -> RuntimeResult<Arc<Self>> {
+        #[cfg(not(feature = "microvm"))]
+        if config.vm_warm_pool_size > 0 {
+            return Err(RuntimeError::Sys(SysError::UnsupportedTier(
+                IsolationTier::MicroVm,
+            )));
+        }
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -190,6 +207,11 @@ impl VersoRuntime {
             None
         };
 
+        #[cfg(target_os = "linux")]
+        let linux_overlayfs = verso_sys::probe_unprivileged_overlayfs_at(&config.scratch_root);
+        #[cfg(target_os = "linux")]
+        let cgroup_v2 = verso_sys::detect_delegated_cgroup_v2();
+
         let worker_bin = config
             .worker_bin
             .or_else(WarmWorkerPool::discover_worker_binary);
@@ -197,8 +219,10 @@ impl VersoRuntime {
         // On macOS with multiplexed NFSv3 active, direct precompiled Seatbelt execution
         // (`sandbox_apply` cached per bucket + unique per-lease path) is BOTH faster (~2-4 ms
         // sustained) AND uses 0 MiB of parked worker RAM AND never reuses any process!
-        // Use the Pristine Disposable WarmWorkerPool on non-macOS or when mux_nfs is disabled.
-        let warm_pool = if config.warm_pool_size > 0 && mux_nfs.is_none() {
+        // On Windows, disable `WarmWorkerPool` so every execution goes directly through
+        // `WindowsJobBackend::exec` (per-exec Win32 AppContainer + `CREATE_SUSPENDED` Job Object).
+        // Use the Pristine Disposable WarmWorkerPool on Linux or when mux_nfs is disabled on macOS.
+        let warm_pool = if config.warm_pool_size > 0 && mux_nfs.is_none() && !cfg!(windows) {
             if let Some(ref bin) = worker_bin {
                 let pool_root = config.scratch_root.join("warm-pool");
                 WarmWorkerPool::start(
@@ -216,6 +240,16 @@ impl VersoRuntime {
             None
         };
 
+        #[cfg(feature = "microvm")]
+        let vm_executor = if config.vm_warm_pool_size > 0 {
+            verso_vm::MicroVmExecutor::with_warm_pool(verso_vm::MicroVmWarmPoolConfig::with_size(
+                config.vm_warm_pool_size,
+            ))
+            .map_err(|e| RuntimeError::Sys(SysError::ConfinementFailed(e.to_string())))?
+        } else {
+            verso_vm::MicroVmExecutor::new()
+        };
+
         let bucket_count = governor.max_concurrent().max(1);
 
         Ok(Arc::new(Self {
@@ -224,9 +258,15 @@ impl VersoRuntime {
             governor,
             backend,
             mux_nfs,
+            #[cfg(target_os = "linux")]
+            linux_overlayfs,
+            #[cfg(target_os = "linux")]
+            cgroup_v2,
             buckets: BucketPool::new(bucket_count),
             worker_bin,
             warm_pool,
+            #[cfg(feature = "microvm")]
+            vm_executor,
             egress_broker,
             next_id: AtomicU64::new(1),
         }))
@@ -252,8 +292,63 @@ impl VersoRuntime {
         self.mux_nfs.is_some()
     }
 
+    /// Whether Linux unprivileged userns OverlayFS zero-repo-walk execution is active.
+    pub fn has_linux_overlayfs(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.linux_overlayfs
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Delegated Linux cgroup v2 info detected for this runtime, if available.
+    #[cfg(target_os = "linux")]
+    pub fn cgroup_v2_info(&self) -> Option<&verso_sys::CgroupV2Info> {
+        self.cgroup_v2.as_ref()
+    }
+
     pub fn warm_pool_size(&self) -> usize {
         self.warm_pool.as_ref().map(|p| p.size()).unwrap_or(0)
+    }
+
+    /// Configured target size of the optional Tier-2 MicroVM warm pool (0 = disabled).
+    pub fn vm_warm_pool_size(&self) -> usize {
+        #[cfg(feature = "microvm")]
+        {
+            self.vm_executor.warm_pool_size()
+        }
+        #[cfg(not(feature = "microvm"))]
+        {
+            0
+        }
+    }
+
+    /// Number of pristine pre-booted Tier-2 MicroVMs currently ready for checkout.
+    pub fn vm_warm_pool_ready(&self) -> usize {
+        #[cfg(feature = "microvm")]
+        {
+            self.vm_executor.warm_pool_ready()
+        }
+        #[cfg(not(feature = "microvm"))]
+        {
+            0
+        }
+    }
+
+    /// Wait up to `timeout` for the Tier-2 MicroVM warm pool to fill, returning ready count.
+    pub fn wait_vm_warm_pool_ready(&self, timeout: std::time::Duration) -> usize {
+        #[cfg(feature = "microvm")]
+        {
+            self.vm_executor.wait_warm_pool_ready(timeout)
+        }
+        #[cfg(not(feature = "microvm"))]
+        {
+            let _ = timeout;
+            0
+        }
     }
 
     /// Return PIDs of parked pristine workers (for whole-host memory measurement).
@@ -262,6 +357,18 @@ impl VersoRuntime {
             .as_ref()
             .map(|p| p.parked_pids())
             .unwrap_or_default()
+    }
+
+    /// Return PIDs of parked pristine Tier-2 MicroVMs (for whole-host memory measurement).
+    pub fn parked_vm_pids(&self) -> Vec<u32> {
+        #[cfg(feature = "microvm")]
+        {
+            self.vm_executor.parked_vm_pids()
+        }
+        #[cfg(not(feature = "microvm"))]
+        {
+            Vec::new()
+        }
     }
 
     pub fn stats(&self) -> RuntimeStats {
@@ -416,8 +523,12 @@ impl VersoRuntime {
 
 impl Drop for VersoRuntime {
     fn drop(&mut self) {
-        // Ensure warm workers and egress broker wake/exit BEFORE removing scratch_root!
+        // Ensure warm workers, parked MicroVMs, and egress broker wake/exit BEFORE removing scratch_root!
         self.warm_pool = None;
+        #[cfg(feature = "microvm")]
+        {
+            self.vm_executor = verso_vm::MicroVmExecutor::new();
+        }
         self.egress_broker.shutdown();
         self.mux_nfs = None;
         let _ = verso_vfs::safe_fs::safe_remove_tree_nofollow(&self.scratch_root);
@@ -648,6 +759,7 @@ impl Sandbox {
                 tmp_dir,
                 policy: self.policy.clone(),
                 stdin,
+                overlay: None,
             })?);
         }
 
@@ -684,6 +796,7 @@ impl Sandbox {
                     tmp_dir,
                     policy: self.policy.clone(),
                     stdin,
+                    overlay: None,
                 },
             )?;
             {
@@ -726,8 +839,65 @@ impl Sandbox {
                 tmp_dir,
                 policy: self.policy.clone(),
                 stdin,
+                overlay: None,
             })?;
             return Ok(out);
+        }
+
+        // Path 3A-Linux: Zero-Repo-Walk Unprivileged Userns OverlayFS Fast-Path (Linux 5.11+!)
+        // Mounts `lowerdir=<host_base>,upperdir=<dirty_upper>,workdir=<work>` privately inside
+        // the child's `CLONE_NEWUSER | CLONE_NEWNS` so only dirty/whiteout overlay entries are
+        // staged & reverse-synced (O(|dirty|) instead of O(|repo|)!), with seamless fallback to
+        // MaterializedWorkspace on `SysError::OverlayMountFailed`.
+        #[cfg(target_os = "linux")]
+        if self.policy.fs_mode == FsBridgeMode::HybridCow && self.runtime.linux_overlayfs {
+            let seq = self.runtime.next_id.fetch_add(1, Ordering::Relaxed);
+            let run_dir = self
+                .runtime
+                .scratch_root
+                .join(format!("{}-ovl-{seq}", self.id));
+            let _run_guard = TempTreeGuard(run_dir.clone());
+            let prepared = {
+                let g = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+                verso_vfs::cow::PreparedOverlayUpper::prepare(
+                    &g,
+                    &self.policy.fs.deny_paths,
+                    &run_dir,
+                )?
+            };
+            if let Some((ovl, lower_dir)) = prepared {
+                let tmp_dir = run_dir.join("tmp");
+                fs::create_dir_all(&tmp_dir)?;
+                let spec = ExecSpec {
+                    program: program.to_string(),
+                    args: args.to_vec(),
+                    cwd: ovl.merged_dir.clone(),
+                    workspace_root: ovl.merged_dir.clone(),
+                    tmp_dir,
+                    policy: self.policy.clone(),
+                    stdin: stdin.clone(),
+                    overlay: Some(verso_sys::OverlayMountSpec {
+                        lower_dir,
+                        upper_dir: ovl.upper_dir.clone(),
+                        work_dir: ovl.work_dir.clone(),
+                        merged_dir: ovl.merged_dir.clone(),
+                    }),
+                };
+                match exec_via_runtime(&self.runtime, spec) {
+                    Ok(out) => {
+                        self.runtime.governor.record_warm_hit();
+                        {
+                            let mut g = self.vfs.write().unwrap_or_else(|e| e.into_inner());
+                            ovl.sync_back_to_vfs(&mut g)?;
+                        }
+                        return Ok(out);
+                    }
+                    Err(RuntimeError::Sys(SysError::OverlayMountFailed(_))) => {
+                        // Graceful fallback to Path 3B / Path 4 MaterializedWorkspace
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         }
 
         // Path 3B: Pristine Disposable Warm Pool (Linux / Windows / non-NFS fallback)
@@ -808,6 +978,7 @@ impl Sandbox {
                 tmp_dir: tmp_dir.clone(),
                 policy: self.policy.clone(),
                 stdin,
+                overlay: None,
             },
         )?;
         {
@@ -825,7 +996,6 @@ impl Sandbox {
         args: &[String],
         stdin: Option<Vec<u8>>,
     ) -> RuntimeResult<ExecOutput> {
-        self.runtime.governor.record_cold_exec();
         let bundle = {
             let g = self.vfs.read().unwrap();
             collect_workspace_bundle(&g)?
@@ -844,10 +1014,17 @@ impl Sandbox {
             policy: self.policy.clone(),
             egress_target,
         };
-        let executor = verso_vm::MicroVmExecutor::new();
-        let (out, delta) = executor
-            .exec_with_workspace(&self.runtime.scratch_root, &bundle, &vm_spec)
+        let outcome = self
+            .runtime
+            .vm_executor
+            .exec_with_workspace_outcome(&self.runtime.scratch_root, &bundle, &vm_spec)
             .map_err(|e| RuntimeError::Sys(SysError::ConfinementFailed(e.to_string())))?;
+        if outcome.warm_hit {
+            self.runtime.governor.record_warm_hit();
+        } else {
+            self.runtime.governor.record_cold_exec();
+        }
+        let (out, delta) = (outcome.output, outcome.delta);
 
         // Transactionally stage EVERY guest delta onto `VirtualFs::fork()` before swapping!
         {
@@ -971,12 +1148,15 @@ fn exec_via_runtime(runtime: &VersoRuntime, spec: ExecSpec) -> RuntimeResult<Exe
             strip_ansi: spec.policy.limits.strip_ansi_output,
             stdin: spec.stdin,
         };
-        return Ok(PristineWorker::run_one_shot_in_dir(
+        return Ok(PristineWorker::run_one_shot_in_dir_with_options(
             bin,
             &spec.workspace_root,
             &spec.tmp_dir,
             &spec.policy,
             &req,
+            spec.overlay.as_ref(),
+            #[cfg(target_os = "linux")]
+            runtime.cgroup_v2.as_ref(),
         )?);
     }
     Ok(runtime.backend.exec(&spec)?)

@@ -14,6 +14,8 @@
 //!    terminates all descendants before diffing, computes an exact SHA-256 + mode diff
 //!    (skipping symlinks/FIFOs), streams `ExecResp + SyncOut`, and halts cleanly.
 
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -273,14 +275,29 @@ fn run_vsock_session(workspace_dir: &Path, tmp_dir: &Path) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     };
-    handle_session(&mut stream, workspace_dir, tmp_dir, || {
+    let res = handle_session(&mut stream, workspace_dir, tmp_dir, || {
         Some(Box::new(|| -> io::Result<Box<dyn ReadWriteStream>> {
             Ok(Box::new(VsockStream::connect(
                 VSOCK_HOST_CID,
                 VSOCK_EGRESS_PORT,
             )?))
         }))
-    })
+    });
+    // Half-close write side and wait up to 500 ms for the host to consume TAG_SYNC_END
+    // and close its socket before invoking RB_POWER_OFF, preventing truncated vsock TX frames.
+    stream.shutdown_write();
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut pfd = libc::pollfd {
+            fd: stream.fd.as_raw_fd(),
+            events: libc::POLLIN | libc::POLLHUP,
+            revents: 0,
+        };
+        unsafe {
+            let _ = libc::poll(&mut pfd, 1, 500);
+        }
+    }
+    res
 }
 
 fn kernel_release_string() -> String {

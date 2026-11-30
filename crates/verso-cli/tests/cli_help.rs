@@ -32,14 +32,30 @@ fn global_and_per_subcommand_help_write_to_stdout_and_exit_zero() {
             &["help", "rpc"],
             &[
                 "verso rpc -",
-                "OPERATIONS (15) & RESULT SHAPES:",
+                "OPERATIONS (17) & RESULT SHAPES:",
+                "--allow-commit",
+                "--vm-warm-pool",
                 "bus_channels",
                 "VERSO_BUS_URL",
             ],
         ),
         (
             &["rpc", "--help"],
-            &["verso rpc -", "--warm-pool", "--max-concurrent", "snapshot"],
+            &[
+                "verso rpc -",
+                "--warm-pool",
+                "--max-concurrent",
+                "--allow-commit",
+                "snapshot",
+            ],
+        ),
+        (
+            &["help", "mcp"],
+            &["verso mcp -", "--allow-commit", "sandbox_create"],
+        ),
+        (
+            &["mcp", "--help"],
+            &["verso mcp -", "--dir", "sandbox_bash"],
         ),
         (
             &["help", "bench"],
@@ -558,6 +574,193 @@ fn short_flags_equals_syntax_duration_suffixes_and_json_output_work() {
         .unwrap();
     assert_eq!(bad_worker.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad_worker.stderr).contains("mutually exclusive"));
+
+    // `verso-worker` rejects partial --overlay-* flags
+    let bad_ovl = Command::new(worker_bin())
+        .args(["--workspace=/tmp", "--tmp=/tmp", "--overlay-lower=/tmp"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_ovl.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_ovl.stderr)
+            .contains("--overlay-lower, --overlay-upper, and --overlay-work")
+    );
+
+    // `verso vm init --version` requires `--download`, and rejects malformed tags
+    let bad_ver = Command::new(verso_bin())
+        .args(["vm", "init", "--version", "v0.1.0"])
+        .output()
+        .unwrap();
+    assert!(!bad_ver.status.success());
+    assert!(String::from_utf8_lossy(&bad_ver.stderr).contains("requires `--download`"));
+
+    let bad_tag = Command::new(verso_bin())
+        .args(["vm", "init", "--download", "--version", "../evil"])
+        .output()
+        .unwrap();
+    assert!(!bad_tag.status.success());
+    assert!(String::from_utf8_lossy(&bad_tag.stderr).contains("invalid release tag"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn rpc_delete_commit_gating_and_mcp_stdio_round_trip() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = std::env::temp_dir().join(format!("verso-cli-rpc-mcp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Default `verso rpc` (without `--allow-commit`) supports `delete` and rejects `commit`!
+    let mut rpc_default = Command::new(verso_bin())
+        .args(["rpc", "-w", "0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = rpc_default.stdin.take().unwrap();
+        writeln!(stdin, r#"{{"id":1,"op":"create"}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"id":2,"op":"write","sandbox_id":"sb-1","path":"a.txt","content":"hi"}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"id":3,"op":"delete","sandbox_id":"sb-1","path":"a.txt"}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"id":4,"op":"commit","sandbox_id":"sb-1","target_dir":"{}"}}"#,
+            tmp.display().to_string().replace('\\', "\\\\")
+        )
+        .unwrap();
+    }
+    let out1 = rpc_default.wait_with_output().unwrap();
+    assert!(out1.status.success());
+    let lines1: Vec<serde_json::Value> = String::from_utf8(out1.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines1.len(), 4);
+    assert_eq!(lines1[2]["ok"], true);
+    assert_eq!(lines1[2]["result"]["deleted"], true);
+    assert_eq!(lines1[3]["ok"], false);
+    assert!(
+        lines1[3]["error"]
+            .as_str()
+            .unwrap()
+            .contains("--allow-commit")
+    );
+
+    // 2. `verso rpc --allow-commit` commits changes cleanly to host target_dir
+    let mut rpc_commit = Command::new(verso_bin())
+        .args(["rpc", "-w", "0", "--allow-commit"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = rpc_commit.stdin.take().unwrap();
+        writeln!(stdin, r#"{{"id":1,"op":"create"}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"id":2,"op":"write","sandbox_id":"sb-1","path":"committed.txt","content":"hello-commit\n"}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"id":3,"op":"commit","sandbox_id":"sb-1","target_dir":"{}"}}"#,
+            tmp.display().to_string().replace('\\', "\\\\")
+        )
+        .unwrap();
+    }
+    let out2 = rpc_commit.wait_with_output().unwrap();
+    assert!(out2.status.success());
+    let lines2: Vec<serde_json::Value> = String::from_utf8(out2.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines2[2]["ok"], true);
+    assert_eq!(lines2[2]["result"]["committed"], 1);
+    assert_eq!(
+        std::fs::read_to_string(tmp.join("committed.txt")).unwrap(),
+        "hello-commit\n"
+    );
+
+    // 3. `verso mcp` stdio JSON-RPC 2.0 round-trip
+    let mut mcp_proc = Command::new(verso_bin())
+        .args(["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = mcp_proc.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-03-26","capabilities":{{}},"clientInfo":{{"name":"test","version":"1"}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"sandbox_create","arguments":{{}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"sandbox_write","arguments":{{"sandbox_id":"sb-1","path":"mcp.txt","content":"from-mcp"}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"sandbox_read","arguments":{{"sandbox_id":"sb-1","path":"mcp.txt"}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"sandbox_destroy","arguments":{{"sandbox_id":"sb-1"}}}}}}"#
+        )
+        .unwrap();
+    }
+    let mcp_out = mcp_proc.wait_with_output().unwrap();
+    assert!(
+        mcp_out.status.success(),
+        "mcp stderr={}",
+        String::from_utf8_lossy(&mcp_out.stderr)
+    );
+    let mcp_lines: Vec<serde_json::Value> = String::from_utf8(mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(mcp_lines.len(), 6);
+    assert_eq!(mcp_lines[0]["id"], 1);
+    assert!(mcp_lines[0]["result"]["serverInfo"]["name"] == "verso");
+    let tools = mcp_lines[1]["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "sandbox_create"));
+    assert!(!tools.iter().any(|t| t["name"] == "sandbox_commit"));
+    assert!(!mcp_lines[4]["result"]["isError"].as_bool().unwrap_or(false));
+    assert!(
+        mcp_lines[4]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("from-mcp")
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

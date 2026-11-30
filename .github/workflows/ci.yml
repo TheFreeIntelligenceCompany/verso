@@ -54,6 +54,9 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
 
       - name: Clippy (default core + microvm + verso-vm)
         env:
@@ -87,20 +90,45 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo check --examples
 
+      - name: Build release binary for SDK integration tests
+        run: cargo build --release
+
+      - name: Test Python SDK live against verso rpc
+        env:
+          VERSO_BIN: ${{ github.workspace }}/target/release/verso
+          PYTHONPATH: ${{ github.workspace }}/sdks/python
+        run: python3 -m unittest discover -s sdks/python/tests -v
+
+      - name: Test Go SDK live against verso rpc
+        working-directory: sdks/go
+        env:
+          VERSO_BIN: ${{ github.workspace }}/target/release/verso
+        run: go test -v -race ./...
+
+      - name: Test TypeScript SDK live against verso rpc (Node)
+        working-directory: sdks/typescript
+        env:
+          VERSO_BIN: ${{ github.workspace }}/target/release/verso
+        run: node --test test/sdk.test.ts
+
   check-windows:
-    name: Windows Check & Core Unit Tests
+    name: Windows Clippy & Core/AppContainer Tests
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check all targets on Windows
+      - name: Clippy all targets on Windows (default + verso-vm)
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo check --all-targets
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy -p verso-vm --all-targets -- -D warnings
 
-      - name: Run cross-platform unit tests on Windows
+      - name: Run unit & AppContainer/Job/VFS tests on Windows
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test -p verso-policy -p verso-net
+        run: cargo test -p verso-policy -p verso-net -p verso-sys -p verso-vfs

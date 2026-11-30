@@ -3,17 +3,19 @@
 `verso rpc` (`crates/verso-runtime/src/rpc.rs`) exposes a newline-delimited JSON (JSONL) control plane over `stdin` / `stdout` so any external orchestrator (TypeScript, Python, Go, Rust, or coding-agent harnesses like Typo) can drive hundreds or thousands of Verso sandboxes over a single pipe.
 
 ```sh
-verso rpc [--warm-pool <N>] [--max-concurrent <N>]
+verso rpc [--warm-pool <N>] [--max-concurrent <N>] [--vm-warm-pool <N>] [--allow-commit]
 ```
+
+*(See also [sdks/README.md](../sdks/README.md) for zero-dependency TypeScript, Python, and Go client SDKs, and `verso mcp --help` for the built-in MCP JSON-RPC 2.0 stdio server.)*
 
 ---
 
 ## 1. Concurrency & Framing Model
 
-- **Framing:** One JSON object per line on `stdin`; one JSON response object per line on `stdout` (flushed immediately). Empty/whitespace lines are ignored.
+- **Framing:** One JSON object per line on `stdin`; one JSON response object per line on `stdout` (flushed immediately). Empty/whitespace lines are ignored. Lines are capped at `80 MiB` (`MAX_RPC_LINE_BYTES`).
 - **Correlation:** Include any JSON value in `"id"` (integer, string, etc.) — Verso echoes it verbatim in the response. Because `bash` and `exec` run concurrently, responses **may arrive out of order**; always match by `"id"`.
 - **Fast vs. Concurrent Dispatch:**
-  - All VFS and lifecycle ops (`stats`, `create`, `fork`, `destroy`, `read`, `write`, `edit`, `ls`, `grep`, `find`, `snapshot`, `restore`, `diff`) execute inline in microseconds on the reader thread.
+  - All VFS and lifecycle ops (`stats`, `create`, `fork`, `destroy`, `read`, `write`, `edit`, `delete`, `ls`, `grep`, `find`, `snapshot`, `restore`, `diff`, `commit`) execute inline in microseconds when the sandbox has no in-flight ops, or offload automatically onto a scoped worker thread when the sandbox is busy (tracked via `AtomicUsize` `inflight_ops` so pipelined fast ops never head-of-line block other sandboxes).
   - `bash` and `exec` spawn onto `std::thread::scope` worker threads immediately so multiple sandboxes can execute commands and coordinate over `$VERSO_BUS_URL` simultaneously without head-of-line blocking.
 - **Admission & Safety Limits:**
   - `MAX_RPC_INFLIGHT_EXECS = 256`: exceeding 256 concurrent in-flight RPC `bash`/`exec` calls immediately returns `{"ok": false, "error": "max inflight RPC executions reached"}`.
@@ -42,7 +44,9 @@ verso rpc [--warm-pool <N>] [--max-concurrent <N>]
 
 ---
 
-## 3. Operations Reference (All 15 Ops)
+## 3. Operations Reference (All 17 Ops)
+
+*(In addition to the core ops below, `delete` removes a file/directory in VFS returning `{"deleted": true}`, and `commit` writes overlay changes to `target_dir` returning `{"committed": <usize>}` **only** when `--allow-commit` is passed to `verso rpc`, enforcing symlink rejection, `..` rejection, deferred-exec blocking, and `deny_paths` checks.)*
 
 ### `stats`
 Return live `RuntimeStats` for the daemon.

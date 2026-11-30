@@ -1,0 +1,385 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as a prerelease"
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: "Build, package, and verify all release artifacts without publishing a GitHub Release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-release-gate:
+    name: Verify Release Tag, Versions & Zero-Bloat Gate
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Resolve and validate release tag against workspace Cargo.toml
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="$INPUT_TAG"
+          fi
+
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "ERROR: Invalid release tag '$TAG' (expected strict vX.Y.Z or vX.Y.Z-pre)" >&2
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          python3 - "$VERSION" <<'PY'
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          expected = sys.argv[1]
+          data = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+
+          ws_ver = data.get("workspace", {}).get("package", {}).get("version")
+          if ws_ver != expected:
+              sys.exit(
+                  f"ERROR: [workspace.package].version ({ws_ver!r}) != release tag version ({expected!r})"
+              )
+
+          deps = data.get("workspace", {}).get("dependencies", {})
+          internal = {k: v for k, v in deps.items() if k.startswith("verso-")}
+          if not internal:
+              sys.exit("ERROR: no internal verso-* entries found in [workspace.dependencies]")
+
+          for name, spec in sorted(internal.items()):
+              if not isinstance(spec, dict) or spec.get("version") != expected:
+                  sys.exit(
+                      f"ERROR: [workspace.dependencies].{name}.version ({spec!r}) != release tag version ({expected!r})"
+                  )
+
+          print(f"Verified workspace.package.version and {len(internal)} internal workspace.dependencies == {expected}")
+          PY
+
+          IS_PRERELEASE="false"
+          if [ "$INPUT_PRERELEASE" = "true" ] || printf '%s' "$TAG" | grep -q '-'; then
+            IS_PRERELEASE="true"
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Verify zero verso-vm leakage in default build
+        run: |
+          set -euo pipefail
+          if cargo tree -p verso-cli | grep -q verso-vm; then
+            echo "ERROR: verso-vm leaked into default verso-cli dependency tree!" >&2
+            exit 1
+          fi
+
+  build-binaries:
+    name: Build Release Binaries (${{ matrix.target }})
+    needs: [verify-release-gate]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+            archive_ext: tar.gz
+            bin_ext: ""
+            cross_aarch64: false
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive_ext: tar.gz
+            bin_ext: ""
+            cross_aarch64: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive_ext: tar.gz
+            bin_ext: ""
+            cross_aarch64: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive_ext: zip
+            bin_ext: ".exe"
+            cross_aarch64: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install aarch64 cross-compilation toolchain
+        if: matrix.cross_aarch64 == true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          {
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc"
+            echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"
+            echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"
+          } >> "$GITHUB_ENV"
+
+      - name: Build default Tier-1 binaries (zero verso-vm)
+        run: cargo build --release --locked --target ${{ matrix.target }} -p verso-cli --bin verso --bin verso-worker
+
+      - name: Package tar.gz release archive
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        env:
+          TAG: ${{ needs.verify-release-gate.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          DIR_NAME="verso-${TAG}-${TARGET}"
+          rm -rf stage out
+          mkdir -p "stage/${DIR_NAME}" out
+          cp "target/${TARGET}/release/verso" "stage/${DIR_NAME}/verso"
+          cp "target/${TARGET}/release/verso-worker" "stage/${DIR_NAME}/verso-worker"
+          chmod 0755 "stage/${DIR_NAME}/verso" "stage/${DIR_NAME}/verso-worker"
+          cp LICENSE README.md "stage/${DIR_NAME}/"
+          tar -C stage -czf "out/${DIR_NAME}.tar.gz" "${DIR_NAME}"
+          tar -tzf "out/${DIR_NAME}.tar.gz"
+
+      - name: Package zip release archive
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.verify-release-gate.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dirName = "verso-$($env:TAG)-$($env:TARGET)"
+          if (Test-Path stage) { Remove-Item -Recurse -Force stage }
+          if (Test-Path out) { Remove-Item -Recurse -Force out }
+          New-Item -ItemType Directory -Force -Path "stage/$dirName" | Out-Null
+          New-Item -ItemType Directory -Force -Path "out" | Out-Null
+          Copy-Item "target/$($env:TARGET)/release/verso.exe" "stage/$dirName/verso.exe"
+          Copy-Item "target/$($env:TARGET)/release/verso-worker.exe" "stage/$dirName/verso-worker.exe"
+          Copy-Item "LICENSE" "stage/$dirName/LICENSE"
+          Copy-Item "README.md" "stage/$dirName/README.md"
+          Compress-Archive -Path "stage/$dirName" -DestinationPath "out/$dirName.zip" -Force
+
+      - name: Upload binary archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+
+  build-vm-assets:
+    name: Build MicroVM Guest Assets (${{ matrix.arch }})
+    needs: [verify-release-gate]
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU for aarch64 Docker build
+        if: matrix.arch == 'aarch64'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Build guest kernel, initramfs & per-arch manifest
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$PWD/vm-out/${ARCH}"
+          VERSO_VM_ARCH="${ARCH}" \
+            VERSO_VM_CACHE_DIR="$PWD/vm-out/${ARCH}" \
+            ./scripts/build-vm-assets.sh
+
+      - name: Package reproducible VM asset tarball
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          if [ "$ARCH" = "aarch64" ]; then
+            KERNEL="Image"
+          else
+            KERNEL="vmlinux"
+          fi
+
+          VM_DIR="$PWD/vm-out/${ARCH}"
+          test -f "${VM_DIR}/${KERNEL}"
+          test -f "${VM_DIR}/initramfs.cpio.gz"
+          test -f "${VM_DIR}/manifest.json"
+
+          rm -rf out
+          mkdir -p out
+          tar -C "${VM_DIR}" \
+            --sort=name \
+            --mtime='UTC 1970-01-01' \
+            --owner=0 \
+            --group=0 \
+            --numeric-owner \
+            -cf - "${KERNEL}" initramfs.cpio.gz manifest.json \
+            | gzip -9n > "out/verso-vm-assets-${ARCH}.tar.gz"
+
+          cp "${VM_DIR}/manifest.json" "out/manifest-${ARCH}.json"
+          tar -tzvf "out/verso-vm-assets-${ARCH}.tar.gz"
+
+      - name: Upload VM asset artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vm-assets-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Synthesize Manifest, Verify SHA256SUMS & Publish
+    needs: [verify-release-gate, build-binaries, build-vm-assets]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble dist/, synthesize unified manifest.json & verify SHA256SUMS.txt
+        env:
+          TAG: ${{ needs.verify-release-gate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          cp artifacts/binary-*/verso-*.tar.gz dist/
+          cp artifacts/binary-*/verso-*.zip dist/
+          cp artifacts/vm-assets-*/verso-vm-assets-*.tar.gz dist/
+
+          python3 - "$TAG" <<'PY'
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          tag = sys.argv[1]
+          dist = Path("dist")
+          artifacts = Path("artifacts")
+
+          assets = {}
+          for arch, kernel in [("aarch64", "Image"), ("x86_64", "vmlinux")]:
+              manifest_path = artifacts / f"vm-assets-{arch}" / f"manifest-{arch}.json"
+              per_arch = json.loads(manifest_path.read_text(encoding="utf-8"))
+              if per_arch.get("arch") != arch:
+                  sys.exit(f"ERROR: manifest-{arch}.json arch mismatch: {per_arch!r}")
+
+              archive_name = f"verso-vm-assets-{arch}.tar.gz"
+              archive_path = dist / archive_name
+              if not archive_path.is_file():
+                  sys.exit(f"ERROR: missing {archive_path}")
+
+              h = hashlib.sha256()
+              with archive_path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+
+              assets[arch] = {
+                  "archive": archive_name,
+                  "archive_sha256": h.hexdigest(),
+                  "kernel": kernel,
+                  "kernel_sha256": per_arch["kernel_sha256"],
+                  "initrd": "initramfs.cpio.gz" if per_arch.get("initrd_sha256") else None,
+                  "initrd_sha256": per_arch.get("initrd_sha256"),
+                  "rootfs": "rootfs.ext4" if per_arch.get("rootfs_sha256") else None,
+                  "rootfs_sha256": per_arch.get("rootfs_sha256"),
+              }
+
+          unified = {
+              "schema_version": 1,
+              "tag": tag,
+              "assets": assets,
+          }
+          (dist / "manifest.json").write_text(
+              json.dumps(unified, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+          (
+            cd dist
+            LC_ALL=C sha256sum \
+              manifest.json \
+              "verso-${TAG}-aarch64-apple-darwin.tar.gz" \
+              "verso-${TAG}-aarch64-unknown-linux-gnu.tar.gz" \
+              "verso-${TAG}-x86_64-pc-windows-msvc.zip" \
+              "verso-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+              verso-vm-assets-aarch64.tar.gz \
+              verso-vm-assets-x86_64.tar.gz > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          cat dist/manifest.json
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload assembled release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ needs.verify-release-gate.outputs.tag }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.verify-release-gate.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.verify-release-gate.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          PRERELEASE_ARGS=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            PRERELEASE_ARGS+=(--prerelease)
+          fi
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" \
+              --generate-notes \
+              "${PRERELEASE_ARGS[@]}"
+          fi

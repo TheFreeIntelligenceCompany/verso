@@ -57,7 +57,11 @@ struct WorkerWatchdog {
 }
 
 impl WorkerWatchdog {
-    fn start(worker_pid: u32, deadline: Duration) -> Self {
+    fn start(
+        worker_pid: u32,
+        deadline: Duration,
+        #[cfg(target_os = "linux")] cgroup: Option<Arc<verso_sys::CgroupV2Guard>>,
+    ) -> Self {
         #[cfg(not(unix))]
         let _ = worker_pid;
         let state = Arc::new((Mutex::new(false), Condvar::new()));
@@ -72,6 +76,10 @@ impl WorkerWatchdog {
                 let now = Instant::now();
                 if now >= end {
                     to_bg.store(true, Ordering::Release);
+                    #[cfg(target_os = "linux")]
+                    if let Some(ref cg) = cgroup {
+                        cg.kill_all();
+                    }
                     #[cfg(unix)]
                     if worker_pid > 0 {
                         unsafe {
@@ -122,6 +130,8 @@ pub struct PristineWorker {
     pub workspace_dir: PathBuf,
     pub tmp_dir: PathBuf,
     pub uses_multiplexed_vfs: bool,
+    #[cfg(target_os = "linux")]
+    cgroup: Option<Arc<verso_sys::CgroupV2Guard>>,
     child: Child,
     reaped: bool,
     stdin: ChildStdin,
@@ -135,6 +145,7 @@ impl PristineWorker {
         pool_root: &Path,
         mux_mount_root: Option<&Path>,
         policy: &SandboxPolicy,
+        #[cfg(target_os = "linux")] cgroup_v2: Option<&verso_sys::CgroupV2Info>,
     ) -> std::io::Result<Self> {
         let slot_name = format!("slot-{slot_id}");
         let root_dir = pool_root.join(&slot_name);
@@ -173,11 +184,27 @@ impl PristineWorker {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
+        #[cfg(target_os = "linux")]
+        let cgroup: Option<Arc<verso_sys::CgroupV2Guard>> = cgroup_v2
+            .and_then(|info| verso_sys::CgroupV2Guard::create(info, policy).ok())
+            .map(Arc::new);
+
         // Note: `verso-worker` calls `setpgid(0, 0)` at startup before emitting
         // `VERSO_WORKER_READY`. Omitting `pre_exec` here lets Rust use `posix_spawn`/`vfork`,
         // avoiding O(parent_RSS) page-table copies when 100k-500k+ sandboxes are live!
         let mut child = cmd.spawn()?;
-        let mut hs_watchdog = WorkerWatchdog::start(child.id(), Duration::from_secs(10));
+        // On Linux with delegated cgroup v2, attach worker PID BEFORE sending policy JSON
+        // so the worker and all its future grandchildren inherit pids.max / memory.max / cgroup.kill!
+        #[cfg(target_os = "linux")]
+        if let Some(ref cg) = cgroup {
+            let _ = cg.attach_pid(child.id());
+        }
+        let mut hs_watchdog = WorkerWatchdog::start(
+            child.id(),
+            Duration::from_secs(10),
+            #[cfg(target_os = "linux")]
+            cgroup.clone(),
+        );
         let handshake = (|| -> std::io::Result<(ChildStdin, BufReader<ChildStdout>)> {
             let mut stdin = child.stdin.take().ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::BrokenPipe, "worker stdin missing")
@@ -203,6 +230,10 @@ impl PristineWorker {
         let (stdin, stdout) = match handshake {
             Ok(pair) => pair,
             Err(e) => {
+                #[cfg(target_os = "linux")]
+                if let Some(ref cg) = cgroup {
+                    cg.kill_all();
+                }
                 #[cfg(unix)]
                 {
                     let pid = child.id() as libc::pid_t;
@@ -227,6 +258,8 @@ impl PristineWorker {
             workspace_dir,
             tmp_dir,
             uses_multiplexed_vfs,
+            #[cfg(target_os = "linux")]
+            cgroup,
             child,
             reaped: false,
             stdin,
@@ -239,6 +272,10 @@ impl PristineWorker {
     pub fn kill_and_reap(&mut self) {
         if self.reaped {
             return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ref cg) = self.cgroup {
+            cg.kill_all();
         }
         #[cfg(unix)]
         {
@@ -259,7 +296,12 @@ impl PristineWorker {
     /// watchdog so a hostile child cannot hang the runtime (e.g. `kill -STOP $PPID`).
     pub fn exec_once(&mut self, req: &WorkerExecRequest) -> std::io::Result<ExecOutput> {
         let host_deadline = Duration::from_millis(req.timeout_ms.saturating_add(3_000));
-        let mut watchdog = WorkerWatchdog::start(self.child.id(), host_deadline);
+        let mut watchdog = WorkerWatchdog::start(
+            self.child.id(),
+            host_deadline,
+            #[cfg(target_os = "linux")]
+            self.cgroup.clone(),
+        );
 
         let io_res = (|| -> std::io::Result<String> {
             let line = serde_json::to_string(req)
@@ -321,6 +363,35 @@ impl PristineWorker {
         policy: &SandboxPolicy,
         req: &WorkerExecRequest,
     ) -> std::io::Result<ExecOutput> {
+        Self::run_one_shot_in_dir_with_options(
+            worker_bin,
+            workspace_dir,
+            tmp_dir,
+            policy,
+            req,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .map_err(|e| match e {
+            verso_sys::SysError::Io(io_err) | verso_sys::SysError::OverlayMountFailed(io_err) => {
+                io_err
+            }
+            other => std::io::Error::other(other.to_string()),
+        })
+    }
+
+    /// Spawn a dedicated one-shot confined `verso-worker` with optional Linux userns
+    /// OverlayFS mount spec and delegated cgroup v2 attachment.
+    pub fn run_one_shot_in_dir_with_options(
+        worker_bin: &Path,
+        workspace_dir: &Path,
+        tmp_dir: &Path,
+        policy: &SandboxPolicy,
+        req: &WorkerExecRequest,
+        overlay: Option<&verso_sys::OverlayMountSpec>,
+        #[cfg(target_os = "linux")] cgroup_v2: Option<&verso_sys::CgroupV2Info>,
+    ) -> verso_sys::SysResult<ExecOutput> {
         let mut sanitized = policy.clone();
         sanitized.env.clear();
         let policy_json = serde_json::to_string(&sanitized)
@@ -332,18 +403,40 @@ impl PristineWorker {
             .arg("--tmp")
             .arg(tmp_dir)
             .arg("--policy-stdin")
-            .arg("--one-shot")
-            .stdin(Stdio::piped())
+            .arg("--one-shot");
+        if let Some(ov) = overlay {
+            cmd.arg("--overlay-lower")
+                .arg(&ov.lower_dir)
+                .arg("--overlay-upper")
+                .arg(&ov.upper_dir)
+                .arg("--overlay-work")
+                .arg(&ov.work_dir);
+        }
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
+        #[cfg(target_os = "linux")]
+        let cgroup: Option<Arc<verso_sys::CgroupV2Guard>> = cgroup_v2
+            .and_then(|info| verso_sys::CgroupV2Guard::create(info, policy).ok())
+            .map(Arc::new);
+
         let mut child = cmd.spawn()?;
         let worker_pid = child.id();
+        #[cfg(target_os = "linux")]
+        if let Some(ref cg) = cgroup {
+            let _ = cg.attach_pid(worker_pid);
+        }
 
         let host_deadline = Duration::from_millis(req.timeout_ms.saturating_add(3_000));
-        let mut watchdog = WorkerWatchdog::start(worker_pid, host_deadline);
+        let mut watchdog = WorkerWatchdog::start(
+            worker_pid,
+            host_deadline,
+            #[cfg(target_os = "linux")]
+            cgroup.clone(),
+        );
 
-        let io_res = (|| -> std::io::Result<String> {
+        let io_res = (|| -> verso_sys::SysResult<String> {
             let mut stdin = child.stdin.take().ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::BrokenPipe, "worker stdin missing")
             })?;
@@ -357,9 +450,15 @@ impl PristineWorker {
             let mut stdout = BufReader::new(stdout_raw);
 
             let ready_line = read_line_capped(&mut stdout, 4096)?;
-            if ready_line.trim() != "VERSO_WORKER_READY" {
-                return Err(std::io::Error::other(format!(
-                    "verso-worker failed confinement handshake: '{ready_line}'"
+            let trimmed_ready = ready_line.trim();
+            if let Some(rest) = trimmed_ready.strip_prefix("VERSO_OVERLAY_MOUNT_FAILED:") {
+                return Err(verso_sys::SysError::OverlayMountFailed(
+                    std::io::Error::other(rest.trim()),
+                ));
+            }
+            if trimmed_ready != "VERSO_WORKER_READY" {
+                return Err(verso_sys::SysError::ConfinementFailed(format!(
+                    "verso-worker failed confinement handshake: '{trimmed_ready}'"
                 )));
             }
 
@@ -375,13 +474,18 @@ impl PristineWorker {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "one-shot worker exited unexpectedly",
-                ));
+                )
+                .into());
             }
             Ok(resp_line)
         })();
 
         // Cancel & join watchdog BEFORE reaping PID (eliminates PID-reuse signal race!)
         let timed_out_host = watchdog.cancel_and_join();
+        #[cfg(target_os = "linux")]
+        if let Some(ref cg) = cgroup {
+            cg.kill_all();
+        }
         #[cfg(unix)]
         if worker_pid > 0 {
             unsafe {
@@ -407,7 +511,7 @@ impl PristineWorker {
         let resp: WorkerExecResponse = serde_json::from_str(&resp_line)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         if let Some(err) = resp.error {
-            return Err(std::io::Error::other(err));
+            return Err(std::io::Error::other(err).into());
         }
         Ok(ExecOutput {
             exit_code: resp.exit_code,
@@ -433,6 +537,8 @@ struct PoolInner {
     pool_root: PathBuf,
     mux_mount_root: Option<PathBuf>,
     policy: SandboxPolicy,
+    #[cfg(target_os = "linux")]
+    cgroup_v2: Option<verso_sys::CgroupV2Info>,
     target_size: usize,
     next_slot_id: AtomicU64,
     ready: Mutex<VecDeque<PristineWorker>>,
@@ -490,11 +596,16 @@ impl WarmWorkerPool {
         let target_size = size.max(1);
         fs::create_dir_all(&pool_root)?;
 
+        #[cfg(target_os = "linux")]
+        let cgroup_v2 = verso_sys::detect_delegated_cgroup_v2();
+
         let inner = Arc::new(PoolInner {
             worker_bin,
             pool_root,
             mux_mount_root,
             policy,
+            #[cfg(target_os = "linux")]
+            cgroup_v2,
             target_size,
             next_slot_id: AtomicU64::new(1),
             ready: Mutex::new(VecDeque::with_capacity(target_size)),
@@ -517,6 +628,8 @@ impl WarmWorkerPool {
                         &inn.pool_root,
                         inn.mux_mount_root.as_deref(),
                         &inn.policy,
+                        #[cfg(target_os = "linux")]
+                        inn.cgroup_v2.as_ref(),
                     )
                 })
             })
@@ -603,6 +716,8 @@ impl WarmWorkerPool {
             &self.inner.pool_root,
             self.inner.mux_mount_root.as_deref(),
             &self.inner.policy,
+            #[cfg(target_os = "linux")]
+            self.inner.cgroup_v2.as_ref(),
         )
     }
 
@@ -646,6 +761,8 @@ fn replenish_loop(inner: Arc<PoolInner>) {
             &inner.pool_root,
             inner.mux_mount_root.as_deref(),
             &inner.policy,
+            #[cfg(target_os = "linux")]
+            inner.cgroup_v2.as_ref(),
         );
         inner.in_flight_spawns.fetch_sub(1, Ordering::AcqRel);
 

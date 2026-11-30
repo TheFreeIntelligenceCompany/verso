@@ -10,7 +10,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 UNAME_S="$(uname -s)"
-UNAME_M="$(uname -m)"
+UNAME_M="${VERSO_VM_ARCH:-$(uname -m)}"
 
 case "$UNAME_M" in
   arm64|aarch64) ARCH="aarch64"; DOCKER_PLATFORM="linux/arm64" ;;
@@ -49,7 +49,7 @@ docker run --rm --platform "$DOCKER_PLATFORM" \
   -e "VERSO_ARCH=$ARCH" \
   rust:1.89-alpine3.21 \
   sh -euxc '
-    apk add --no-cache musl-dev linux-virt cpio gzip zstd xz busybox-static curl ca-certificates findutils
+    apk add --no-cache musl-dev linux-virt cpio gzip zstd xz grep busybox-static curl ca-certificates findutils
 
     # Copy workspace sources into container scratch so host repo stays untouched
     mkdir -p /build/src
@@ -73,10 +73,10 @@ docker run --rm --platform "$DOCKER_PLATFORM" \
         if [ "$MAGIC4" = "zimg" ]; then
           OFF="$(od -An -j8 -N4 -tu4 /boot/vmlinuz-virt | tr -d " \n")"
           SZ="$(od -An -j12 -N4 -tu4 /boot/vmlinuz-virt | tr -d " \n")"
-          COMP="$(dd if=/boot/vmlinuz-virt bs=1 skip=24 count=8 2>/dev/null | tr -d "\0")"
+          COMP="$(tail -c +25 /boot/vmlinuz-virt | head -c 8 | tr -d "\0")"
           case "$COMP" in
-            gzip*) dd if=/boot/vmlinuz-virt bs=1 skip="$OFF" count="$SZ" 2>/dev/null | gzip -dc > /out/Image ;;
-            zstd*) dd if=/boot/vmlinuz-virt bs=1 skip="$OFF" count="$SZ" 2>/dev/null | zstd -dc > /out/Image ;;
+            gzip*) tail -c +"$((OFF + 1))" /boot/vmlinuz-virt | head -c "$SZ" | gzip -dc > /out/Image ;;
+            zstd*) tail -c +"$((OFF + 1))" /boot/vmlinuz-virt | head -c "$SZ" | zstd -dc > /out/Image ;;
             *)     echo "ERROR: unsupported zboot compression type: $COMP" >&2; exit 1 ;;
           esac
         elif od -An -N2 -tx1 /boot/vmlinuz-virt | grep -q "1f 8b"; then
@@ -91,18 +91,18 @@ docker run --rm --platform "$DOCKER_PLATFORM" \
           cp /boot/vmlinuz-virt /out/vmlinux
         else
           EXTRACTED=0
-          for spec in "1f8b08:gzip -dc" "fd377a585a00:xz -dc" "28b52ffd:zstd -dc"; do
+          for spec in "1f8b08:gzip -dc" "fd377a585a00:xz -dc --single-stream" "28b52ffd:zstd -dc"; do
             SIG="${spec%%:*}"
             CMD="${spec#*:}"
-            for pos in $(od -An -tx1 -v /boot/vmlinuz-virt | tr -d " \n" | grep -bo "$SIG" | cut -d: -f1); do
+            for pos in $(od -An -tx1 -v /boot/vmlinuz-virt | tr -d " \n" | { grep -bo "$SIG" || true; } | cut -d: -f1); do
               if [ $((pos % 2)) -eq 0 ]; then
                 BYTE_OFF=$((pos / 2))
-                if dd if=/boot/vmlinuz-virt bs=1 skip="$BYTE_OFF" 2>/dev/null | $CMD > /tmp/vmlinux.cand 2>/dev/null; then
-                  if [ "$(od -An -N4 -tx1 /tmp/vmlinux.cand 2>/dev/null | tr -d " \n")" = "7f454c46" ]; then
-                    mv /tmp/vmlinux.cand /out/vmlinux
-                    EXTRACTED=1
-                    break 2
-                  fi
+                rm -f /tmp/vmlinux.cand
+                tail -c +"$((BYTE_OFF + 1))" /boot/vmlinuz-virt | $CMD > /tmp/vmlinux.cand 2>/dev/null || true
+                if [ -s /tmp/vmlinux.cand ] && [ "$(od -An -N4 -tx1 /tmp/vmlinux.cand 2>/dev/null | tr -d " \n")" = "7f454c46" ]; then
+                  mv /tmp/vmlinux.cand /out/vmlinux
+                  EXTRACTED=1
+                  break 2
                 fi
               fi
             done

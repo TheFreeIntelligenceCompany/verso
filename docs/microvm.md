@@ -57,7 +57,13 @@ flowchart LR
 | Host OS | Hypervisor Backend | Implementation | Process / Orphan Safety |
 |---|---|---|---|
 | **macOS (`aarch64` / `x86_64`)** | **Apple `Virtualization.framework`** | `crates/verso-vm/helpers/verso-vm-macos.swift` + `crates/verso-vm/src/macos_vf.rs` | Separate ad-hoc signed `verso-vm-macos` helper (`com.apple.security.virtualization`), zero NIC, dedicated relay threads with graceful `guestDidStop` drain, STDIN parent-liveness pipe watcher (if parent `verso` is `SIGKILL`ed, helper immediately stops the VM and exits — zero orphans), atomic CSPRNG `/tmp/vvm-<16hex>/` Unix socket dir (`0700`, stays well under macOS `SUN_LEN = 104`), independent Condvar host watchdog (`timeout + 15s` grace, joined before PID reap). |
-| **Linux (`x86_64` / `aarch64`, `/dev/kvm`)** | **Firecracker** | Pure-Rust controller in `crates/verso-vm/src/linux_fc.rs` (zero external HTTP/async crates) | Drives Firecracker's Unix API socket (`PUT /machine-config`, `/boot-source`, `/drives/rootfs`, `/vsock`, `/actions`, zero `/network-interfaces`) with Firecracker's default seccomp, `setpgid` + `PR_SET_PDEATHSIG(SIGKILL)`, atomic CSPRNG `/tmp/vfc-<16hex>/` dir (`0700`), and Condvar watchdog; fails closed if `VERSO_FIRECRACKER_JAILER` is set until jailer wrapping is implemented; listens on `<uds>_5000` (control) and optional `<uds>_5001` (egress). |
+| **Linux (`x86_64` / `aarch64`, `/dev/kvm`)** | **Firecracker + `jailer`** | Pure-Rust controller in `crates/verso-vm/src/linux_fc.rs` (zero external HTTP/async crates) | Drives Firecracker's Unix API socket (`PUT /machine-config`, `/boot-source`, `/drives/rootfs`, `/vsock`, `/actions`, zero `/network-interfaces`) with Firecracker's default seccomp, `setpgid` + `PR_SET_PDEATHSIG(SIGKILL)`, atomic CSPRNG `/tmp/vfc-<16hex>/` dir (`0700`), and Condvar watchdog. Supports full Firecracker **`jailer`** chroot wrapping via `VERSO_FIRECRACKER_JAILER` (plus `VERSO_FIRECRACKER_JAILER_UID`, `_GID`, `_CHROOT_BASE`, `_NEW_PID_NS`), isolated chroot asset staging, UID-verified PID-file tracking, and symlink-safe chroot teardown. Listens on `<uds>_5000` (control) and optional `<uds>_5001` (egress). |
+
+### Pristine Disposable MicroVM Warm Pool (`MicroVmWarmPool`)
+
+Enable pre-booted, strictly air-gapped, single-use microVMs with `verso rpc --vm-warm-pool <N>`, `verso mcp --vm-warm-pool <N>`, `VERSO_VM_WARM_POOL=<N>` (`0..=16`), or `RuntimeConfig::vm_warm_pool_size`:
+- **Zero state reuse enforced at compile time:** `WarmMicroVm::exec_once(self, ...)` consumes the VM by value and tears it down immediately after one command while background replenishers pre-boot fresh replacements.
+- **Measured Apple Silicon speedup (`warm_pool_live`):** `5.7 ms p50` warm checkout vs `2,322 ms p50` cold boot (**408x faster**), with seamless cold-boot fallback for requests needing egress relays or higher RAM.
 
 ---
 

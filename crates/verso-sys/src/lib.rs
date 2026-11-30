@@ -11,6 +11,13 @@ pub mod linux;
 #[cfg(windows)]
 pub mod windows;
 
+#[cfg(target_os = "linux")]
+pub use linux::{
+    CgroupV2Guard, CgroupV2Info, confine_current_process_with_overlay, detect_delegated_cgroup_v2,
+    detect_delegated_cgroup_v2_in, parse_proc_cgroup_v2, probe_unprivileged_overlayfs,
+    probe_unprivileged_overlayfs_at,
+};
+
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,6 +28,8 @@ use verso_policy::{IsolationTier, SandboxPolicy};
 pub enum SysError {
     #[error("kernel confinement failed: {0}")]
     ConfinementFailed(String),
+    #[error("overlayfs mount failed (eligible for CoW fallback): {0}")]
+    OverlayMountFailed(std::io::Error),
     #[error("isolation tier {0:?} is not yet configured on this host")]
     UnsupportedTier(IsolationTier),
     #[error("io error: {0}")]
@@ -28,6 +37,15 @@ pub enum SysError {
 }
 
 pub type SysResult<T> = Result<T, SysError>;
+
+/// Private unprivileged userns OverlayFS mount specification (Linux Pillar 3.2).
+#[derive(Debug, Clone)]
+pub struct OverlayMountSpec {
+    pub lower_dir: PathBuf,
+    pub upper_dir: PathBuf,
+    pub work_dir: PathBuf,
+    pub merged_dir: PathBuf,
+}
 
 /// Specification for executing a single command inside an isolated sandbox.
 #[derive(Debug, Clone)]
@@ -39,6 +57,7 @@ pub struct ExecSpec {
     pub tmp_dir: PathBuf,
     pub policy: SandboxPolicy,
     pub stdin: Option<Vec<u8>>,
+    pub overlay: Option<OverlayMountSpec>,
 }
 
 /// Structured output of a sandboxed execution.
@@ -117,7 +136,7 @@ pub fn confine_current_process(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::time::Duration;
@@ -147,6 +166,7 @@ mod tests {
                 tmp_dir: tmp.clone(),
                 policy: policy.clone(),
                 stdin: None,
+                overlay: None,
             })
             .unwrap();
         assert!(ok.success(), "stderr={}", ok.stderr_str());
@@ -164,6 +184,7 @@ mod tests {
                 tmp_dir: tmp.clone(),
                 policy: policy.clone(),
                 stdin: None,
+                overlay: None,
             })
             .unwrap();
         assert!(
@@ -185,6 +206,7 @@ mod tests {
                         tmp_dir: tmp.clone(),
                         policy: policy.clone(),
                         stdin: None,
+                        overlay: None,
                     })
                     .unwrap();
                 assert!(
@@ -209,6 +231,7 @@ mod tests {
                 tmp_dir: tmp.clone(),
                 policy,
                 stdin: None,
+                overlay: None,
             })
             .unwrap();
         assert!(

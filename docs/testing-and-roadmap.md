@@ -73,33 +73,28 @@ TYPO_BIN=/path/to/typo cargo test -p verso-runtime --test redteam integration_10
 
 | Capability | macOS (`arm64`) | Linux ≥ 6.12 (`x86_64`/`aarch64`) | Linux 5.13–6.11 | Windows |
 |---|---|---|---|---|
-| **In-Process CoW VFS (`PersistentMap` + `BlobStore` + GC)** | Production-ready | Production-ready | Production-ready | Ready |
-| **Filesystem Isolation** | Seatbelt default-deny + explicit `deny_paths` (tested) | Landlock ABI v5/v6 default-deny (tested on 6.18) | Landlock ABI v1–v4 default-deny (tested on 6.8) | **Partial:** Job Object only (no AppContainer FS ACLs yet) |
-| **Network Air-Gap & Egress Broker** | Seatbelt default-deny + TCP `EgressBroker` + TLS 1.3 gateway | `CLONE_NEWNET` + `0600` `egress.sock` bridge + TLS 1.3 gateway | `CLONE_NEWNET` + `egress.sock` + ABI v4 TCP fallback | `EgressBroker` works; no kernel firewall confinement yet |
-| **Private `127.0.0.1` Servers Inside Sandbox** | Shared host loopback when loopback enabled | **Fully private** per-sandbox `lo` inside `CLONE_NEWNET` | **Fully private** per-sandbox `lo` inside `CLONE_NEWNET` | Shared host loopback |
-| **Cross-Sandbox Signal & IPC Isolation** | Seatbelt `(deny signal (target others))` + minimal `mach-lookup` | Landlock ABI v6 `SCOPE_SIGNAL` + `SCOPE_ABSTRACT_UNIX_SOCKET` + `CLONE_NEWIPC` | `CLONE_NEWIPC` only (no Landlock v6 signal scope) | Job Object boundary |
+| **In-Process CoW VFS (`PersistentMap` + `BlobStore` + GC)** | Production-ready | Production-ready | Production-ready | Ready (NTFS junction-safe `safe_fs`) |
+| **Filesystem Isolation** | Seatbelt default-deny + explicit `deny_paths` (tested) | Landlock ABI v5/v6 default-deny (tested on 6.18) | Landlock ABI v1–v4 default-deny (tested on 6.8) | **Win32 AppContainer** per-exec SID + least-privilege Modify DACLs (no `WRITE_DAC`/`WRITE_OWNER`) |
+| **Network Air-Gap & Egress Broker** | Seatbelt default-deny + TCP `EgressBroker` + TLS 1.3 gateway | `CLONE_NEWNET` + `0600` `egress.sock` bridge + TLS 1.3 gateway | `CLONE_NEWNET` + `egress.sock` + ABI v4 TCP fallback | AppContainer default air-gap + direct-net opt-in; loopback/proxy allowlist fails closed (see `SECURITY.md`) |
+| **Private `127.0.0.1` Servers Inside Sandbox** | Shared host loopback when loopback enabled | **Fully private** per-sandbox `lo` inside `CLONE_NEWNET` | **Fully private** per-sandbox `lo` inside `CLONE_NEWNET` | Blocked under AppContainer |
+| **Cross-Sandbox Signal & IPC Isolation** | Seatbelt `(deny signal (target others))` + minimal `mach-lookup` | Landlock ABI v6 `SCOPE_SIGNAL` + `SCOPE_ABSTRACT_UNIX_SOCKET` + `CLONE_NEWIPC` | `CLONE_NEWIPC` only (no Landlock v6 signal scope) | AppContainer + Job Object boundary |
 | **Syscall Filtering** | Seatbelt MAC | Seccomp-BPF (`AUDIT_ARCH`, x32 block, 35 blocked syscalls) | Seccomp-BPF (same) | N/A |
-| **Zero-Repo-Walk Virtual Mount** | Single-mount loopback NFSv3 (0 kext/root, tested) | Not supported (`Unsupported`); uses selective CoW (`FICLONE`/copy) | Same | Not supported; uses `MaterializedWorkspace` |
-| **Memory & PID Limits** | `RLIMIT_CPU`, `RLIMIT_NOFILE`, E-core QoS, `IOPOL_THROTTLE` (no memory/PID rlimit) | `RLIMIT_DATA`, `RLIMIT_CPU`, `RLIMIT_NOFILE`, `setpriority(10)` (**no per-sandbox cgroup v2 `pids.max` yet**) | Same | `JOB_OBJECT_LIMIT_JOB_MEMORY` + `ACTIVE_PROCESS` + `KILL_ON_CLOSE` |
-| **Concurrent JSONL RPC (`verso rpc`)** | Verified | Verified (500-cycle leak audit: 0 FD leak) | Verified | Compiles cleanly |
-| **Inter-Sandbox Message Bus (`$VERSO_BUS_URL`)** | Verified | Verified (including live-LLM multi-agent handoff) | Verified | Works over TCP broker |
-| **Tier 2 (`MicroVm`, `--features microvm`)** | **Live-verified** (Apple `Virtualization.framework` helper + Linux 6.12 guest + `vsock:5000`/`5001` + `redteam_17`) | **Implemented** (pure-Rust Firecracker controller + unit tests; live `/dev/kvm` CI run pending) | **Implemented** (requires `/dev/kvm` + `firecracker`) | Not supported (returns `UnsupportedTier`) |
+| **Zero-Repo-Walk Virtual Filesystem** | Single-mount loopback NFSv3 (0 kext/root, tested) | **Unprivileged userns OverlayFS** (`CLONE_NEWUSER\|CLONE_NEWNS`, auto-fallback to CoW) | Same (kernel ≥ 5.11) | Selective `MaterializedWorkspace` |
+| **Memory & PID Limits** | `RLIMIT_CPU`, `RLIMIT_NOFILE`, E-core QoS, `IOPOL_THROTTLE` (no memory/PID rlimit) | **Delegated cgroup v2** (`pids.max`, `memory.max`, `cgroup.kill`) when delegated, + `RLIMIT_DATA`/`CPU`/`NOFILE` | Same | Race-free `CREATE_SUSPENDED` Job (`JOB_MEMORY` + `ACTIVE_PROCESS` + `KILL_ON_CLOSE`) |
+| **Concurrent JSONL RPC (`verso rpc`) & MCP (`verso mcp`)** | Verified (+ TS/Python/Go SDKs) | Verified (+ TS/Python/Go SDKs) | Verified | Compiles cleanly |
+| **Inter-Sandbox Message Bus (`$VERSO_BUS_URL`)** | Verified | Verified (including live-LLM multi-agent handoff) | Verified | Requires Job-only fallback (`VERSO_WINDOWS_ALLOW_JOB_ONLY=1`) |
+| **Tier 2 (`MicroVm`, `--features microvm`)** | **Live-verified** (Apple `Virtualization.framework` + `MicroVmWarmPool` at **5.7 ms p50** + `redteam_17`) | **Implemented** (pure-Rust Firecracker + `jailer` + `MicroVmWarmPool` + mock tests; live `/dev/kvm` CI run pending) | **Implemented** (requires `/dev/kvm` + `firecracker`) | Not supported (returns `UnsupportedTier`) |
 | **Tier 3 (`Wasm`)** | **Not yet implemented** (enum stub returns `UnsupportedTier`) | **Not yet implemented** | **Not yet implemented** | **Not yet implemented** |
 
 ---
 
-## 4. Concrete Engineering Roadmap (Best Next Things to Work On)
+## 4. Concrete Engineering Roadmap (Next Priorities)
 
-1. **Linux Delegated cgroup v2 (`pids.max`, `memory.max`, `cgroup.kill`):**
-   - Today Linux skips per-UID `RLIMIT_NPROC` to avoid starving sibling sandboxes under the same UID. Adding optional delegated cgroup v2 support gives true hard per-sandbox fork-bomb (`pids.max`) and RSS (`memory.max`) caps plus atomic `cgroup.kill`.
-2. **Linux Zero-Repo-Walk Virtual Filesystem (unprivileged FUSE / `overlayfs` inside `CLONE_NEWUSER|CLONE_NEWNS`):**
-   - macOS has zero-repo-walk multiplexed NFSv3; on Linux, `HybridCow` currently materializes files via `FICLONE` / recursive copy in `MaterializedWorkspace`. Adding unprivileged Linux userns OverlayFS (read-only lower repo + per-lease upperdir) would bring Linux `HybridCow` exec on 100k-file repos down to O(1) zero-walk parity with macOS.
-3. **Windows AppContainer + Workspace ACLs + `CREATE_SUSPENDED` Job Assignment:**
-   - Upgrade `crates/verso-sys/src/windows.rs` to create processes suspended (`CREATE_SUSPENDED`), assign the Job Object before `ResumeThread`, and confine filesystem/network via LPAC AppContainer SIDs.
-4. **RPC & Ergonomics:**
-   - Add optional `commit` and `delete` ops to `verso rpc` (gated behind an explicit `--allow-commit` flag on `verso rpc`).
-   - Add automated macOS `x86_64` and Linux `/dev/kvm` Firecracker self-hosted CI runners alongside the GitHub Actions CI matrix (`.github/workflows/ci.yml`).
-5. **Tier 2 `MicroVm` Polish & Tier 3 `Wasm`:**
-   - Run live end-to-end `/dev/kvm` Firecracker CI verification on Linux (matching Apple `Virtualization.framework` live E2E coverage on macOS), add optional warm microVM snapshot pooling to cut per-exec cold boot below ~100 ms, and optionally wire `IsolationTier::Wasm` (Wasmtime) behind a separate feature flag.
-6. **External Harness Integration (`typo` / Claude Code / Codex):**
-   - Wire a lightweight adapter in `typo` (kept 100% outside this repo) that spawns `verso rpc` for isolated tool execution and subagent swarms over `$VERSO_BUS_URL`.
+1. **Live `/dev/kvm` Firecracker CI Runner & macOS `x86_64` Verification:**
+   - Add a KVM-enabled self-hosted Linux runner to exercise live Firecracker + `jailer` + `MicroVmWarmPool` end-to-end alongside Apple Silicon `Virtualization.framework`.
+2. **Windows AppContainer Loopback / WFP Egress Broker:**
+   - Enable allowlisted `EgressBroker` / `$VERSO_HTTPS_GATEWAY` / `$VERSO_BUS_URL` inside Windows AppContainer without weakening air-gap guarantees.
+3. **Independent Third-Party Human Security Audit & crates.io Publication:**
+   - Publish `verso-*` crates to crates.io (`cargo binstall verso-cli` metadata is already wired) and schedule a formal external audit prior to `v1.0.0`.
+4. **Optional Tier 3 (`IsolationTier::Wasm`):**
+   - Wire Wasmtime behind a separate zero-bloat `--features wasm` crate for ultra-lightweight WASI workloads.

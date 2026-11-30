@@ -4,6 +4,17 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["virtualization", "os"]
+include = [
+    "Cargo.toml",
+    "src/**",
+    "helpers/verso-vm-macos.swift",
+    "helpers/verso-vm-macos.entitlements",
+]
 description = "Optional Tier-2 hardware-virtualized MicroVM backend for Verso (Apple Virtualization.framework on macOS + Firecracker on Linux)"
 
 [[bin]]
