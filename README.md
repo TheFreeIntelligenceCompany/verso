@@ -4,9 +4,9 @@
 
 **Run hundreds of AI agents on one machine, safely.**
 
-Verso gives every agent its own copy of your project. Agents can run any command, but they can't touch your real files or see your API keys. You look at what each one changed and keep only what you want. No Docker, no root.
+Verso gives every agent its own copy of your project. Agents can run commands freely, but by default their changes stay in the copy until you commit them, and keys you pass with `--secret` stay on your machine. You look at what each one changed and keep only what you want. No Docker, no root.
 
-[Website](https://thefreeintelligencecompany.github.io/verso/) · [Download v0.1.0](https://github.com/TheFreeIntelligenceCompany/verso/releases) · [Docs](docs/) · [Security](SECURITY.md)
+[Website](https://thefreeintelligencecompany.github.io/verso/) · [Releases](https://github.com/TheFreeIntelligenceCompany/verso/releases) · [Docs](docs/) · [Security](SECURITY.md)
 
 [![CI](https://github.com/TheFreeIntelligenceCompany/verso/actions/workflows/ci.yml/badge.svg)](https://github.com/TheFreeIntelligenceCompany/verso/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -14,9 +14,9 @@ Verso gives every agent its own copy of your project. Agents can run any command
 
 ### What it lets you do
 
-- **Let an agent run anything.** Each agent works on a copy-on-write layer over your project. It can install, build, test, and delete freely. Nothing reaches your real files until you commit the diff, and only if the command succeeded.
-- **Run many agents at once.** A new sandbox uses about 2.5 KB of memory and starts in microseconds. Start 50 agents on the same task, compare their diffs, and keep the best one.
-- **Use your sandbox provider better.** Instead of renting one cloud sandbox per agent, rent one and run Verso inside it. We ran 300 agents at the same time on a single 4-core, 8 GB machine; all 300 passed their tests and committed.
+- **Let an agent work freely on a copy.** Each agent works on a copy-on-write layer over your project. It can install, build, test, and delete inside that layer. With `verso run`, nothing reaches your folder unless you pass `--commit`, and then only if the command exited `0`.
+- **Run many agents at once.** An idle sandbox uses about 2.5 KB of memory, and forking one doesn't walk your project (1,000 forks of a 100,000-file repo took about 2 ms on an M1 Pro). A running agent uses real memory: about 25 MB each in our 300-agent test. Start 50 agents on the same task, compare their diffs, and keep the best one.
+- **Use your sandbox provider better.** Instead of renting one cloud sandbox per agent, rent one and run Verso inside it. We ran 300 agents at the same time on a single 4 vCPU, 8 GiB Instabox machine; all 300 passed their tests and committed. Other providers (E2B, Daytona, Modal, Vercel) are untested so far.
 
 *In bookbinding, the **verso** is the reverse side of a printed leaf — the safe, isolated page where edits happen before they ever touch your real repository.*
 
@@ -243,11 +243,11 @@ Traditional containers and VMs pay RAM, boot latency, and kernel overhead **per 
 
 ## Verified Performance & Scale
 
-<p><img src="site/img/compare-density.png" alt="Agents that fit in 8 GB: Verso 300 measured; E2B 16, Daytona 8 and Vercel Sandbox 2 at default sizes" width="100%"></p>
-<p><img src="site/img/compare-cost.png" alt="Cost of 300 agents per hour at E2B and Daytona list prices: $32.67 and $19.98 with one sandbox per agent, $0.33 with one sandbox running Verso" width="100%"></p>
-<p><img src="site/img/compare-startup.png" alt="Time to a new sandbox on a log scale: Verso 1.64 µs and 7.67 ms to first command; Daytona under 90 ms; Firecracker boot up to 125 ms; Docker and gVisor about 1.2 s" width="100%"></p>
+<p><img src="site/img/compare-density.png" alt="Agents that fit in 8 GiB: Verso 300 measured; E2B 16, Daytona 8 and Vercel Sandbox 2 computed from sandbox sizes" width="100%"></p>
+<p><img src="site/img/compare-cost.png" alt="Cost of 300 agents per hour at E2B and Daytona list prices: $32.67 and $19.98 with one sandbox per agent, $0.33 projected for one sandbox running Verso (untested on those providers)" width="100%"></p>
+<p><img src="site/img/compare-startup.png" alt="Time to a new sandbox on a log scale: Verso 1.64 µs and 7.67 ms to first command; Daytona under 90 ms; Firecracker boot up to 125 ms; Docker and gVisor about 1.2 s; the operations differ" width="100%"></p>
 
-Each chart prints its sources and assumptions. Comparison figures for other providers come from their published docs and pricing pages (accessed 2026-11-30); running Verso inside E2B or Daytona has not been tested yet.
+Each chart prints its sources and assumptions. Comparison figures for other providers come from their published docs and pricing pages (accessed 2026-11-30). The $0.33 figure prices one 4 vCPU / 8 GiB sandbox at E2B and Daytona list rates; running Verso inside E2B or Daytona has not been tested yet. The startup chart compares different operations (a Verso fork or confined command versus a full container or VM start), so read it as orders of magnitude.
 
 Verso reports **four distinct empirical axes** so parked sandbox state is never conflated with running OS processes (see [EVIDENCE.md](EVIDENCE.md) and [BENCHMARKS.md](BENCHMARKS.md) for raw outputs and reproduction commands):
 

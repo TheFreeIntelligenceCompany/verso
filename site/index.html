@@ -88,22 +88,28 @@
   </div>
 
   <h1>Run hundreds of AI agents<br>on one machine. <em>Safely.</em></h1>
-  <p class="lede">Verso gives every agent its own copy of your project. Agents can run any command, but they can't touch your real files or see your API keys. You look at what each one changed and keep only what you want. No Docker, no root, one download.</p>
+  <p class="lede">Verso gives every agent its own copy of your project. Agents can run commands freely, but by default their changes stay in the copy until you commit them, and keys you pass with <code>--secret</code> stay on your machine. You look at what each one changed and keep only what you want. No Docker, no root.</p>
 
-<pre><span class="c"># the agent edits a copy; you see the diff; your folder is untouched</span>
-verso run -d . -D -- sh -c 'echo "hello from verso" > test.txt'
+<pre><span class="c"># install (macOS and Linux; or: brew install TheFreeIntelligenceCompany/tap/verso)</span>
+curl -fsSL https://raw.githubusercontent.com/TheFreeIntelligenceCompany/verso/main/scripts/install.sh | sh
 
-<span class="c"># keep the change only if the command succeeded</span>
+<span class="c"># try it in a scratch folder</span>
+mkdir -p /tmp/verso-demo && cd /tmp/verso-demo && echo v1 > app.txt
+
+<span class="c"># run 1: the command edits a copy; Verso prints the diff; app.txt still says v1</span>
+verso run -d . -D -- sh -c 'echo v2 > app.txt'
+
+<span class="c"># run 2: same command with --commit; the change is applied because it exited 0</span>
 verso run -d . -D -c -- sh -c 'echo v2 > app.txt'</pre>
-  <p class="lede" style="font-size:12px;color:var(--graphite)">macOS (Apple Silicon), Linux and Windows. <a href="https://github.com/TheFreeIntelligenceCompany/verso/releases">Download v0.1.0</a> or build with <code>cargo build --release</code>. MIT licensed.</p>
+  <p class="lede" style="font-size:12px;color:var(--graphite)">macOS on Apple Silicon and Linux 5.13+ are the main platforms. Windows has filesystem confinement, but domain allowlists and <code>--secret</code> are not available there yet. Windows install and other options: <a href="https://github.com/TheFreeIntelligenceCompany/verso/blob/main/docs/distribution.md">distribution guide</a> · <a href="https://github.com/TheFreeIntelligenceCompany/verso/releases">releases</a>. MIT licensed.</p>
 
   <section>
     <div class="label">01 · what it lets you do</div>
-    <h2>Give agents room to work, <em>without the risk.</em></h2>
+    <h2>Give agents room to work, <em>on a copy.</em></h2>
     <div class="three">
-      <div><div class="n">01</div><h3>Let an agent run anything</h3><p>Each agent works on a copy-on-write layer over your project. It can install, build, test and delete freely. Nothing reaches your real files until you commit the diff.</p></div>
-      <div><div class="n">02</div><h3>Run many agents at once</h3><p>A new sandbox costs about 2.5 KB of memory and starts in microseconds. Start 50 agents on the same task, compare their diffs, and keep the best one.</p></div>
-      <div><div class="n">03</div><h3>Use your sandbox provider better</h3><p>Instead of renting one cloud sandbox per agent, rent one and run Verso inside it. We ran 300 agents at once on a single 4-core, 8 GB machine.</p></div>
+      <div><div class="n">01</div><h3>Let an agent work freely</h3><p>Each agent works on a copy-on-write layer over your project. It can install, build, test and delete inside that layer. With <code>verso run</code>, nothing reaches your folder unless you pass <code>--commit</code>.</p></div>
+      <div><div class="n">02</div><h3>Run many agents at once</h3><p>An idle sandbox costs about 2.5 KB of memory; a running agent about 25 MB. Forking never walks your project. Start 50 agents on the same task, compare their diffs, and keep the best one.</p></div>
+      <div><div class="n">03</div><h3>Use your sandbox provider better</h3><p>Instead of renting one cloud sandbox per agent, rent one and run Verso inside it. We ran 300 agents at once on one 4 vCPU, 8 GiB Instabox machine. Other providers are untested so far.</p></div>
     </div>
   </section>
 
@@ -112,20 +118,20 @@ verso run -d . -D -c -- sh -c 'echo v2 > app.txt'</pre>
     <h2>Sandboxes are values, <em>not machines.</em></h2>
     <table class="math">
       <tr><td>S′ <span class="op">=</span> fork(S)</td><td>A new sandbox is a copy of an existing one. Unchanged files are shared, so the copy is almost free.</td></tr>
-      <tr><td>cost(fork) <span class="op">=</span> O(1)</td><td>Copying takes the same ~2 µs whether your project has ten files or a hundred thousand.</td></tr>
+      <tr><td>cost(fork) <span class="op">=</span> O(1)</td><td>A fork never walks your files. 1,000 forks of a 100,000-file repo took about 2 ms on an M1 Pro; one fork took 1.64 µs on an M4 Max.</td></tr>
       <tr><td>Δ <span class="op">=</span> S′ − S</td><td>What the agent changed is the difference between its copy and the original. Verso shows it to you.</td></tr>
-      <tr><td>commit(Δ) <span class="op">⇔</span> exit = 0</td><td>Changes reach your folder only if the command succeeded, and never into <code>.git/hooks</code> or shell startup files.</td></tr>
-      <tr><td>key <span class="op">∉</span> S</td><td>Real API keys stay on your machine. The agent gets a placeholder; Verso adds the real key on the host side, only for the host and path you allow.</td></tr>
+      <tr><td>commit(Δ) <span class="op">⇔</span> exit = 0</td><td>With <code>verso run --commit</code>, changes reach your folder only if the command exited 0. By default, writes to <code>.git/hooks</code>, <code>.git/config</code> and common shell startup files are blocked.</td></tr>
+      <tr><td>key <span class="op">∉</span> S</td><td>Keys passed with <code>--secret</code> stay on your machine. The agent gets a placeholder and sends requests through <code>$VERSO_HTTPS_GATEWAY</code>; Verso adds the real key on the host side, only for the host and path you allow. Keys sitting in project files such as <code>.env</code> are still readable.</td></tr>
     </table>
-    <p class="lede" style="margin-top:32px">When an agent runs a command, Verso starts a fresh process locked down by the operating system: Seatbelt on macOS, Landlock and seccomp on Linux, AppContainer on Windows. The network is off unless you allow specific domains. For code you think is hostile, an optional mode runs each sandbox in its own small virtual machine.</p>
+    <p class="lede" style="margin-top:32px">When an agent runs a command, Verso starts a fresh process locked down by the operating system: Seatbelt on macOS, Landlock and seccomp on Linux, AppContainer on Windows. The network is off unless you allow specific domains. For code you think is hostile, an optional microVM mode runs each command in its own small virtual machine (verified on Apple Silicon; Linux Firecracker support is unit-tested, with live <code>/dev/kvm</code> testing pending).</p>
   </section>
 
   <section>
     <div class="label">03 · numbers</div>
     <h2>Measured, <em>with sources.</em></h2>
-    <figure class="fig"><img src="img/compare-density.png" alt="Agents that fit in 8 GB: Verso 300 measured, E2B 16, Daytona 8, Vercel Sandbox 2 at default sizes"></figure>
-    <figure class="fig"><img src="img/compare-cost.png" alt="Cost of 300 agents per hour at E2B and Daytona list prices: $32.67 and $19.98 with one sandbox per agent, $0.33 with one sandbox running Verso"></figure>
-    <figure class="fig"><img src="img/compare-startup.png" alt="Time to a new sandbox on a log scale: Verso 1.64 microseconds, first command 7.67 ms, Daytona under 90 ms, Firecracker boot up to 125 ms, Docker and gVisor about 1.2 s"></figure>
+    <figure class="fig"><img src="img/compare-density.png" alt="Agents that fit in 8 GiB: Verso 300 measured; E2B 16, Daytona 8, Vercel Sandbox 2 computed from sandbox sizes"></figure>
+    <figure class="fig"><img src="img/compare-cost.png" alt="Cost of 300 agents per hour at E2B and Daytona list prices: $32.67 and $19.98 with one sandbox per agent, $0.33 projected for one sandbox running Verso (untested on those providers)"></figure>
+    <figure class="fig"><img src="img/compare-startup.png" alt="Time to a new sandbox on a log scale: Verso 1.64 microseconds, first command 7.67 ms, Daytona under 90 ms, Firecracker boot up to 125 ms, Docker and gVisor about 1.2 s; the operations differ"></figure>
     <p class="caveat">Raw outputs and reproduction commands: <a href="https://github.com/TheFreeIntelligenceCompany/verso/blob/main/EVIDENCE.md">EVIDENCE.md</a> and <a href="https://github.com/TheFreeIntelligenceCompany/verso/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.</p>
   </section>
 
@@ -138,8 +144,9 @@ verso mcp -d .
 <span class="c"># many sandboxes at once over JSON lines; TypeScript, Python and Go SDKs wrap this</span>
 verso rpc -c 8
 
-<span class="c"># give an agent an API key it can use but never see</span>
-verso run -d . -s OPENAI_API_KEY@api.openai.com/v1/ -- ./agent.sh</pre>
+<span class="c"># give an agent an API key it can use but never see (requests go via the gateway)</span>
+verso run -d . -s OPENAI_API_KEY@api.openai.com/v1/ -- sh -c \
+  'curl -sS "$VERSO_HTTPS_GATEWAY/api.openai.com/v1/models" -H "Authorization: Bearer $OPENAI_API_KEY"'</pre>
     <p class="lede" style="font-size:15px">See the <a href="https://github.com/TheFreeIntelligenceCompany/verso/blob/main/docs/cli.md">CLI reference</a>, the <a href="https://github.com/TheFreeIntelligenceCompany/verso/tree/main/sdks">SDKs</a>, and the <a href="https://github.com/TheFreeIntelligenceCompany/verso/tree/main/examples">agent swarm examples</a>.</p>
   </section>
 
@@ -148,7 +155,7 @@ verso run -d . -s OPENAI_API_KEY@api.openai.com/v1/ -- ./agent.sh</pre>
     <h2>Version 0.1. <em>Read this first.</em></h2>
     <ul class="caveat">
       <li>Verso has not had an independent security audit yet. The threat model and known limits are in <a href="https://github.com/TheFreeIntelligenceCompany/verso/blob/main/SECURITY.md">SECURITY.md</a>.</li>
-      <li>By default a sandbox shares your computer's operating system kernel. That is what makes it fast and small. For hostile code, use the optional microVM mode.</li>
+      <li>By default a sandbox shares your computer's operating system kernel. That is what makes it fast and small. For hostile code, use the optional microVM mode where it is available.</li>
       <li>Running Verso inside other sandbox providers has been measured on Instabox only. E2B, Daytona, Modal and Vercel are untested.</li>
     </ul>
   </section>
@@ -178,7 +185,8 @@ verso run -d . -s OPENAI_API_KEY@api.openai.com/v1/ -- ./agent.sh</pre>
     el('rect', { x: 1, y: 1, width: W - 2, height: H - 2, fill: 'none', stroke: C.ink, 'stroke-width': 2 }, svg);
     formula.textContent = `fork × ${stats.forks} → ${stats.forks + 1} pages − ${stats.dropped} under the word = ${cells.length} sandboxes · seed ${hex(seed)}`;
   }
-  const go = (seed) => document.fonts.ready.then(() => draw(seed));
+  const fallback = () => { svg.outerHTML = '<img src="img/hero-verso.png" alt="verso" style="width:100%;display:block">'; formula.textContent = ''; document.getElementById('refork').hidden = true; };
+  const go = (seed) => (document.fonts ? document.fonts.ready : Promise.resolve()).then(() => draw(seed)).catch(fallback);
   go(0x7E50);
   document.getElementById('refork').addEventListener('click', () => go(Math.floor(Math.random() * 0xFFFF)));
 })();
