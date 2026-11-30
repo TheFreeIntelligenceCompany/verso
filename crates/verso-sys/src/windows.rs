@@ -1445,9 +1445,28 @@ impl IsolationBackend for WindowsJobBackend {
 
         let job = OwnedJob::create_for_policy(&spec.policy)?;
 
-        let child_env = spec
-            .policy
-            .build_child_env(&spec.workspace_root, &spec.tmp_dir);
+        let mut child_env = spec.policy.build_child_env(&ws_resolved, &tmp_resolved);
+        // Windows `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`
+        // (AppContainer) queries `LOCALAPPDATA`, `USERPROFILE`, `TEMP`, `TMP`, and `windir`
+        // inside `lpEnvironment` during lowbox initialization; omitting them fails with
+        // `ERROR_ENVVAR_NOT_FOUND` (os error 203). Point profile/temp vars at the confined
+        // sandbox directories so zero host user-profile paths are exposed.
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let ws_str = ws_resolved.to_string_lossy().into_owned();
+        let tmp_str = tmp_resolved.to_string_lossy().into_owned();
+        for (k, v) in [
+            ("USERPROFILE", ws_str),
+            ("LOCALAPPDATA", tmp_str.clone()),
+            ("APPDATA", tmp_str.clone()),
+            ("TEMP", tmp_str.clone()),
+            ("TMP", tmp_str),
+            ("windir", system_root),
+            ("PATHEXT", ".COM;.EXE;.BAT;.CMD".to_string()),
+        ] {
+            if !child_env.keys().any(|ek| ek.eq_ignore_ascii_case(k)) {
+                child_env.insert(k.to_string(), v);
+            }
+        }
         let env_block = build_unicode_env_block(&child_env, spec.policy.safe_default_path)?;
         let mut cmd_line = format_windows_command_line(&spec.program, &spec.args)?;
         let cwd_w = encode_path_wide_nul(&cwd_resolved, "cwd")?;
@@ -1516,8 +1535,9 @@ impl IsolationBackend for WindowsJobBackend {
 
         if created == 0 {
             let err = std::io::Error::last_os_error();
+            let profile_created = app_container.as_ref().map(|g| g.created_profile);
             return Err(SysError::ConfinementFailed(format!(
-                "CreateProcessW failed for {:?}: {err}",
+                "CreateProcessW failed for {:?} (appcontainer_profile_created={profile_created:?}): {err}",
                 spec.program
             )));
         }
