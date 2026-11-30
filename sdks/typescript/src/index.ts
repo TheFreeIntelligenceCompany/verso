@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
@@ -235,12 +236,38 @@ function walkAncestorsForTarget(startDir: string, relPaths: readonly string[]): 
   return null;
 }
 
+const PLATFORM_BINARY_PACKAGES: Record<string, string> = {
+  "darwin-arm64": "@thefreeintelligencecompany/verso-darwin-arm64",
+  "linux-x64": "@thefreeintelligencecompany/verso-linux-x64",
+  "linux-arm64": "@thefreeintelligencecompany/verso-linux-arm64",
+  "win32-x64": "@thefreeintelligencecompany/verso-win32-x64",
+};
+
+function findBundledPlatformBin(exe: string): string | null {
+  const pkgName = PLATFORM_BINARY_PACKAGES[`${process.platform}-${process.arch}`];
+  if (!pkgName) {
+    return null;
+  }
+  try {
+    const req = createRequire(import.meta.url);
+    const pkgJsonPath = req.resolve(`${pkgName}/package.json`);
+    const candidate = path.join(path.dirname(pkgJsonPath), "bin", exe);
+    if (isExecutableFile(candidate)) {
+      return candidate;
+    }
+  } catch {
+    // Optional platform binary package not installed; fall through to repo/PATH lookup.
+  }
+  return null;
+}
+
 /**
  * Discover the `verso` binary using the standard precedence:
  * 1. Explicit `explicitBin` parameter
  * 2. `VERSO_BIN` environment variable
- * 3. `target/release/verso` then `target/debug/verso` walking up from CWD and SDK module location
- * 4. `verso` on `PATH`
+ * 3. Bundled optional platform npm package (`@thefreeintelligencecompany/verso-<os>-<cpu>`)
+ * 4. `target/release/verso` then `target/debug/verso` walking up from CWD and SDK module location
+ * 5. `verso` on `PATH`
  */
 export function findVersoBin(explicitBin?: string): string {
   if (explicitBin !== undefined && explicitBin.trim() !== "") {
@@ -253,6 +280,10 @@ export function findVersoBin(explicitBin?: string): string {
   }
 
   const exe = process.platform === "win32" ? "verso.exe" : "verso";
+  const bundled = findBundledPlatformBin(exe);
+  if (bundled) {
+    return bundled;
+  }
   const relCandidates = [
     path.join("target", "release", exe),
     path.join("target", "debug", exe),

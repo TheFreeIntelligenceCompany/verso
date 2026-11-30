@@ -188,8 +188,9 @@ def find_verso_bin(explicit_bin: str | os.PathLike[str] | None = None) -> str:
     Search order:
     1. `explicit_bin` argument (if provided and non-empty)
     2. `VERSO_BIN` environment variable
-    3. `target/release/verso` then `target/debug/verso` walking up from CWD and package location
-    4. `verso` on `PATH`
+    3. Bundled binary inside installed platform wheel (`verso_sdk/_bin/verso[.exe]`)
+    4. `target/release/verso` then `target/debug/verso` walking up from CWD and package location
+    5. `verso` on `PATH`
     """
     if explicit_bin is not None:
         raw = os.fspath(explicit_bin)
@@ -201,6 +202,10 @@ def find_verso_bin(explicit_bin: str | os.PathLike[str] | None = None) -> str:
         return _resolve_candidate(env_bin, "VERSO_BIN")
 
     exe = "verso.exe" if sys.platform == "win32" else "verso"
+
+    bundled = Path(__file__).resolve().parent / "_bin" / exe
+    if bundled.is_file():
+        return str(bundled)
     rel_candidates = (
         Path("target") / "release" / exe,
         Path("target") / "debug" / exe,

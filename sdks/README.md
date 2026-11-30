@@ -8,10 +8,10 @@ Zero-dependency TypeScript, Python, and Go SDKs wrapping `verso rpc` over newlin
 - **Full 17-op RPC surface**: `stats`, `create`, `fork`, `destroy`, `read`, `write`, `edit`, `delete`, `ls`, `grep`, `find`, `snapshot`, `restore`, `diff`, `bash`, `exec`, and opt-in `commit`.
 - **Fail-closed `commit`**: `--allow-commit` is only passed to `verso rpc` when explicitly enabled (`allowCommit: true` / `allow_commit=True` / `AllowCommit: true`).
 - **Concurrent request-ID multiplexing**: parallel `bash`/`exec` calls across forked sandboxes resolve out of order without head-of-line blocking or deadlocks.
-- **Automatic binary discovery**: explicit option -> `VERSO_BIN` env var -> repo `target/release/verso` -> `target/debug/verso` -> `verso` on `PATH`.
+- **Automatic binary discovery**: explicit option -> `VERSO_BIN` env var -> bundled package binary (`@thefreeintelligencecompany/verso-<os>-<cpu>/bin/` or `verso_sdk/_bin/`) -> repo `target/release/verso` -> `target/debug/verso` -> `verso` on `PATH`.
 - **Clean process teardown**: closes `stdin` so `verso rpc` drains in-flight execs cleanly, with a bounded timeout before `SIGTERM`/`SIGKILL` escalation.
 
-Build the `verso` binary first from the repository root:
+Published npm (`@thefreeintelligencecompany/verso-sdk`) and PyPI (`verso-sdk`) distributions bundle prebuilt native `verso` and `verso-worker` binaries automatically. When developing from a source checkout, build the binary first (or install via [docs/distribution.md](../docs/distribution.md)):
 
 ```bash
 cargo build --release
@@ -19,12 +19,19 @@ cargo build --release
 
 ---
 
-## TypeScript (`sdks/typescript`)
+## TypeScript (`@thefreeintelligencecompany/verso-sdk` · `sdks/typescript`)
 
-Runs natively with zero build step in both **Node 20+** (including Node 22.6+/24 native `.ts` execution) and **Bun 1.x**, implementing `AsyncDisposable` (`await using`).
+Runs natively in both **Node 20+** and **Bun 1.x**, implementing `AsyncDisposable` (`await using`). Published packages automatically install the matching platform binary package (`@thefreeintelligencecompany/verso-{darwin-arm64,linux-x64,linux-arm64,win32-x64}`) via `optionalDependencies`, and also expose the `verso` CLI for `npx`:
+
+```bash
+npm install @thefreeintelligencecompany/verso-sdk
+# or run the CLI / MCP server directly:
+npx -y @thefreeintelligencecompany/verso-sdk mcp -d .
+```
 
 ```ts
-import { VersoClient } from "./sdks/typescript/src/index.ts";
+import { VersoClient } from "@thefreeintelligencecompany/verso-sdk";
+// (or from a source checkout: "./sdks/typescript/src/index.ts")
 
 await using client = new VersoClient({ maxConcurrent: 4 });
 await using sb = await client.create({ baseDir: "." });
@@ -49,13 +56,15 @@ node --test test/sdk.test.ts
 
 ---
 
-## Python (`sdks/python`)
+## Python (`verso-sdk` · `sdks/python`)
 
-Requires Python 3.10+ (stdlib only), thread-safe with frozen slotted dataclasses and `with` context managers.
-
-Install locally (optional):
+Requires Python 3.10+ (stdlib only), thread-safe with frozen slotted dataclasses and `with` context managers. Published platform wheels (`macosx_11_0_arm64`, `manylinux_2_35_x86_64`, `manylinux_2_35_aarch64`, `win_amd64`) bundle `verso` and `verso-worker` in `verso_sdk/_bin/` and expose the `verso` CLI entry point:
 
 ```bash
+pip install verso-sdk
+# or ephemeral CLI / MCP via uvx:
+uvx --from verso-sdk verso mcp -d .
+# or editable install from a source checkout:
 pip install -e ./sdks/python
 ```
 
@@ -79,9 +88,13 @@ PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests -v
 
 ---
 
-## Go (`sdks/go`)
+## Go (`github.com/TheFreeIntelligenceCompany/verso/sdks/go`)
 
 Requires Go 1.22+ (stdlib only), full `context.Context` support, race-free goroutine multiplexing, and `errors.Is`/`errors.As` error types (`*RPCError`, `ErrClosed`, `ErrBinaryNotFound`).
+
+```bash
+go get github.com/TheFreeIntelligenceCompany/verso/sdks/go@v0.1.1
+```
 
 ```go
 package main

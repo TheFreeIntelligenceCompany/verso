@@ -12,7 +12,7 @@ Verso is written in Rust (`edition = "2024"`, MSRV `1.89`) and is **100% harness
 
 > [!IMPORTANT]
 > **Pre-1.0 / Unaudited Status & Platform Caveats:**
-> Verso (`v0.1.0`) is pre-1.0 software and has **not** undergone an independent third-party human security audit.
+> Verso (`v0.1.1`) is pre-1.0 software and has **not** undergone an independent third-party human security audit.
 > - **macOS (`arm64`)** enforces precompiled Seatbelt + loopback NFSv3 confinement. macOS `x86_64` is not verified in CI.
 > - **Linux (`>= 5.13`, `>= 6.12` recommended for Landlock ABI v6)** enforces Landlock + Seccomp-BPF + user/net/ipc/uts namespaces, automatic unprivileged userns OverlayFS zero-repo-walk execution, and delegated cgroup v2 (`pids.max`, `memory.max`, `cgroup.kill`) when available.
 > - **Windows** enforces per-exec Win32 **AppContainer** filesystem/network isolation + race-free `CREATE_SUSPENDED` Job Object limits (with least-privilege Modify DACLs excluding `WRITE_DAC`/`WRITE_OWNER` and NTFS junction protection). Per-port loopback egress proxy confinement inside AppContainer fails closed rather than widening to unrestricted internet (see [SECURITY.md](SECURITY.md)).
@@ -31,22 +31,34 @@ Verso is written in Rust (`edition = "2024"`, MSRV `1.89`) and is **100% harness
 
 ## Quickstart (60 Seconds)
 
-### 1. Install or Build & Inspect Your Host
-Install prebuilt binaries from [GitHub Releases](https://github.com/TheFreeIntelligenceCompany/verso/releases) (or `cargo binstall verso-cli`), or build from source with **Rust `1.89+`** (`rustup update stable`):
+### 1. Install (One Line) & Inspect Your Host
+
+Install prebuilt **Tier 1** binaries (`verso` + `verso-worker`, zero microVM bloat, SHA-256 verified before extraction):
 
 ```sh
-git clone https://github.com/TheFreeIntelligenceCompany/verso.git
-cd verso
+# macOS (Apple Silicon) & Linux (x86_64 / arm64)
+curl -fsSL https://raw.githubusercontent.com/TheFreeIntelligenceCompany/verso/main/scripts/install.sh | sh
 
-# Build `verso` and `verso-worker` (Tier 1 default, zero microVM bloat)
-cargo build --release
+# Or Homebrew (macOS & Linux)
+brew install TheFreeIntelligenceCompany/tap/verso
 
-# Inspect host OS confinement backend and auto-detected toolchain profiles
-./target/release/verso info
-./target/release/verso profiles
+# Or Windows (PowerShell)
+# irm https://raw.githubusercontent.com/TheFreeIntelligenceCompany/verso/main/scripts/install.ps1 | iex
+
+# Or binary-bundled SDKs / Cargo (see docs/distribution.md for all channels)
+# npm install @thefreeintelligencecompany/verso-sdk   (or: npx -y @thefreeintelligencecompany/verso-sdk info)
+# pip install verso-sdk                             (or: uvx --from verso-sdk verso info)
+# cargo binstall verso-cli                          (or: cargo install verso-cli)
 ```
 
-*(Optional: install onto your `PATH` with `cargo install --path crates/verso-cli`, or pass `-j`/`--json` to `info`, `profiles`, `vm`, or `run` for machine-readable output.)*
+Or build from source with **Rust `1.89+`** (`cargo build --release`). Then inspect your host confinement backend and auto-detected toolchains:
+
+```sh
+verso info
+verso profiles
+```
+
+*(Pass `-j`/`--json` to `info`, `profiles`, `vm`, or `run` for machine-readable output. See [docs/distribution.md](docs/distribution.md) for Windows, Homebrew, npm, PyPI, Go, crates.io, and prebuilt Tier 2 `--microvm` installs.)*
 
 ### 2. Run Your First Air-Gapped CoW Sandbox
 
@@ -112,14 +124,33 @@ printf '%s\n' \
   | ./target/release/verso rpc -c 8
 ```
 
-Or connect any **MCP (Model Context Protocol)** client (Claude Desktop, Cursor, Claude Code, custom harnesses) directly over stdio with zero external dependencies:
+Or connect any **MCP (Model Context Protocol)** client (Claude Code, Claude Desktop, Cursor, custom harnesses) directly over stdio with zero external dependencies:
 
 ```sh
-./target/release/verso mcp -d .                 # 14 sandbox tools (commit disabled by default)
-./target/release/verso mcp -d . --allow-commit  # + sandbox_commit (symlink & deny_paths safe)
+# Claude Code
+claude mcp add verso -- verso mcp -d .
+# Or zero-install via npx:
+claude mcp add verso -- npx -y @thefreeintelligencecompany/verso-sdk mcp -d .
+
+# Direct stdio server (14 sandbox tools; host commit disabled by default)
+verso mcp -d .
+verso mcp -d . --allow-commit  # + sandbox_commit (symlink & deny_paths safe)
 ```
 
-See [sdks/README.md](sdks/README.md) for the zero-dependency **TypeScript, Python, and Go SDKs**, [docs/rpc.md](docs/rpc.md) for all 17 RPC operations, and [examples/README.md](examples/README.md) for full runnable multi-agent swarms.
+Claude Desktop / Cursor (`mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "verso": {
+      "command": "verso",
+      "args": ["mcp", "-d", "/path/to/your/repo"]
+    }
+  }
+}
+```
+
+See [docs/distribution.md](docs/distribution.md) for `npx` / `uvx` MCP snippets, [sdks/README.md](sdks/README.md) for the zero-dependency **TypeScript, Python, and Go SDKs**, [docs/rpc.md](docs/rpc.md) for all 17 RPC operations, and [examples/README.md](examples/README.md) for full runnable multi-agent swarms.
 
 ### Embed as a Rust Library (`verso-runtime`)
 
@@ -144,20 +175,21 @@ See [docs/rust-api.md](docs/rust-api.md) for the complete crate API.
 For hostile workloads needing a separate Linux kernel and hardware virtualization boundary (zero bloat in default builds):
 
 ```sh
-# 1. Build with optional microVM support (virtual workspace requires `-p verso-cli`)
-cargo build --release -p verso-cli --features microvm
+# 1. Install prebuilt Tier 2 binaries (or build from source: cargo build --release -p verso-cli --features microvm)
+curl -fsSL https://raw.githubusercontent.com/TheFreeIntelligenceCompany/verso/main/scripts/install.sh \
+  | sh -s -- --microvm
 
 # 2. Download SHA-256-verified prebuilt guest assets (or build locally with ./scripts/build-vm-assets.sh)
 #    Stored outside Git in ~/.cache/verso/vm/<arch>/ (macOS also compiles & signs verso-vm-macos)
-./target/release/verso vm init --download
-./target/release/verso vm          # defaults to `verso vm status`
+verso vm init --download
+verso vm          # defaults to `verso vm status`
 
 # 3. Execute inside a hardware-virtualized, air-gapped Linux microVM
-./target/release/verso run --tier microvm -d . -D -- \
+verso run --tier microvm -d . -D -- \
   /bin/sh -c 'uname -a && ls -la'
 
 # 4. Pre-boot a pristine single-use MicroVM warm pool for ~5.7 ms p50 checkout (408x faster than cold boot!)
-./target/release/verso rpc --vm-warm-pool 2
+verso rpc --vm-warm-pool 2
 ```
 
 See [docs/microvm.md](docs/microvm.md) for full Apple `Virtualization.framework`, Linux Firecracker + `jailer`, and `MicroVmWarmPool` details.
@@ -220,6 +252,7 @@ Verso reports **four distinct empirical axes** so parked sandbox state is never 
 - [BENCHMARKS.md](BENCHMARKS.md) — Apple M1 Pro (macOS 26.6), Linux 6.8 (`aarch64`), and Linux 6.18 (`x86_64`) benchmark methodology and percentile tables
 
 ### Technical Reference (`docs/`)
+- [docs/distribution.md](docs/distribution.md) — One-line installers (`install.sh`, `install.ps1`, `--microvm`), Homebrew tap, binary-bundled `npm`/`PyPI` SDKs, `go get`, `crates.io`, MCP client setup, and maintainer release pipeline
 - [docs/cli.md](docs/cli.md) — Complete reference for `verso` (`run`, `rpc`, `mcp`, `info`, `profiles`, `vm`, `bench`) and `verso-worker`, every flag/short-flag/default, profile matrix, injected env vars, and exit codes
 - [docs/microvm.md](docs/microvm.md) — Optional Tier 2 hardware microVMs (`--features microvm`): Apple `Virtualization.framework` & Linux Firecracker + `jailer`, `MicroVmWarmPool`, `virtio-vsock` binary sync, `verso-guest-init`, and verified asset downloads
 - [docs/architecture.md](docs/architecture.md) — Crate dependency graph, sandbox-as-value model, Tier 1 & Tier 2 execution routing, `HostGovernor`, O(1) `vfork` worker spawning, and Linux `CLONE_NEWNET` bridge
