@@ -1,0 +1,29 @@
+/* The Free Intelligence Company — design tokens. See SPEC.md. */
+:root {
+  --paper: #F5F2EB;
+  --ink: #141414;
+  --graphite: #6E6A63;
+  --rule: #D8D2C4;
+  --proof: #E2401C;
+
+  --u: 8px;
+  --s1: 4px; --s2: 8px; --s3: 16px; --s4: 32px; --s5: 64px; --s6: 128px;
+
+  /* type scale, ratio √2 */
+  --t0: 12px; --t1: 17px; --t2: 24px; --t3: 34px; --t4: 48px; --t5: 68px; --t6: 96px; --t7: 136px;
+
+  --serif: "Iowan Old Style", "Charter", "Georgia", serif;
+  --mono: "SF Mono", "JetBrains Mono", "Menlo", ui-monospace, monospace;
+}
+[data-theme="dark"] {
+  --paper: #141414;
+  --ink: #F5F2EB;
+  --graphite: #8D877D;
+  --rule: #3A3733;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--paper); color: var(--ink); }
+body { font-family: var(--serif); -webkit-font-smoothing: antialiased; }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.red { color: var(--proof); }
+.dim { color: var(--graphite); }

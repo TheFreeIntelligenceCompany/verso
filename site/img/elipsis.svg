@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 141.421" role="img" aria-label="Elipsis">
+  <rect width="100" height="141.421" fill="#141414"/>
+  <!-- three dots, diameter w/8, gap w/8, on the vertical middle -->
+  <circle cx="25" cy="70.711" r="6.25" fill="#E2401C"/><circle cx="50" cy="70.711" r="6.25" fill="#E2401C"/><circle cx="75" cy="70.711" r="6.25" fill="#E2401C"/>
+</svg>
