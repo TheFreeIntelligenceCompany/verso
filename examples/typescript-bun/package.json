@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "bun run swarm.ts"
+    "start": "bun run swarm.ts",
+    "live-llm": "bun run live_llm_tournament.ts"
   }
 }
