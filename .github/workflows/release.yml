@@ -118,21 +118,25 @@ jobs:
             archive_ext: tar.gz
             bin_ext: ""
             cross_aarch64: false
+            build_microvm: true
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
             archive_ext: tar.gz
             bin_ext: ""
             cross_aarch64: false
+            build_microvm: true
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04
             archive_ext: tar.gz
             bin_ext: ""
             cross_aarch64: true
+            build_microvm: true
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive_ext: zip
             bin_ext: ".exe"
             cross_aarch64: false
+            build_microvm: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -173,6 +177,26 @@ jobs:
           chmod 0755 "stage/${DIR_NAME}/verso" "stage/${DIR_NAME}/verso-worker"
           cp LICENSE README.md "stage/${DIR_NAME}/"
           tar -C stage -czf "out/${DIR_NAME}.tar.gz" "${DIR_NAME}"
+          tar -tzf "out/${DIR_NAME}.tar.gz"
+
+      - name: Build & package optional Tier-2 MicroVM binaries
+        if: matrix.build_microvm == true
+        shell: bash
+        env:
+          TAG: ${{ needs.verify-release-gate.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${TARGET}" \
+            -p verso-cli --features microvm --bin verso --bin verso-worker
+          DIR_NAME="verso-microvm-${TAG}-${TARGET}"
+          rm -rf stage-vm
+          mkdir -p "stage-vm/${DIR_NAME}" out
+          cp "target/${TARGET}/release/verso" "stage-vm/${DIR_NAME}/verso"
+          cp "target/${TARGET}/release/verso-worker" "stage-vm/${DIR_NAME}/verso-worker"
+          chmod 0755 "stage-vm/${DIR_NAME}/verso" "stage-vm/${DIR_NAME}/verso-worker"
+          cp LICENSE README.md "stage-vm/${DIR_NAME}/"
+          tar -C stage-vm -czf "out/${DIR_NAME}.tar.gz" "${DIR_NAME}"
           tar -tzf "out/${DIR_NAME}.tar.gz"
 
       - name: Package zip release archive
@@ -266,12 +290,14 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    name: Synthesize Manifest, Verify SHA256SUMS & Publish
+    name: Synthesize Manifest, SDK Packages, Formula & Publish
     needs: [verify-release-gate, build-binaries, build-vm-assets]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -280,9 +306,10 @@ jobs:
       - name: Assemble dist/, synthesize unified manifest.json & verify SHA256SUMS.txt
         env:
           TAG: ${{ needs.verify-release-gate.outputs.tag }}
+          VERSION: ${{ needs.verify-release-gate.outputs.version }}
         run: |
           set -euo pipefail
-          rm -rf dist
+          rm -rf dist dist-pypi dist-npm
           mkdir -p dist
 
           cp artifacts/binary-*/verso-*.tar.gz dist/
@@ -346,19 +373,64 @@ jobs:
               "verso-${TAG}-aarch64-unknown-linux-gnu.tar.gz" \
               "verso-${TAG}-x86_64-pc-windows-msvc.zip" \
               "verso-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+              "verso-microvm-${TAG}-aarch64-apple-darwin.tar.gz" \
+              "verso-microvm-${TAG}-aarch64-unknown-linux-gnu.tar.gz" \
+              "verso-microvm-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
               verso-vm-assets-aarch64.tar.gz \
               verso-vm-assets-x86_64.tar.gz > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )
 
+          python3 scripts/generate-homebrew-formula.py \
+            --tag "${TAG}" \
+            --sums dist/SHA256SUMS.txt \
+            --out dist/verso.rb \
+            --repo "${GITHUB_REPOSITORY}"
+
+          python3 scripts/package-pypi-wheels.py \
+            --version "${VERSION}" \
+            --dist-dir dist \
+            --out-dir dist-pypi
+
+          node scripts/package-npm.mjs \
+            --version "${VERSION}" \
+            --dist-dir dist \
+            --out-dir dist-npm
+
+          # Smoke-test the bundled Linux x86_64 Python wheel inside a fresh venv
+          python3 -m venv /tmp/verso-whl-smoke
+          /tmp/verso-whl-smoke/bin/pip install --no-deps --force-reinstall \
+            "dist-pypi/verso_sdk-${VERSION}-py3-none-manylinux_2_35_x86_64.whl"
+          (
+            cd /tmp
+            /tmp/verso-whl-smoke/bin/verso --version
+            /tmp/verso-whl-smoke/bin/python -c 'from verso_sdk import VersoClient, find_verso_bin; b = find_verso_bin(); assert "_bin/verso" in b, b; c = VersoClient(); sb = c.create(); sb.write("ok.txt", "hi"); assert sb.read("ok.txt") == "hi"; r = sb.bash("cat ok.txt"); assert r.ok and r.stdout == "hi", r; c.close(); print("PyPI bundled wheel smoke OK:", b)'
+          )
+          rm -rf /tmp/verso-whl-smoke
+
           cat dist/manifest.json
           cat dist/SHA256SUMS.txt
+          cat dist/verso.rb
 
       - name: Upload assembled release bundle artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-bundle-${{ needs.verify-release-gate.outputs.tag }}
           path: dist/*
+          if-no-files-found: error
+
+      - name: Upload PyPI wheels & sdist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-dist-${{ needs.verify-release-gate.outputs.tag }}
+          path: dist-pypi/*
+          if-no-files-found: error
+
+      - name: Upload npm tarballs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-dist-${{ needs.verify-release-gate.outputs.tag }}
+          path: dist-npm/*
           if-no-files-found: error
 
       - name: Publish GitHub Release
@@ -382,4 +454,21 @@ jobs:
               --title "$TAG" \
               --generate-notes \
               "${PRERELEASE_ARGS[@]}"
+          fi
+
+      - name: Tag Go SDK module (`sdks/go/<TAG>`)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          TAG: ${{ needs.verify-release-gate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          GO_TAG="sdks/go/${TAG}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --tags origin "refs/tags/${GO_TAG}" | grep -q "${GO_TAG}"; then
+            echo "Go module tag ${GO_TAG} already exists."
+          else
+            git tag -a "${GO_TAG}" -m "Verso Go SDK ${TAG}"
+            git push origin "${GO_TAG}"
+            echo "Published Go module tag ${GO_TAG}"
           fi

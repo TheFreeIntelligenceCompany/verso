@@ -4,11 +4,37 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "verso-sdk"
-version = "0.1.0"
-description = "Zero-dependency Python SDK for Verso OS sandboxes over `verso rpc`."
+version = "0.1.1"
+description = "Zero-dependency Python SDK (and optional bundled CLI) for Verso OS sandboxes over `verso rpc`."
+readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
+authors = [{ name = "TheFreeIntelligenceCompany" }]
+keywords = ["verso", "sandbox", "ai-agents", "mcp", "cow", "microvm"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS :: MacOS X",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+  "Topic :: Software Development :: Libraries",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/TheFreeIntelligenceCompany/verso"
+Repository = "https://github.com/TheFreeIntelligenceCompany/verso"
+Issues = "https://github.com/TheFreeIntelligenceCompany/verso/issues"
+
+[project.scripts]
+verso = "verso_sdk._cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

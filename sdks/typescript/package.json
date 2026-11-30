@@ -1,10 +1,13 @@
 {
-  "name": "@verso/sdk",
-  "version": "0.1.0",
-  "description": "Zero-dependency TypeScript/JavaScript SDK for Verso OS sandboxes over `verso rpc`.",
+  "name": "@thefreeintelligencecompany/verso-sdk",
+  "version": "0.1.1",
+  "description": "Zero-dependency TypeScript/JavaScript SDK and CLI wrapper for Verso OS sandboxes over `verso rpc`.",
   "type": "module",
   "main": "./src/index.ts",
   "types": "./src/index.ts",
+  "bin": {
+    "verso": "./bin/verso.mjs"
+  },
   "exports": {
     ".": {
       "types": "./src/index.ts",
@@ -12,14 +15,36 @@
     }
   },
   "files": [
+    "dist",
+    "bin",
     "src",
-    "dist"
+    "README.md",
+    "LICENSE"
+  ],
+  "optionalDependencies": {
+    "@thefreeintelligencecompany/verso-darwin-arm64": "0.1.1",
+    "@thefreeintelligencecompany/verso-linux-x64": "0.1.1",
+    "@thefreeintelligencecompany/verso-linux-arm64": "0.1.1",
+    "@thefreeintelligencecompany/verso-win32-x64": "0.1.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TheFreeIntelligenceCompany/verso.git",
+    "directory": "sdks/typescript"
+  },
+  "keywords": [
+    "verso",
+    "sandbox",
+    "ai-agents",
+    "mcp",
+    "cow",
+    "microvm"
   ],
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc -p tsconfig.build.json",
     "test": "node --test test/sdk.test.ts",
     "test:bun": "bun test"
   },

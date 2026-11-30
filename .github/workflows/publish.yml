@@ -1,0 +1,328 @@
+name: Publish Packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.1)"
+        required: true
+        type: string
+      dry_run:
+        description: "Build & validate packages without uploading to external registries"
+        required: false
+        default: true
+        type: boolean
+      publish_pypi:
+        description: "Publish binary-bundled verso-sdk wheels + sdist to PyPI"
+        required: false
+        default: true
+        type: boolean
+      publish_npm:
+        description: "Publish binary-bundled @thefreeintelligencecompany/verso-sdk packages to npm"
+        required: false
+        default: true
+        type: boolean
+      publish_crates:
+        description: "Publish all 7 verso-* crates to crates.io"
+        required: false
+        default: true
+        type: boolean
+      publish_homebrew:
+        description: "Sync Formula/verso.rb to TheFreeIntelligenceCompany/homebrew-tap"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: publish-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Resolve Release Tag & Download Verified Assets
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+
+      - name: Resolve tag & download GitHub Release archives
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RAW_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          TAG="$RAW_TAG"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z._-]+)?$'; then
+            echo "ERROR: invalid release tag '$TAG'" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          DRY_RUN="false"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_DRY_RUN" = "true" ]; then
+            DRY_RUN="true"
+          fi
+
+          rm -rf dist dist-pypi dist-npm
+          mkdir -p dist
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern "SHA256SUMS.txt" \
+            --pattern "verso-${TAG}-*.tar.gz" \
+            --pattern "verso-${TAG}-*.zip" \
+            --pattern "verso.rb"
+
+          # Verify every downloaded Tier-1 archive against SHA256SUMS.txt before packaging
+          (
+            cd dist
+            grep -E "  verso-${TAG}-" SHA256SUMS.txt | sha256sum -c -
+          )
+
+          python3 scripts/package-pypi-wheels.py \
+            --version "$VERSION" \
+            --dist-dir dist \
+            --out-dir dist-pypi
+
+          node scripts/package-npm.mjs \
+            --version "$VERSION" \
+            --dist-dir dist \
+            --out-dir dist-npm
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified dist-pypi
+        uses: actions/upload-artifact@v4
+        with:
+          name: publish-pypi-${{ steps.meta.outputs.tag }}
+          path: dist-pypi/*
+          if-no-files-found: error
+
+      - name: Upload verified dist-npm
+        uses: actions/upload-artifact@v4
+        with:
+          name: publish-npm-${{ steps.meta.outputs.tag }}
+          path: dist-npm/*
+          if-no-files-found: error
+
+      - name: Upload verified Homebrew formula
+        uses: actions/upload-artifact@v4
+        with:
+          name: publish-homebrew-${{ steps.meta.outputs.tag }}
+          path: dist/verso.rb
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish verso-sdk Wheels to PyPI
+    needs: [prepare]
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_pypi }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Check PyPI publishing configuration
+        id: check
+        env:
+          ENABLE_PYPI_PUBLISH: ${{ vars.ENABLE_PYPI_PUBLISH }}
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -n "${PYPI_API_TOKEN:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          elif [ "${ENABLE_PYPI_PUBLISH:-}" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "mode=none" >> "$GITHUB_OUTPUT"
+            echo "Skipping PyPI publish: neither PYPI_API_TOKEN secret nor ENABLE_PYPI_PUBLISH=true repository variable is configured."
+          fi
+
+      - name: Download verified PyPI distributions
+        if: ${{ steps.check.outputs.enabled == 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: publish-pypi-${{ needs.prepare.outputs.tag }}
+          path: dist-pypi
+
+      - name: Dry-run check
+        if: ${{ steps.check.outputs.enabled == 'true' && needs.prepare.outputs.dry_run == 'true' }}
+        run: ls -lh dist-pypi/
+
+      - name: Publish to PyPI (OIDC Trusted Publishing)
+        if: ${{ steps.check.outputs.enabled == 'true' && needs.prepare.outputs.dry_run == 'false' && steps.check.outputs.mode == 'oidc' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-pypi/
+          skip-existing: true
+
+      - name: Publish to PyPI (API Token)
+        if: ${{ steps.check.outputs.enabled == 'true' && needs.prepare.outputs.dry_run == 'false' && steps.check.outputs.mode == 'token' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          packages-dir: dist-pypi/
+          skip-existing: true
+
+  publish-npm:
+    name: Publish @thefreeintelligencecompany/verso-sdk to npm
+    needs: [prepare]
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_npm }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Check npm publishing configuration
+        id: check
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping npm publish: NPM_TOKEN secret is not configured."
+          fi
+
+      - name: Download verified npm tarballs
+        if: ${{ steps.check.outputs.enabled == 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: publish-npm-${{ needs.prepare.outputs.tag }}
+          path: dist-npm
+
+      - uses: actions/setup-node@v4
+        if: ${{ steps.check.outputs.enabled == 'true' }}
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Publish platform packages then main SDK package
+        if: ${{ steps.check.outputs.enabled == 'true' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=(--access public)
+          if [ "$DRY_RUN" = "true" ]; then
+            EXTRA_ARGS+=(--dry-run)
+          else
+            EXTRA_ARGS+=(--provenance)
+          fi
+
+          # Platform optionalDependencies MUST publish before the main SDK package
+          mapfile -t PLATFORMS < <(node -e 'const m = JSON.parse(require("fs").readFileSync("dist-npm/npm-manifest.json","utf8")); for (const f of m.platform_tarballs) console.log(f);')
+          MAIN="$(node -e 'const m = JSON.parse(require("fs").readFileSync("dist-npm/npm-manifest.json","utf8")); console.log(m.main_tarball);')"
+
+          for tgz in "${PLATFORMS[@]}"; do
+            echo "==> npm publish dist-npm/${tgz}"
+            npm publish "dist-npm/${tgz}" "${EXTRA_ARGS[@]}"
+          done
+          echo "==> npm publish dist-npm/${MAIN}"
+          npm publish "dist-npm/${MAIN}" "${EXTRA_ARGS[@]}"
+
+  publish-crates:
+    name: Publish verso-* Crates to crates.io
+    needs: [prepare]
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_crates }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check crates.io publishing configuration
+        id: check
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -n "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping crates.io publish: CARGO_REGISTRY_TOKEN secret is not configured."
+          fi
+
+      - uses: actions/checkout@v4
+        if: ${{ steps.check.outputs.enabled == 'true' }}
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ steps.check.outputs.enabled == 'true' }}
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ steps.check.outputs.enabled == 'true' }}
+
+      - name: Publish all 7 crates in topological dependency order
+        if: ${{ steps.check.outputs.enabled == 'true' }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" = "true" ]; then
+            bash scripts/publish-crates.sh --dry-run --version "$VERSION"
+          else
+            bash scripts/publish-crates.sh --version "$VERSION"
+          fi
+
+  publish-homebrew:
+    name: Sync Formula/verso.rb to Homebrew Tap
+    needs: [prepare]
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_homebrew }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Homebrew tap publishing configuration
+        id: check
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -n "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping Homebrew tap sync: HOMEBREW_TAP_TOKEN secret is not configured."
+          fi
+
+      - name: Download verified verso.rb
+        if: ${{ steps.check.outputs.enabled == 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: publish-homebrew-${{ needs.prepare.outputs.tag }}
+          path: dist
+
+      - name: Commit Formula/verso.rb to TheFreeIntelligenceCompany/homebrew-tap
+        if: ${{ steps.check.outputs.enabled == 'true' }}
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+        run: |
+          set -euo pipefail
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/TheFreeIntelligenceCompany/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp dist/verso.rb tap/Formula/verso.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/verso.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew formula already up to date for ${TAG}."
+            exit 0
+          fi
+          git commit -m "verso ${TAG}"
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "[dry-run] Skipping push to homebrew-tap"
+            git show --stat
+          else
+            git push origin HEAD:main
+            echo "Updated TheFreeIntelligenceCompany/homebrew-tap Formula/verso.rb to ${TAG}"
+          fi

@@ -95,10 +95,15 @@ Implemented in `crates/verso-vm/src/protocol.rs` and `crates/verso-runtime/src/s
 
 ---
 
-## 5. Quick Start (Building & Running Tier 2 MicroVMs)
+## 5. Quick Start (Installing or Building Tier 2 MicroVMs)
 
-### 1. Build `verso` with `--features microvm`
+### 1. Install prebuilt Tier 2 binaries (or build with `--features microvm`)
 ```sh
+# Option A: Prebuilt Tier 2 release binaries (macOS arm64, Linux x86_64/arm64)
+curl -fsSL https://raw.githubusercontent.com/TheFreeIntelligenceCompany/verso/main/scripts/install.sh \
+  | sh -s -- --microvm
+
+# Option B: Build from source (requires Rust 1.89+)
 RUSTFLAGS="-D warnings" cargo build --release -p verso-cli --features microvm
 ```
 

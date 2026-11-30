@@ -20,7 +20,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -31,12 +31,12 @@ keywords = ["sandbox", "isolation", "security", "ai-agents", "copy-on-write"]
 categories = ["os", "development-tools", "virtualization"]
 
 [workspace.dependencies]
-verso-policy = { version = "0.1.0", path = "crates/verso-policy" }
-verso-vfs = { version = "0.1.0", path = "crates/verso-vfs" }
-verso-sys = { version = "0.1.0", path = "crates/verso-sys" }
-verso-net = { version = "0.1.0", path = "crates/verso-net" }
-verso-runtime = { version = "0.1.0", path = "crates/verso-runtime" }
-verso-vm = { version = "0.1.0", path = "crates/verso-vm" }
+verso-policy = { version = "0.1.1", path = "crates/verso-policy" }
+verso-vfs = { version = "0.1.1", path = "crates/verso-vfs" }
+verso-sys = { version = "0.1.1", path = "crates/verso-sys" }
+verso-net = { version = "0.1.1", path = "crates/verso-net" }
+verso-runtime = { version = "0.1.1", path = "crates/verso-runtime" }
+verso-vm = { version = "0.1.1", path = "crates/verso-vm" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
