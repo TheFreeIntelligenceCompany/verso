@@ -265,11 +265,10 @@ fn main() {
     if let (Some(sock_path), Some(port)) = (
         policy.network.proxy_socket_path.clone(),
         policy.network.proxy_port,
-    ) {
-        if let Err(e) = start_netns_egress_bridge(sock_path, port) {
-            eprintln!("verso-worker netns egress bridge failed: {e}");
-            std::process::exit(3);
-        }
+    ) && let Err(e) = start_netns_egress_bridge(sock_path, port)
+    {
+        eprintln!("verso-worker netns egress bridge failed: {e}");
+        std::process::exit(3);
     }
 
     let stdout = io::stdout();

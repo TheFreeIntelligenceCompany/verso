@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use verso_vfs::{BlobStore, MaterializedWorkspace, VirtualFs, safe_fs};
+use verso_vfs::{BlobStore, MaterializedWorkspace, VirtualFs};
 
 fn unique_tmp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -113,6 +113,7 @@ fn cow_materialize_handles_case_only_rename_and_chmod_000_cleanup() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        use verso_vfs::safe_fs;
         let locked = unique_tmp("locked-clear");
         let sub = locked.join("no_perm");
         fs::create_dir_all(&sub).unwrap();
