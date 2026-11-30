@@ -49,10 +49,7 @@ impl MaterializedWorkspace {
         // Preserve `root`'s directory inode when it already exists (critical for Linux
         // Landlock pre-confined warm workers whose `PATH_BENEATH` rule binds to the inode!).
         if root.is_dir() {
-            for entry in fs::read_dir(&root)? {
-                let p = entry?.path();
-                safe_fs::safe_remove_tree_nofollow(&p)?;
-            }
+            safe_fs::safe_clear_dir_contents(&root)?;
         } else {
             if fs::symlink_metadata(&root).is_ok() {
                 fs::remove_file(&root)?;
@@ -68,7 +65,13 @@ impl MaterializedWorkspace {
 
         let mut baseline = BTreeMap::new();
         let mut unreadable = BTreeSet::new();
-        scan_stamps(&root, &root, vfs.skip_dirs(), &mut baseline, &mut unreadable)?;
+        scan_stamps(
+            &root,
+            &root,
+            vfs.skip_dirs(),
+            &mut baseline,
+            &mut unreadable,
+        )?;
 
         Ok(Self {
             root,
@@ -104,10 +107,7 @@ impl MaterializedWorkspace {
             return Err(VfsError::SymlinkEscape(self.root.display().to_string()));
         }
         if self.root.is_dir() {
-            for entry in fs::read_dir(&self.root)? {
-                let p = entry?.path();
-                safe_fs::safe_remove_tree_nofollow(&p)?;
-            }
+            safe_fs::safe_clear_dir_contents(&self.root)?;
         } else {
             fs::create_dir_all(&self.root)?;
         }
@@ -188,15 +188,15 @@ impl MaterializedWorkspace {
                 continue;
             }
             if stamp.is_symlink {
-                // Record relative symlinks in VFS so `commit_to_host` fails closed consistently
-                // across `cow` and `hybrid` modes; NEVER follow symlinks or delete host entries!
-                if let Ok(target) = fs::read_link(self.root.join(rel)) {
-                    let target_s = target.to_string_lossy().into_owned();
-                    if !target_s.starts_with('/') && !target_s.contains("..") {
-                        let _ = vfs.remove(rel);
-                        let _ = vfs.symlink(rel, target_s);
-                        synced += 1;
-                    }
+                // Record relative symlinks in VFS via descriptor-anchored `safe_readlink`
+                // so `commit_to_host` fails closed consistently across `cow` and `hybrid` modes!
+                if let Ok(target_s) = safe_fs::safe_readlink(&self.root, rel)
+                    && !target_s.starts_with('/')
+                    && !target_s.split('/').any(|s| s == "..")
+                {
+                    let _ = vfs.remove(rel);
+                    let _ = vfs.symlink(rel, target_s);
+                    synced += 1;
                 }
                 continue;
             }
@@ -257,34 +257,36 @@ fn apply_overlay(vfs: &VirtualFs, root: &Path) -> VfsResult<()> {
     let mut entries = vfs.overlay_entries();
     entries.sort_by(|a, b| a.0.cmp(b.0));
 
-    for (rel, entry) in entries {
-        match entry {
-            OverlayEntry::Whiteout => {
+    // 3-phase ordering (matching `commit_to_host`): Whiteouts -> Dirs -> Files/Symlinks.
+    // Prevents case-only renames on case-insensitive APFS (e.g. `readme.md` -> `README.md`)
+    // from writing `README.md` first and then deleting it via `readme.md` whiteout!
+    for (rel, entry) in &entries {
+        if matches!(entry, OverlayEntry::Whiteout) {
+            let _ = safe_fs::safe_remove_entry(root, rel);
+        }
+    }
+    for (rel, entry) in &entries {
+        if let OverlayEntry::Dir { opaque, .. } = entry {
+            if *opaque {
                 let _ = safe_fs::safe_remove_entry(root, rel);
             }
-            OverlayEntry::Dir { opaque, .. } => {
-                if *opaque {
-                    let _ = safe_fs::safe_remove_entry(root, rel);
-                }
-                safe_fs::safe_mkdir_all(root, rel)?;
-            }
+            safe_fs::safe_mkdir_all(root, rel)?;
+        }
+    }
+    for (rel, entry) in &entries {
+        match entry {
             OverlayEntry::File { hash, mode, .. } => {
                 if let Some(bytes) = vfs.store().get(hash) {
                     safe_fs::safe_write_file(root, rel, &bytes, *mode)?;
                 }
             }
             OverlayEntry::Symlink { target, .. } => {
-                // Only materialize strictly relative non-escaping symlinks
-                if !target.starts_with('/') && !target.contains("..") {
-                    let dst = root.join(rel);
-                    if let Some(p) = dst.parent() {
-                        fs::create_dir_all(p)?;
-                    }
-                    let _ = fs::remove_file(&dst);
-                    #[cfg(unix)]
-                    let _ = std::os::unix::fs::symlink(target, &dst);
+                // Only materialize strictly relative non-escaping symlinks via `safe_fs`
+                if !target.starts_with('/') && !target.split('/').any(|s| s == "..") {
+                    let _ = safe_fs::safe_symlink(root, rel, target);
                 }
             }
+            OverlayEntry::Whiteout | OverlayEntry::Dir { .. } => {}
         }
     }
     Ok(())
@@ -393,11 +395,8 @@ fn apfs_clonefile(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
 
     unsafe extern "C" {
-        fn clonefile(
-            src: *const libc::c_char,
-            dst: *const libc::c_char,
-            flags: u32,
-        ) -> libc::c_int;
+        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
+        -> libc::c_int;
     }
 
     let c_src = CString::new(src.as_os_str().as_bytes())
@@ -455,9 +454,10 @@ fn copy_recursive_fallback(src: &Path, dst: &Path) -> VfsResult<()> {
             let entry = entry?;
             copy_recursive_fallback(&entry.path(), &dst.join(entry.file_name()))?;
         }
-    } else {
+    } else if meta.is_file() {
         fs::copy(src, dst)?;
     }
+    // Skip special nodes (FIFOs, Unix sockets, device nodes) so copy never deadlocks or fails.
     Ok(())
 }
 

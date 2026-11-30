@@ -93,7 +93,10 @@ impl Default for FsPolicy {
 /// Default sensitive host locations that no sandboxed agent may ever read or write.
 pub fn default_sensitive_deny_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    if let Some(home) = home {
         for rel in [
             ".ssh",
             ".aws",
@@ -120,47 +123,75 @@ pub fn default_sensitive_deny_paths() -> Vec<PathBuf> {
     paths
 }
 
+fn is_ignorable_security_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
 /// Fold a virtual path into canonical ASCII-normalized lowercase for security checks
 /// so case-insensitive / Unicode-case-folding filesystems (macOS APFS, Windows NTFS)
 /// cannot bypass deferred-exec guards using Kelvin sign (`\u{212A}` → `k`),
-/// long s (`\u{017F}` → `s`), fullwidth ASCII, or invisible format characters.
+/// long s (`\u{017F}` → `s`), fullwidth ASCII, invisible format characters,
+/// backslashes, dot segments, or NTFS Alternate Data Streams (`::$DATA`).
 fn fold_path_for_security_check(norm_vpath: &str) -> String {
-    let mut out = String::with_capacity(norm_vpath.len());
-    for ch in norm_vpath.trim_start_matches('/').chars() {
-        // Strip Unicode zero-width / soft-hyphen / BOM / format / variation selectors
-        if matches!(
-            ch,
-            '\u{00AD}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{FE00}'..='\u{FE0F}'
-                | '\u{FEFF}'
-        ) {
+    let mut folded = String::with_capacity(norm_vpath.len());
+    for ch in norm_vpath.chars() {
+        if is_ignorable_security_char(ch) {
             continue;
         }
         match ch {
+            '\\' => folded.push('/'),
             // Explicit APFS / Unicode case-folding ASCII equivalents
-            '\u{212A}' => out.push('k'), // KELVIN SIGN -> k
-            '\u{017F}' => out.push('s'), // LATIN SMALL LETTER LONG S -> s
+            '\u{212A}' => folded.push('k'), // KELVIN SIGN -> k
+            '\u{017F}' => folded.push('s'), // LATIN SMALL LETTER LONG S -> s
             // Fullwidth ASCII forms (！..～) -> ASCII
             '\u{FF01}'..='\u{FF5E}' => {
                 if let Some(ascii) = char::from_u32(ch as u32 - 0xFEE0) {
-                    out.push(ascii.to_ascii_lowercase());
+                    let c = ascii.to_ascii_lowercase();
+                    folded.push(if c == '\\' { '/' } else { c });
                 }
             }
             other => {
                 for lc in other.to_lowercase() {
-                    out.push(lc);
+                    folded.push(lc);
                 }
             }
         }
     }
-    // Also normalize Windows-style trailing dots/spaces on each segment
-    out.split('/')
-        .map(|seg| seg.trim_end_matches(['.', ' ']))
-        .collect::<Vec<_>>()
-        .join("/")
+
+    // Resolve slashes, dot segments, NTFS Alternate Data Streams (`:stream`), and
+    // Windows trailing dots/spaces AFTER invisible-char stripping and case folding.
+    let mut segs: Vec<&str> = Vec::new();
+    for raw_seg in folded.split('/') {
+        if raw_seg.is_empty() || raw_seg == "." {
+            continue;
+        }
+        if raw_seg == ".." {
+            segs.pop();
+            continue;
+        }
+        let without_ads = raw_seg.split(':').next().unwrap_or(raw_seg);
+        let cleaned = without_ads.trim_end_matches(['.', ' ']);
+        if !cleaned.is_empty() {
+            segs.push(cleaned);
+        }
+    }
+    segs.join("/")
 }
 
 /// Returns `true` if a normalized relative virtual path targets a deferred host-execution
@@ -244,7 +275,7 @@ pub struct SecretInjectionRule {
 }
 
 /// Network access control policy.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NetworkPolicy {
     /// Default-deny: if false, direct outbound sockets are blocked by the kernel.
     pub allow_direct_network: bool,
@@ -269,22 +300,6 @@ pub struct NetworkPolicy {
     /// Authenticated sender identity stamped on messages published to the inter-sandbox bus.
     #[serde(default)]
     pub bus_sender_id: Option<String>,
-}
-
-impl Default for NetworkPolicy {
-    fn default() -> Self {
-        Self {
-            allow_direct_network: false,
-            allowed_domains: Vec::new(),
-            allow_loopback: false,
-            allow_private_ips: false,
-            proxy_port: None,
-            proxy_socket_path: None,
-            secret_rules: Vec::new(),
-            allowed_bus_channels: Vec::new(),
-            bus_sender_id: None,
-        }
-    }
 }
 
 /// Hard resource guardrails that keep the host responsive even with 1,000+ sandboxes.
@@ -373,7 +388,7 @@ impl SandboxPolicy {
     }
 
     pub fn with_timeout(mut self, dur: Duration) -> Self {
-        self.limits.timeout_ms = dur.as_millis().max(1) as u64;
+        self.limits.timeout_ms = dur.as_millis().clamp(1, u64::MAX as u128) as u64;
         self
     }
 
@@ -471,6 +486,68 @@ impl SandboxPolicy {
         if self.limits.max_pids == 0 {
             return Err(PolicyError::Invalid("max_pids must be > 0".into()));
         }
+        for (k, v) in &self.env {
+            if k.is_empty() || k.contains('=') || k.contains('\0') {
+                return Err(PolicyError::Invalid(format!("invalid env key: {k:?}")));
+            }
+            if v.contains('\0') {
+                return Err(PolicyError::Invalid(format!(
+                    "env value for {k} must not contain NUL bytes"
+                )));
+            }
+        }
+        for domain in &self.network.allowed_domains {
+            if !is_valid_domain_pattern(domain) {
+                return Err(PolicyError::Invalid(format!(
+                    "invalid allowed_domains pattern: {domain:?}"
+                )));
+            }
+        }
+        for rule in &self.network.secret_rules {
+            if rule.env_var.is_empty() || rule.env_var.contains('=') || rule.env_var.contains('\0')
+            {
+                return Err(PolicyError::Invalid(format!(
+                    "invalid secret env_var: {:?}",
+                    rule.env_var
+                )));
+            }
+            if rule.placeholder.is_empty()
+                || rule
+                    .placeholder
+                    .bytes()
+                    .any(|b| b == 0 || b == b'\r' || b == b'\n')
+            {
+                return Err(PolicyError::Invalid(format!(
+                    "secret placeholder for {} must be non-empty and free of CR/LF/NUL",
+                    rule.env_var
+                )));
+            }
+            if rule
+                .real_value
+                .bytes()
+                .any(|b| b == 0 || b == b'\r' || b == b'\n')
+            {
+                return Err(PolicyError::Invalid(format!(
+                    "secret real_value for {} must not contain CR/LF/NUL",
+                    rule.env_var
+                )));
+            }
+            if rule.allowed_hosts.is_empty() {
+                return Err(PolicyError::Invalid(format!(
+                    "secret rule for {} must specify at least one allowed host",
+                    rule.env_var
+                )));
+            }
+            for host in &rule.allowed_hosts {
+                let trimmed = host.trim();
+                if trimmed == "*" || !is_valid_domain_pattern(trimmed) {
+                    return Err(PolicyError::Invalid(format!(
+                        "invalid secret allowed_host {host:?} for {} (bare '*' is forbidden)",
+                        rule.env_var
+                    )));
+                }
+            }
+        }
         if self.tier == IsolationTier::MicroVm {
             if !self.fs.read_only_paths.is_empty() || !self.fs.read_write_paths.is_empty() {
                 return Err(PolicyError::Invalid(
@@ -512,7 +589,10 @@ impl SandboxPolicy {
                 }
             }
             #[cfg(all(unix, not(target_os = "macos")))]
-            env.insert("PATH".into(), "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".into());
+            env.insert(
+                "PATH".into(),
+                "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".into(),
+            );
             #[cfg(windows)]
             env.insert(
                 "PATH".into(),
@@ -540,9 +620,12 @@ impl SandboxPolicy {
 
         if let Some(port) = self.network.proxy_port {
             let url = format!("http://127.0.0.1:{port}");
-            env.entry("HTTP_PROXY".into()).or_insert_with(|| url.clone());
-            env.entry("HTTPS_PROXY".into()).or_insert_with(|| url.clone());
-            env.entry("http_proxy".into()).or_insert_with(|| url.clone());
+            env.entry("HTTP_PROXY".into())
+                .or_insert_with(|| url.clone());
+            env.entry("HTTPS_PROXY".into())
+                .or_insert_with(|| url.clone());
+            env.entry("http_proxy".into())
+                .or_insert_with(|| url.clone());
             env.entry("https_proxy".into()).or_insert(url);
         }
         if let Some(ref sock) = self.network.proxy_socket_path {
@@ -553,105 +636,182 @@ impl SandboxPolicy {
     }
 }
 
-/// Match a hostname against an allowlist pattern (`api.openai.com` or `*.openai.com`).
-pub fn domain_matches(pattern: &str, host: &str) -> bool {
-    let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if p == "*" {
+fn normalize_valid_host(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return None;
+    }
+    // Strip at most ONE trailing FQDN dot.
+    let s = raw.strip_suffix('.').unwrap_or(raw);
+    if s.is_empty() || s.len() > 253 {
+        return None;
+    }
+    // Allow valid IPv4/IPv6 literals (with or without brackets).
+    let ip_candidate = s
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(s);
+    if ip_candidate.parse::<std::net::IpAddr>().is_ok() {
+        return Some(ip_candidate.to_ascii_lowercase());
+    }
+    // Otherwise require strict ASCII DNS label syntax (rejecting @, /, :, ?, #, .., leading dot).
+    let lower = s.to_ascii_lowercase();
+    for label in lower.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return None;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return None;
+        }
+    }
+    Some(lower)
+}
+
+/// Validate a domain allowlist pattern (`*`, `*.example.com`, `api.openai.com`, or IP literal).
+pub fn is_valid_domain_pattern(pattern: &str) -> bool {
+    if pattern == "*" {
         return true;
     }
-    if let Some(suffix) = p.strip_prefix("*.") {
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        // Require a real DNS hostname suffix after `*.` (not empty, not `.`, not IP literal).
+        normalize_valid_host(suffix).is_some() && suffix.parse::<std::net::IpAddr>().is_err()
+    } else {
+        normalize_valid_host(pattern).is_some()
+    }
+}
+
+/// Match a hostname against an allowlist pattern (`api.openai.com`, `*.openai.com`, or `*`).
+pub fn domain_matches(pattern: &str, host: &str) -> bool {
+    let Some(h) = normalize_valid_host(host) else {
+        return false;
+    };
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(raw_suffix) = pattern.strip_prefix("*.") {
+        let Some(suffix) = normalize_valid_host(raw_suffix) else {
+            return false;
+        };
+        if raw_suffix.parse::<std::net::IpAddr>().is_ok() {
+            return false;
+        }
         h == suffix || h.ends_with(&format!(".{suffix}"))
     } else {
+        let Some(p) = normalize_valid_host(pattern) else {
+            return false;
+        };
         h == p
     }
 }
 
-/// Strip ANSI CSI (`\x1b[...`), OSC (`\x1b]...(\x07|\x1b\\)`), DCS/APC/PM, and
-/// dangerous C0 control characters (preserving `\n`, `\r`, `\t`) so sandbox output
-/// can never inject terminal escape sequences into the host TTY.
+/// Strip ANSI CSI (`\x1b[...`), OSC (`\x1b]...(\x07|\x1b\\)`), DCS/APC/PM/SOS,
+/// UTF-8 C1 controls (`U+0080..=U+009F`), DEL (`0x7F`), invalid UTF-8 bytes
+/// (preventing strip-then-coalesce UTF-8 C1 synthesis), and dangerous C0 control
+/// characters (preserving `\n`, `\r`, `\t`) so sandbox output can never inject
+/// terminal escape sequences into the host TTY.
 pub fn strip_ansi_escapes(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
+    // Sanitize to valid UTF-8 first so stray `0xC2` or raw `0x80..=0x9F` bytes
+    // can NEVER coalesce across stripped bytes into a live C1 control sequence.
+    let mut clean = String::with_capacity(input.len());
+    for chunk in input.utf8_chunks() {
+        clean.push_str(chunk.valid());
+    }
+    let bytes = clean.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
-    while i < input.len() {
-        let b = input[i];
+
+    fn consume_st_terminated(bytes: &[u8], mut i: usize) -> usize {
+        while i < bytes.len() {
+            match bytes[i] {
+                0x07 | 0x18 | 0x1A => {
+                    // BEL / CAN / SUB terminates string control sequence
+                    return i + 1;
+                }
+                0x1b if i + 1 < bytes.len() && bytes[i + 1] == b'\\' => {
+                    // 7-bit ST (ESC \)
+                    return i + 2;
+                }
+                0xC2 if i + 1 < bytes.len() && bytes[i + 1] == 0x9C => {
+                    // UTF-8 C1 ST (U+009C)
+                    return i + 2;
+                }
+                _ => i += 1,
+            }
+        }
+        i
+    }
+
+    while i < bytes.len() {
+        let b = bytes[i];
         if b == 0x1b {
             i += 1;
-            if i >= input.len() {
+            if i >= bytes.len() {
                 break;
             }
-            match input[i] {
+            match bytes[i] {
                 b'[' => {
-                    // CSI: ESC [ params intermediate final (0x40..=0x7E)
+                    // CSI: ESC [ params/intermediates until final byte (0x40..=0x7E) or CAN/SUB
                     i += 1;
-                    while i < input.len() {
-                        let c = input[i];
+                    while i < bytes.len() {
+                        let c = bytes[i];
                         i += 1;
-                        if (0x40..=0x7E).contains(&c) {
+                        if (0x40..=0x7E).contains(&c) || c == 0x18 || c == 0x1A {
                             break;
                         }
                     }
                 }
                 b']' | b'P' | b'_' | b'^' | b'X' => {
-                    // OSC / DCS / APC / PM / SOS: terminated by BEL (0x07) or ST (ESC \)
-                    i += 1;
-                    while i < input.len() {
-                        if input[i] == 0x07 {
-                            i += 1;
-                            break;
-                        }
-                        if input[i] == 0x1b && i + 1 < input.len() && input[i + 1] == b'\\' {
-                            i += 2;
-                            break;
-                        }
+                    // OSC / DCS / APC / PM / SOS
+                    i = consume_st_terminated(bytes, i + 1);
+                }
+                0x20..=0x2F => {
+                    // nF ESC sequence: intermediate bytes (0x20..=0x2F) followed by one final char
+                    while i < bytes.len() && (0x20..=0x2F).contains(&bytes[i]) {
                         i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                        while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                            i += 1;
+                        }
                     }
                 }
                 _ => {
-                    // 2-byte ESC sequence
+                    // 2-byte ESC sequence (consume full UTF-8 scalar so we never split a char)
                     i += 1;
+                    while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                        i += 1;
+                    }
                 }
             }
-        } else if b == 0xC2 && i + 1 < input.len() && (0x80..=0x9F).contains(&input[i + 1]) {
-            // UTF-8 encoded C1 control characters (U+0080..=U+009F) without corrupting
-            // multi-byte UTF-8 letters whose continuation byte happens to be 0x9B (e.g. `ś` = C5 9B).
-            let c1 = input[i + 1];
+        } else if b == 0xC2 && i + 1 < bytes.len() && (0x80..=0x9F).contains(&bytes[i + 1]) {
+            // UTF-8 encoded C1 control characters (U+0080..=U+009F)
+            let c1 = bytes[i + 1];
             i += 2;
             match c1 {
                 0x9B => {
-                    // C1 CSI (U+009B): consume params/intermediates until final byte 0x40..=0x7E
-                    while i < input.len() {
-                        let c = input[i];
+                    // C1 CSI (U+009B)
+                    while i < bytes.len() {
+                        let c = bytes[i];
                         i += 1;
-                        if (0x40..=0x7E).contains(&c) {
+                        if (0x40..=0x7E).contains(&c) || c == 0x18 || c == 0x1A {
                             break;
                         }
                     }
                 }
                 0x9D | 0x90 | 0x98 | 0x9E | 0x9F => {
-                    // C1 OSC / DCS / SOS / PM / APC: terminated by BEL, ESC \, or C1 ST (C2 9C)
-                    while i < input.len() {
-                        if input[i] == 0x07 {
-                            i += 1;
-                            break;
-                        }
-                        if input[i] == 0x1b && i + 1 < input.len() && input[i + 1] == b'\\' {
-                            i += 2;
-                            break;
-                        }
-                        if input[i] == 0xC2 && i + 1 < input.len() && input[i + 1] == 0x9C {
-                            i += 2;
-                            break;
-                        }
-                        i += 1;
-                    }
+                    // C1 OSC / DCS / SOS / PM / APC
+                    i = consume_st_terminated(bytes, i);
                 }
-                _ => {
-                    // Drop other C1 control characters
-                }
+                _ => {}
             }
-        } else if b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t') {
-            // Drop raw C0 control chars like BEL, BS, etc.
+        } else if (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7F {
+            // Drop raw C0 control chars and DEL (0x7F)
             i += 1;
         } else {
             out.push(b);
@@ -735,5 +895,129 @@ mod tests {
         assert!(domain_matches("*.openai.com", "api.openai.com"));
         assert!(domain_matches("*.openai.com", "openai.com"));
         assert!(!domain_matches("*.openai.com", "notopenai.com"));
+    }
+
+    #[test]
+    fn fuzz_strip_ansi_never_leaves_esc_c0_c1_or_del() {
+        // Explicit strip-then-coalesce UTF-8 C1 synthesis attacks
+        let coalesce_osc = b"ok\xC2\x00\x9D52;c;ZWF2aWw=\x07done";
+        assert_eq!(strip_ansi_escapes(coalesce_osc), b"ok52;c;ZWF2aWw=done");
+        let coalesce_csi = b"ok\xC2\x01\x9B31mred";
+        assert_eq!(strip_ansi_escapes(coalesce_csi), b"ok31mred");
+        // nF ESC sequence (ESC ( B), CAN terminator, and DEL (0x7F)
+        assert_eq!(
+            strip_ansi_escapes(b"a\x1b(Bb\x7fc\x1b]0;title\x18d"),
+            b"abcd"
+        );
+
+        // Deterministic PRNG fuzz across 1,000 adversarial random payloads
+        let mut seed: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u8 = || -> u8 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 56) as u8
+        };
+        let alphabet: &[u8] = &[
+            0x00, 0x07, 0x08, 0x09, 0x0A, 0x0D, 0x18, 0x1A, 0x1B, 0x20, 0x28, 0x30, 0x5B, 0x5C,
+            0x5D, 0x61, 0x6D, 0x7F, 0x80, 0x9B, 0x9C, 0x9D, 0xC2, 0xC5, 0xFF,
+        ];
+        for case in 0..1_000 {
+            let len = (next_u8() as usize) % 96;
+            let mut input = Vec::with_capacity(len);
+            for _ in 0..len {
+                input.push(alphabet[(next_u8() as usize) % alphabet.len()]);
+            }
+            let out = strip_ansi_escapes(&input);
+            let s = std::str::from_utf8(&out)
+                .unwrap_or_else(|e| panic!("case {case}: non-UTF-8 output {out:?}: {e}"));
+            for ch in s.chars() {
+                let code = ch as u32;
+                assert!(
+                    !((code < 0x20 && !matches!(ch, '\n' | '\r' | '\t'))
+                        || code == 0x7F
+                        || (0x80..=0x9F).contains(&code)),
+                    "case {case}: escaped control char U+{code:04X} in output {s:?} (input={input:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_deferred_exec_path_blocks_unicode_backslash_dots_and_ads() {
+        for bypass in [
+            ".git/hooks/pre-commit:Zone.Identifier",
+            ".git\\hooks\\post-checkout",
+            "src/../.git/config",
+            "src/./.git/hooks/pre-push",
+            ".git/\u{034F}config",
+            ".git/\u{180E}hooks/pre-commit",
+            ".git/\u{E0001}config",
+            ".vs\u{200C}code/tasks.json",
+            "sub\\..\\.envrc:$DATA",
+        ] {
+            assert!(
+                is_deferred_exec_path(bypass),
+                "deferred-exec check MUST block {bypass:?}"
+            );
+        }
+        assert!(!is_deferred_exec_path("src/app.rs"));
+        assert!(!is_deferred_exec_path("docs/readme.md"));
+    }
+
+    #[test]
+    fn fuzz_domain_matches_and_policy_validate_reject_malformed_inputs() {
+        for bad in [
+            "",
+            "*.",
+            "*..",
+            "api..openai.com",
+            "api.openai.com..",
+            "user@api.openai.com",
+            "api.openai.com:443",
+            "api.openai.com/v1",
+            "api.openai.com?x=1",
+            "api.openai.com#frag",
+            "api openai.com",
+            "api.openai.com\r\n",
+            "-bad.example.com",
+            "bad-.example.com",
+        ] {
+            assert!(
+                !is_valid_domain_pattern(bad),
+                "is_valid_domain_pattern MUST reject {bad:?}"
+            );
+            assert!(
+                !domain_matches(bad, "api.openai.com"),
+                "domain_matches MUST NOT match malformed pattern {bad:?}"
+            );
+        }
+        assert!(is_valid_domain_pattern("api.openai.com"));
+        assert!(is_valid_domain_pattern("*.openai.com"));
+        assert!(is_valid_domain_pattern("*"));
+        assert!(is_valid_domain_pattern("127.0.0.1"));
+        assert!(is_valid_domain_pattern("::1"));
+
+        // SandboxPolicy::validate rejects bare "*" secret host, CRLF secrets, empty placeholders, NUL env
+        let p_wild = SandboxPolicy::strict().inject_secret("K", "PH", "real", vec!["*".into()]);
+        assert!(p_wild.validate().is_err());
+
+        let p_crlf = SandboxPolicy::strict().inject_secret(
+            "K",
+            "PH",
+            "real\r\nX-Evil: 1",
+            vec!["api.openai.com".into()],
+        );
+        assert!(p_crlf.validate().is_err());
+
+        let p_empty_ph =
+            SandboxPolicy::strict().inject_secret("K", "", "real", vec!["api.openai.com".into()]);
+        assert!(p_empty_ph.validate().is_err());
+
+        let p_nul_env = SandboxPolicy::strict().with_env("BAD\0KEY", "v");
+        assert!(p_nul_env.validate().is_err());
+
+        let p_bad_dom = SandboxPolicy::strict().allow_domain("https://api.openai.com");
+        assert!(p_bad_dom.validate().is_err());
     }
 }

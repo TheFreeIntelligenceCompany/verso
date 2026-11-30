@@ -12,7 +12,7 @@ use crate::assets::ResolvedVmAssets;
 use crate::egress_relay::VmEgressRelay;
 #[cfg(target_os = "macos")]
 use crate::protocol::{
-    GuestExecMeta, GuestExecRequest, WorkspaceBundle, WorkspaceDelta, read_exec_response,
+    GuestExecMeta, GuestExecRequest, WorkspaceBundle, WorkspaceDelta, read_exec_response_bounded,
     read_ready, read_workspace_delta, write_exec_request, write_workspace_bundle,
 };
 #[cfg(target_os = "macos")]
@@ -22,7 +22,7 @@ use std::fs;
 #[cfg(target_os = "macos")]
 use std::io::{self, Read};
 #[cfg(target_os = "macos")]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 #[cfg(target_os = "macos")]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(target_os = "macos")]
@@ -30,9 +30,9 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::{Child, Command, Stdio};
 #[cfg(target_os = "macos")]
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 #[cfg(target_os = "macos")]
 use std::thread;
 #[cfg(target_os = "macos")]
@@ -41,12 +41,45 @@ use std::time::{Duration, Instant};
 use verso_sys::ExecOutput;
 
 #[cfg(target_os = "macos")]
-static VM_SEQ: AtomicU64 = AtomicU64::new(1);
+struct RunDirGuard(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for RunDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn create_private_run_dir() -> io::Result<RunDirGuard> {
+    for _ in 0..16 {
+        let mut rnd = [0u8; 8];
+        let rc = unsafe { libc::getentropy(rnd.as_mut_ptr() as *mut libc::c_void, rnd.len()) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+        // macOS `sun_path` limit is 104 bytes (`$TMPDIR` is ~50 bytes), so place per-VM
+        // private `0700` Unix sockets under `/tmp/vvm-<16hex>/` (~26 bytes total)!
+        let run_dir = PathBuf::from(format!("/tmp/vvm-{hex}"));
+        match fs::DirBuilder::new().mode(0o700).create(&run_dir) {
+            Ok(()) => {
+                fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700))?;
+                return Ok(RunDirGuard(run_dir));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create unique private microVM runtime directory",
+    ))
+}
 
 #[cfg(target_os = "macos")]
 struct HelperGuard {
     child: Child,
-    run_dir: PathBuf,
     _liveness_pipe: Option<std::process::ChildStdin>,
 }
 
@@ -57,7 +90,6 @@ impl Drop for HelperGuard {
         self._liveness_pipe = None;
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.run_dir);
     }
 }
 
@@ -110,16 +142,12 @@ pub fn run_macos_microvm(
     })?;
 
     let _ = scratch_root;
-    let seq = VM_SEQ.fetch_add(1, Ordering::Relaxed);
-    // macOS `sun_path` limit is 104 bytes (`$TMPDIR` is ~50 bytes), so place per-VM
-    // private `0700` Unix sockets under `/tmp/vvm-<pid>-<seq>/` (~24 bytes total)!
-    let run_dir = PathBuf::from(format!("/tmp/vvm-{}-{seq}", std::process::id()));
-    fs::create_dir_all(&run_dir)?;
-    let _ = fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700));
+    let run_dir_guard = create_private_run_dir()?;
+    let run_dir = run_dir_guard.0.clone();
 
     let ctrl_sock = run_dir.join("c.sock");
     let ctrl_listener = UnixListener::bind(&ctrl_sock)?;
-    let _ = fs::set_permissions(&ctrl_sock, fs::Permissions::from_mode(0o600));
+    fs::set_permissions(&ctrl_sock, fs::Permissions::from_mode(0o600))?;
 
     // Only start port-5001 egress relay when an authorized egress target is supplied!
     let _egress_relay = if let Some(ref target) = spec.egress_target {
@@ -145,6 +173,9 @@ pub fn run_macos_microvm(
 
     if let Some(ref initrd) = assets.initrd {
         cmd.arg("--initrd").arg(initrd);
+    } else if assets.rootfs.is_some() {
+        cmd.arg("--boot-args")
+            .arg("console=hvc0 root=/dev/vda ro init=/init quiet loglevel=3 panic=-1");
     }
     if let Some(ref rootfs) = assets.rootfs {
         cmd.arg("--rootfs").arg(rootfs);
@@ -171,21 +202,24 @@ pub fn run_macos_microvm(
 
     let mut guard = HelperGuard {
         child,
-        run_dir: run_dir.clone(),
         _liveness_pipe: liveness_pipe,
     };
 
-    // Independent host-side deadline covering boot + sync-in + exec + sync-out
+    // Independent host-side deadline covering boot + sync-in + exec + sync-out.
+    // Watchdog MUST be cancelled & joined BEFORE `guard` reaps `helper_pid` so the
+    // OS can never recycle `helper_pid` into an unrelated process!
     let total_deadline_ms = spec.policy.limits.timeout_ms.saturating_add(15_000);
-    let done = Arc::new(AtomicBool::new(false));
+    let wd_state = Arc::new((Mutex::new(false), Condvar::new()));
     let timed_out_host = Arc::new(AtomicBool::new(false));
-    let done_bg = Arc::clone(&done);
+    let wd_bg = Arc::clone(&wd_state);
     let to_bg = Arc::clone(&timed_out_host);
     let watchdog = thread::spawn(move || {
-        let start = Instant::now();
-        let limit = Duration::from_millis(total_deadline_ms);
-        while !done_bg.load(Ordering::Acquire) {
-            if start.elapsed() >= limit {
+        let (lock, cvar) = &*wd_bg;
+        let deadline = Instant::now() + Duration::from_millis(total_deadline_ms);
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let now = Instant::now();
+            if now >= deadline {
                 to_bg.store(true, Ordering::Release);
                 if helper_pid > 0 {
                     unsafe {
@@ -194,14 +228,18 @@ pub fn run_macos_microvm(
                 }
                 break;
             }
-            thread::sleep(Duration::from_millis(25));
+            let (g, _) = cvar
+                .wait_timeout(done, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            done = g;
         }
     });
 
     let result = (|| -> VmResult<(ExecOutput, WorkspaceDelta)> {
         let mut stream =
             accept_with_timeout(&ctrl_listener, &mut guard.child, Duration::from_secs(15))?;
-        let io_timeout = Duration::from_millis(spec.policy.limits.timeout_ms.saturating_add(10_000));
+        let io_timeout =
+            Duration::from_millis(spec.policy.limits.timeout_ms.saturating_add(10_000));
         let _ = stream.set_read_timeout(Some(io_timeout));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
@@ -232,15 +270,22 @@ pub fn run_macos_microvm(
         };
         write_exec_request(&mut stream, &req)?;
 
-        let out = read_exec_response(&mut stream)?;
+        let out = read_exec_response_bounded(&mut stream, spec.policy.limits.max_output_bytes)?;
         let delta = read_workspace_delta(&mut stream)?;
         Ok((out, delta))
     })();
 
-    done.store(true, Ordering::Release);
+    // Cancel & join watchdog BEFORE dropping `guard` (eliminates PID-reuse kill race!)
+    {
+        let (lock, cvar) = &*wd_state;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
+    let _ = watchdog.join();
     drop(guard._liveness_pipe.take());
     drop(guard);
-    let _ = watchdog.join();
+    drop(_egress_relay);
+    drop(run_dir_guard);
     let helper_stderr = stderr_thread.join().unwrap_or_default();
 
     if timed_out_host.load(Ordering::Acquire) {

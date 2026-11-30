@@ -2,8 +2,8 @@
 //! - TrustedBSD Seatbelt MAC with **minimal named `mach-lookup` allowlist**
 //!   (blocks LaunchServices `open`, pasteboard `pbcopy`/`pbpaste`, Keychain
 //!   `SecurityServer`, `tccd`, `iokit-open`, and cross-sandbox signals).
-//! - **Chromium-style Precompiled Seatbelt Profile Cache** (`sandbox_compile_string`
-//!   + `sandbox_apply` + `sandbox_extension_issue_file` / `sandbox_extension_consume`),
+//! - **Chromium-style Precompiled Seatbelt Profile Cache** (`sandbox_compile_string` +
+//!   `sandbox_apply` + `sandbox_extension_issue_file` / `sandbox_extension_consume`),
 //!   eliminating the ~8–12 ms per-launch SBPL compilation cost (with safe fallback
 //!   to `sandbox_init`).
 //! - **Apple Silicon E-Core Pinning & I/O Throttling** (`pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND)`
@@ -91,7 +91,9 @@ fn libsandbox_api() -> Option<&'static LibSandboxApi> {
         let free_profile = if p_free.is_null() {
             None
         } else {
-            Some(std::mem::transmute::<*mut libc::c_void, FreeProfileFn>(p_free))
+            Some(std::mem::transmute::<*mut libc::c_void, FreeProfileFn>(
+                p_free,
+            ))
         };
         Some(LibSandboxApi {
             compile_string: std::mem::transmute::<*mut libc::c_void, CompileStringFn>(p_compile),
@@ -103,9 +105,9 @@ fn libsandbox_api() -> Option<&'static LibSandboxApi> {
 }
 
 /// Process-wide cache of precompiled Seatbelt bytecode handles (`sandbox_compile_string`).
-/// Compiled handles live for the duration of the process so `sandbox_apply` takes ~0.3 ms!
-/// Once the 128-entry cap is reached, returns `None` so callers fall back to `sandbox_init`
-/// cleanly without ever leaking compiled handles.
+/// Compiled handles are reused across executions so `sandbox_apply` takes ~0.3 ms.
+/// Bounded to 128 entries; once full, returns `None` so callers fall back to `sandbox_init`
+/// without leaking handles.
 fn compiled_profile_handle(profile: &str) -> Option<usize> {
     static CACHE: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
     let api = libsandbox_api()?;
@@ -250,7 +252,6 @@ pub fn generate_sbpl_profile(
            (sysctl-name \"kern.thread_groups_supported\")\n\
            (sysctl-name \"kern.safeboot\")\n\
            (sysctl-name \"kern.singleuser\")\n\
-           (sysctl-name \"kern.bootargs\")\n\
          )\n",
     );
     sb.push_str("(deny sysctl-read (sysctl-name-prefix \"kern.proc\"))\n");
@@ -286,11 +287,29 @@ pub fn generate_sbpl_profile(
             "/opt/homebrew",
             "/private/etc",
             "/private/var/db",
-            "/dev",
+            "/dev/fd",
         ] {
             sb.push_str(&format!(
                 "(allow file-read* (subpath \"{}\"))\n",
                 escape_sbpl(sys_path)
+            ));
+        }
+        // Explicitly allow ONLY safe device nodes (NOT `(subpath "/dev")`, which would
+        // permit reading host user interactive PTYs under `/dev/ttys*`!).
+        for dev_lit in [
+            "/dev",
+            "/dev/null",
+            "/dev/zero",
+            "/dev/random",
+            "/dev/urandom",
+            "/dev/dtracehelper",
+            "/dev/stdin",
+            "/dev/stdout",
+            "/dev/stderr",
+        ] {
+            sb.push_str(&format!(
+                "(allow file-read* (literal \"{}\"))\n",
+                escape_sbpl(dev_lit)
             ));
         }
         for lit in [
@@ -367,9 +386,7 @@ pub fn generate_sbpl_profile(
     } else if let Some(ref sock) = policy.network.proxy_socket_path {
         let p = canonical_or_raw(sock);
         let esc = escape_sbpl(&p.to_string_lossy());
-        sb.push_str(&format!(
-            "(allow network-outbound (literal \"{esc}\"))\n"
-        ));
+        sb.push_str(&format!("(allow network-outbound (literal \"{esc}\"))\n"));
     } else if let Some(port) = policy.network.proxy_port {
         sb.push_str(&format!(
             "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
@@ -381,6 +398,23 @@ pub fn generate_sbpl_profile(
     sb
 }
 
+fn setrlimit_clamped(resource: libc::c_int, soft: u64, hard: u64) {
+    unsafe {
+        let mut cur: libc::rlimit = std::mem::zeroed();
+        let (eff_soft, eff_hard) = if libc::getrlimit(resource, &mut cur) == 0 {
+            let h = hard.min(cur.rlim_max);
+            (soft.min(h), h)
+        } else {
+            (soft, hard)
+        };
+        let lim = libc::rlimit {
+            rlim_cur: eff_soft,
+            rlim_max: eff_hard,
+        };
+        let _ = libc::setrlimit(resource, &lim);
+    }
+}
+
 /// Apply POSIX `setrlimit`, Apple Silicon E-core background QoS, and disk I/O throttling.
 pub fn apply_resource_limits(policy: &SandboxPolicy) {
     unsafe {
@@ -390,24 +424,23 @@ pub fn apply_resource_limits(policy: &SandboxPolicy) {
             let _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE);
             let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
         }
-
-        let cpu = libc::rlimit {
-            rlim_cur: policy.limits.max_cpu_secs,
-            rlim_max: policy.limits.max_cpu_secs.saturating_add(5),
-        };
-        let _ = libc::setrlimit(libc::RLIMIT_CPU, &cpu);
-
-        let nofile = libc::rlimit {
-            rlim_cur: policy.limits.max_open_files,
-            rlim_max: policy.limits.max_open_files,
-        };
-        let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &nofile);
     }
+    setrlimit_clamped(
+        libc::RLIMIT_CPU,
+        policy.limits.max_cpu_secs,
+        policy.limits.max_cpu_secs.saturating_add(5),
+    );
+    setrlimit_clamped(
+        libc::RLIMIT_NOFILE,
+        policy.limits.max_open_files,
+        policy.limits.max_open_files,
+    );
+    setrlimit_clamped(libc::RLIMIT_CORE, 0, 0);
 }
 
 /// Inspect `/dev/fd` in the parent (before `fork()`) to determine the highest open FD,
-/// adding headroom for concurrent threads while avoiding blind scans past `4096` or
-/// missing high-numbered FDs when `RLIMIT_NOFILE > 4096`.
+/// adding headroom for concurrent threads while avoiding blind scans past `65_536` or
+/// truncating `RLIM_INFINITY` via `as i32`.
 fn compute_max_fd_to_scan() -> i32 {
     let mut highest: i32 = 1024;
     if let Ok(entries) = fs::read_dir("/dev/fd") {
@@ -422,7 +455,7 @@ fn compute_max_fd_to_scan() -> i32 {
     }
     let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
     let rlim_cap = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0 {
-        (rlim.rlim_cur as i32).clamp(1024, 65_536)
+        rlim.rlim_cur.clamp(1024, 65_536) as i32
     } else {
         4096
     };
@@ -451,6 +484,21 @@ pub fn confine_current_process(
     policy: &SandboxPolicy,
     extra_rw_paths: &[PathBuf],
 ) -> SysResult<()> {
+    policy
+        .validate()
+        .map_err(|e| SysError::ConfinementFailed(e.to_string()))?;
+    for (label, path) in [("workspace_root", workspace_root), ("tmp_dir", tmp_dir)] {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(SysError::ConfinementFailed(format!(
+                "refusing symlink {label}: {}",
+                path.display()
+            )));
+        }
+    }
+    let max_fd = compute_max_fd_to_scan();
+    close_extra_fds(max_fd);
     apply_resource_limits(policy);
 
     let profile = generate_sbpl_profile(
@@ -572,8 +620,8 @@ impl IsolationBackend for MacOsSeatbeltBackend {
                 &[],
                 false,
             );
-            let cached = libsandbox_api()
-                .and_then(|api| compiled_profile_handle(&prof).map(|h| (api, h)));
+            let cached =
+                libsandbox_api().and_then(|api| compiled_profile_handle(&prof).map(|h| (api, h)));
             let c_prof = CString::new(prof)
                 .map_err(|_| SysError::ConfinementFailed("nul byte in SBPL profile".into()))?;
             Some((cached, c_prof))
@@ -641,10 +689,10 @@ impl IsolationBackend for MacOsSeatbeltBackend {
                 }
 
                 if let Some((cached, ref c_prof)) = fallback_profile {
-                    if let Some((api, handle)) = cached {
-                        if (api.apply)(handle as *mut libc::c_void) == 0 {
-                            return Ok(());
-                        }
+                    if let Some((api, handle)) = cached
+                        && (api.apply)(handle as *mut libc::c_void) == 0
+                    {
+                        return Ok(());
                     }
                     let mut err_buf: *mut libc::c_char = std::ptr::null_mut();
                     let rc = sandbox_init(c_prof.as_ptr(), 0, &mut err_buf);

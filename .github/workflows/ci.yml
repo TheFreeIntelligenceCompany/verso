@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt-doc-and-zero-bloat:
+    name: Format, Docs & Zero-Bloat Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Verify zero verso-vm leakage in default build
+        run: |
+          if cargo tree -p verso-cli | grep -q verso-vm; then
+            echo "ERROR: verso-vm leaked into default verso-cli dependency tree!" >&2
+            exit 1
+          fi
+
+      - name: Build docs (default + microvm)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo doc --no-deps
+          cargo doc --workspace --features verso-runtime/microvm,verso-cli/microvm --no-deps
+
+  test-and-lint:
+    name: Clippy & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (default core + microvm + verso-vm)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy -p verso-vm --all-targets -- -D warnings
+          cargo clippy -p verso-cli --features microvm --all-targets -- -D warnings
+
+      - name: Test default workspace
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test
+
+      - name: Test optional microvm crates
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo test -p verso-vm
+          cargo test -p verso-cli --features microvm
+
+      - name: Check Rust examples compile
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --examples
+
+  check-windows:
+    name: Windows Check & Core Unit Tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check all targets on Windows
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --all-targets
+
+      - name: Run cross-platform unit tests on Windows
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test -p verso-policy -p verso-net

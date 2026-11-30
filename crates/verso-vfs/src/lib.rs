@@ -71,7 +71,10 @@ mod tests {
         let mut vfs = VirtualFs::empty(store);
         vfs.write_bytes("small.txt", b"hi").unwrap();
         assert!(vfs.truncate("small.txt", 10 * 1024 * 1024 * 1024).is_err());
-        assert!(vfs.write_at("small.txt", 10 * 1024 * 1024 * 1024, b"x").is_err());
+        assert!(
+            vfs.write_at("small.txt", 10 * 1024 * 1024 * 1024, b"x")
+                .is_err()
+        );
     }
 
     #[test]
@@ -86,7 +89,10 @@ mod tests {
         std::fs::hard_link(&protected, root.join("alias.txt")).unwrap();
 
         safe_fs::safe_write_file(&root, "alias.txt", b"NEW_DATA", 0o644).unwrap();
-        assert_eq!(std::fs::read_to_string(root.join("alias.txt")).unwrap(), "NEW_DATA");
+        assert_eq!(
+            std::fs::read_to_string(root.join("alias.txt")).unwrap(),
+            "NEW_DATA"
+        );
         assert_eq!(
             std::fs::read_to_string(&protected).unwrap(),
             "UNTOUCHED",
@@ -185,7 +191,11 @@ mod tests {
             .write_bytes("extra.txt", b"only in branch 1")
             .unwrap();
 
-        assert!(root.read_to_string("src/lib.rs").unwrap().contains("\"v1\""));
+        assert!(
+            root.read_to_string("src/lib.rs")
+                .unwrap()
+                .contains("\"v1\"")
+        );
         assert!(
             forks[0]
                 .read_to_string("src/lib.rs")
@@ -197,7 +207,11 @@ mod tests {
 
         root.write_bytes("src/lib.rs", b"broken").unwrap();
         root.restore("v1").unwrap();
-        assert!(root.read_to_string("src/lib.rs").unwrap().contains("\"v1\""));
+        assert!(
+            root.read_to_string("src/lib.rs")
+                .unwrap()
+                .contains("\"v1\"")
+        );
     }
 
     #[test]
@@ -212,10 +226,8 @@ mod tests {
         let shared_a = Arc::new(RwLock::new(vfs_a));
         let shared_b = Arc::new(RwLock::new(vfs_b));
 
-        let mnt_dir = std::env::temp_dir().join(format!(
-            "verso-mux-nfs-test-{}",
-            std::process::id()
-        ));
+        let mnt_dir =
+            std::env::temp_dir().join(format!("verso-mux-nfs-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&mnt_dir);
 
         let mux = MultiplexedNfsMount::start(&mnt_dir, true)
@@ -303,13 +315,28 @@ mod tests {
 
         // Commit all 4 transformations onto host `base` and verify exact state!
         vfs.commit_to_host(&base).unwrap();
-        assert!(!base.join("del_dir").exists(), "non-empty dir must be deleted on commit");
-        assert!(!base.join("opaque_dir/old.txt").exists(), "old file must not survive opaque dir commit");
-        assert_eq!(std::fs::read_to_string(base.join("opaque_dir/new.txt")).unwrap(), "new");
+        assert!(
+            !base.join("del_dir").exists(),
+            "non-empty dir must be deleted on commit"
+        );
+        assert!(
+            !base.join("opaque_dir/old.txt").exists(),
+            "old file must not survive opaque dir commit"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("opaque_dir/new.txt")).unwrap(),
+            "new"
+        );
         assert!(base.join("d2f").is_file());
-        assert_eq!(std::fs::read_to_string(base.join("d2f")).unwrap(), "now-file");
+        assert_eq!(
+            std::fs::read_to_string(base.join("d2f")).unwrap(),
+            "now-file"
+        );
         assert!(base.join("f2d").is_dir());
-        assert_eq!(std::fs::read_to_string(base.join("f2d/child.txt")).unwrap(), "child");
+        assert_eq!(
+            std::fs::read_to_string(base.join("f2d/child.txt")).unwrap(),
+            "child"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -322,7 +349,8 @@ mod tests {
         assert!(BlobHash::from_hex(&multibyte_64).is_none());
 
         // 2. BlobStore spill reload verifies SHA-256 integrity and rejects corrupted disk blobs!
-        let spill_dir = std::env::temp_dir().join(format!("verso-spill-chk-{}", std::process::id()));
+        let spill_dir =
+            std::env::temp_dir().join(format!("verso-spill-chk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&spill_dir);
         {
             let store = BlobStore::with_limits(1024 * 1024, Some(spill_dir.clone()));
@@ -332,7 +360,10 @@ mod tests {
             let p = spill_dir.join(&hex[..2]).join(&hex[2..]);
             if p.exists() {
                 std::fs::write(&p, b"tampered-bytes").unwrap();
-                assert!(store.get(&h1).is_none(), "corrupted spill blob must be rejected");
+                assert!(
+                    store.get(&h1).is_none(),
+                    "corrupted spill blob must be rejected"
+                );
             }
         }
         let _ = std::fs::remove_dir_all(&spill_dir);
@@ -357,14 +388,21 @@ mod tests {
 
         // Base deny_paths hides secret_dir completely
         assert!(vfs.read_bytes("secret_dir/key.txt").is_err());
-        assert!(!vfs.list_dir_names("").unwrap().contains(&"secret_dir".to_string()));
+        assert!(
+            !vfs.list_dir_names("")
+                .unwrap()
+                .contains(&"secret_dir".to_string())
+        );
         // Intermediate base symlink cannot disclose outside directory entries!
         #[cfg(unix)]
         assert!(vfs.list_dir_names("escape_link").is_err());
 
         // Self-nesting rename("a", "a/b") fails cleanly instead of overflowing stack
         vfs.mkdir_p("a").unwrap();
-        assert!(matches!(vfs.rename("a", "a/b"), Err(VfsError::InvalidPath(_))));
+        assert!(matches!(
+            vfs.rename("a", "a/b"),
+            Err(VfsError::InvalidPath(_))
+        ));
 
         // Renaming dir over non-empty dir returns NotEmpty
         vfs.write_bytes("a/x.txt", b"x").unwrap();
@@ -373,7 +411,8 @@ mod tests {
         assert!(matches!(vfs.rename("a", "b"), Err(VfsError::NotEmpty(_))));
 
         // Preserve executable mode on write_bytes + preserve trailing space in filename
-        vfs.write_bytes_with_mode("run.sh", b"#!/bin/sh\n", 0o755).unwrap();
+        vfs.write_bytes_with_mode("run.sh", b"#!/bin/sh\n", 0o755)
+            .unwrap();
         vfs.write_bytes("run.sh", b"#!/bin/sh\necho hi\n").unwrap();
         assert_eq!(vfs.metadata("run.sh").unwrap().mode, 0o755);
         vfs.write_bytes("notes.txt ", b"trailing-space").unwrap();
@@ -384,7 +423,10 @@ mod tests {
         // commit cleanly even on case-insensitive APFS!
         std::fs::create_dir_all(base.join("mydir")).unwrap();
         std::fs::write(base.join("mydir/a.txt"), "dir-content").unwrap();
-        assert!(!vfs.exists("MYDIR"), "case-sensitive VFS must not report MYDIR before rename");
+        assert!(
+            !vfs.exists("MYDIR"),
+            "case-sensitive VFS must not report MYDIR before rename"
+        );
         vfs.rename("mydir", "MYDIR").unwrap();
         vfs.rename("readme.md", "README.md").unwrap();
         vfs.commit_to_host(&base).unwrap();
@@ -396,7 +438,10 @@ mod tests {
             std::fs::read_to_string(base.join("MYDIR/a.txt")).unwrap(),
             "dir-content"
         );
-        assert!(!base.join("MYDIR/mydir").exists(), "must not nest mydir inside MYDIR");
+        assert!(
+            !base.join("MYDIR/mydir").exists(),
+            "must not nest mydir inside MYDIR"
+        );
 
         // safe_remove_tree_nofollow unlinks a symlink WITHOUT deleting its host target!
         #[cfg(unix)]
@@ -405,7 +450,10 @@ mod tests {
             std::os::unix::fs::symlink(&outside, &link_tmp).unwrap();
             safe_fs::safe_remove_tree_nofollow(&link_tmp).unwrap();
             assert!(!link_tmp.exists());
-            assert!(outside.join("leak.txt").exists(), "host target must survive symlink removal!");
+            assert!(
+                outside.join("leak.txt").exists(),
+                "host target must survive symlink removal!"
+            );
             assert!(matches!(
                 safe_fs::open_root_dir(&base.join("escape_link")),
                 Err(VfsError::SymlinkEscape(_))

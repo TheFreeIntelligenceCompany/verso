@@ -18,22 +18,25 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use verso_sys::ExecOutput;
 use verso_sys::process::wait_with_limits;
+use verso_vm::protocol::{
+    GuestExecRequest, GuestReady, MAX_PATH_DEPTH, MAX_SYNC_ENTRIES, MAX_SYNC_TOTAL_BYTES,
+    MAX_VM_FILE_BYTES, SyncDirEntry, SyncFileEntry, WorkspaceBundle, WorkspaceDelta,
+    read_exec_request, read_workspace_bundle, write_error, write_exec_response, write_ready,
+    write_workspace_delta,
+};
 #[cfg(target_os = "linux")]
 use verso_vm::protocol::{VSOCK_CONTROL_PORT, VSOCK_EGRESS_PORT, VSOCK_HOST_CID};
-use verso_vm::protocol::{
-    GuestExecRequest, GuestReady, MAX_SYNC_ENTRIES, MAX_SYNC_TOTAL_BYTES, MAX_VM_FILE_BYTES,
-    SyncDirEntry, SyncFileEntry, WorkspaceBundle, WorkspaceDelta, read_exec_request,
-    read_workspace_bundle, write_error, write_exec_response, write_ready, write_workspace_delta,
-};
+
+const MAX_GUEST_RELAY_CONNS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileStamp {
@@ -368,21 +371,21 @@ where
 
     let out = run_command_in_guest(workspace_dir, &req);
 
-    // Reap & kill any detached descendants before scanning workspace diff
-    if std::process::id() == 1 {
-        #[cfg(target_os = "linux")]
-        terminate_all_guest_descendants();
-    }
-
     drop(_egress_guard);
 
     match out {
         Ok(exec_out) => {
-            let delta = compute_delta(workspace_dir, &baseline)?;
+            let delta = match compute_delta(workspace_dir, &baseline) {
+                Ok(d) => d,
+                Err(e) => {
+                    let msg = format!("workspace sync-out failed: {e}");
+                    let _ = write_error(stream, &msg);
+                    return Err(io::Error::other(msg));
+                }
+            };
             write_exec_response(stream, &exec_out, None)
                 .map_err(|e| io::Error::other(e.to_string()))?;
-            write_workspace_delta(stream, &delta)
-                .map_err(|e| io::Error::other(e.to_string()))?;
+            write_workspace_delta(stream, &delta).map_err(|e| io::Error::other(e.to_string()))?;
             Ok(())
         }
         Err(err_msg) => {
@@ -401,15 +404,12 @@ where
 }
 
 fn materialize_bundle(workspace_dir: &Path, bundle: &WorkspaceBundle) -> io::Result<()> {
+    // 1. Create all directories first with writable permissions so files inside can be written
     for d in &bundle.dirs {
         let p = workspace_dir.join(&d.path);
         fs::create_dir_all(&p)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(d.mode & 0o777));
-        }
     }
+    // 2. Write all files and set their final modes
     for f in &bundle.files {
         let p = workspace_dir.join(&f.path);
         if let Some(parent) = p.parent() {
@@ -420,6 +420,21 @@ fn materialize_bundle(workspace_dir: &Path, bundle: &WorkspaceBundle) -> io::Res
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&p, fs::Permissions::from_mode(f.mode & 0o777));
+        }
+    }
+    // 3. Apply directory modes deepest-first so read-only (e.g. 0555) parent dirs don't block children
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut dirs_by_depth: Vec<&SyncDirEntry> = bundle.dirs.iter().collect();
+        dirs_by_depth.sort_by(|a, b| {
+            let da = a.path.bytes().filter(|&c| c == b'/').count();
+            let db = b.path.bytes().filter(|&c| c == b'/').count();
+            db.cmp(&da).then_with(|| b.path.cmp(&a.path))
+        });
+        for d in dirs_by_depth {
+            let p = workspace_dir.join(&d.path);
+            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(d.mode & 0o777));
         }
     }
     Ok(())
@@ -446,26 +461,33 @@ fn scan_dir_rec(
     out: &mut BTreeMap<String, FileStamp>,
     depth: usize,
 ) -> io::Result<()> {
-    if depth > 64 {
-        return Ok(());
+    if depth >= MAX_PATH_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("workspace directory nesting exceeds {MAX_PATH_DEPTH} levels"),
+        ));
     }
     let rd = match fs::read_dir(dir) {
         Ok(r) => r,
-        Err(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
-    for entry in rd.flatten() {
-        if out.len() >= MAX_SYNC_ENTRIES {
-            break;
-        }
+    for entry_res in rd {
+        let entry = entry_res?;
         let path = entry.path();
         let Ok(rel_os) = path.strip_prefix(root) else {
             continue;
         };
         let Some(rel) = rel_os.to_str() else {
-            continue;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("non-UTF-8 path in workspace: {}", path.display()),
+            ));
         };
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
         };
         // Skip symlinks, FIFOs, sockets, device nodes
         if meta.file_type().is_symlink() {
@@ -480,6 +502,12 @@ fn scan_dir_rec(
         let mode = if meta.is_dir() { 0o755 } else { 0o644 };
 
         if meta.is_dir() {
+            if out.len() >= MAX_SYNC_ENTRIES {
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!("workspace entry count exceeds {MAX_SYNC_ENTRIES}"),
+                ));
+            }
             out.insert(
                 rel.to_string(),
                 FileStamp {
@@ -489,33 +517,61 @@ fn scan_dir_rec(
                 },
             );
             scan_dir_rec(root, &path, out, depth + 1)?;
-        } else if meta.is_file() && (meta.len() as usize) <= MAX_VM_FILE_BYTES {
-            if let Ok(bytes) = fs::read(&path) {
-                out.insert(
-                    rel.to_string(),
-                    FileStamp {
-                        is_dir: false,
-                        mode,
-                        sha256: hash_bytes(&bytes),
-                    },
-                );
+        } else if meta.is_file() {
+            if out.len() >= MAX_SYNC_ENTRIES {
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!("workspace entry count exceeds {MAX_SYNC_ENTRIES}"),
+                ));
             }
+            if meta.len() > MAX_VM_FILE_BYTES as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!(
+                        "workspace file '{}' ({} bytes) exceeds {MAX_VM_FILE_BYTES} byte limit",
+                        rel,
+                        meta.len()
+                    ),
+                ));
+            }
+            let bytes = fs::read(&path)?;
+            out.insert(
+                rel.to_string(),
+                FileStamp {
+                    is_dir: false,
+                    mode,
+                    sha256: hash_bytes(&bytes),
+                },
+            );
         }
     }
     Ok(())
 }
 
-fn compute_delta(root: &Path, baseline: &BTreeMap<String, FileStamp>) -> io::Result<WorkspaceDelta> {
+fn compute_delta(
+    root: &Path,
+    baseline: &BTreeMap<String, FileStamp>,
+) -> io::Result<WorkspaceDelta> {
     let current = scan_workspace_stamps(root)?;
     let mut delta = WorkspaceDelta::default();
     let mut total_bytes = 0usize;
 
     // 1. Deleted entries (or type flips)
     for (rel, prev) in baseline {
-        match current.get(rel) {
-            None => delta.deleted.push(rel.clone()),
-            Some(now) if now.is_dir != prev.is_dir => delta.deleted.push(rel.clone()),
-            _ => {}
+        let should_delete = match current.get(rel) {
+            None => true,
+            Some(now) if now.is_dir != prev.is_dir => true,
+            _ => false,
+        };
+        if should_delete {
+            total_bytes = total_bytes.saturating_add(rel.len());
+            if total_bytes > MAX_SYNC_TOTAL_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!("workspace diff exceeds {MAX_SYNC_TOTAL_BYTES} byte budget"),
+                ));
+            }
+            delta.deleted.push(rel.clone());
         }
     }
 
@@ -524,7 +580,20 @@ fn compute_delta(root: &Path, baseline: &BTreeMap<String, FileStamp>) -> io::Res
         if baseline.get(rel) == Some(now) {
             continue;
         }
+        if delta.deleted.len() + delta.dirs.len() + delta.files.len() >= MAX_SYNC_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("workspace diff exceeds {MAX_SYNC_ENTRIES} entries"),
+            ));
+        }
         if now.is_dir {
+            total_bytes = total_bytes.saturating_add(rel.len());
+            if total_bytes > MAX_SYNC_TOTAL_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!("workspace diff exceeds {MAX_SYNC_TOTAL_BYTES} byte budget"),
+                ));
+            }
             delta.dirs.push(SyncDirEntry {
                 path: rel.clone(),
                 mode: now.mode,
@@ -532,14 +601,19 @@ fn compute_delta(root: &Path, baseline: &BTreeMap<String, FileStamp>) -> io::Res
         } else {
             let bytes = fs::read(root.join(rel))?;
             if bytes.len() > MAX_VM_FILE_BYTES
-                || total_bytes.saturating_add(bytes.len()) > MAX_SYNC_TOTAL_BYTES
+                || total_bytes
+                    .saturating_add(rel.len())
+                    .saturating_add(bytes.len())
+                    > MAX_SYNC_TOTAL_BYTES
             {
                 return Err(io::Error::new(
                     io::ErrorKind::FileTooLarge,
                     format!("workspace diff exceeds {MAX_SYNC_TOTAL_BYTES} byte budget"),
                 ));
             }
-            total_bytes += bytes.len();
+            total_bytes = total_bytes
+                .saturating_add(rel.len())
+                .saturating_add(bytes.len());
             delta.files.push(SyncFileEntry {
                 path: rel.clone(),
                 mode: now.mode,
@@ -547,10 +621,19 @@ fn compute_delta(root: &Path, baseline: &BTreeMap<String, FileStamp>) -> io::Res
             });
         }
     }
+    if delta.deleted.len() + delta.dirs.len() + delta.files.len() > MAX_SYNC_ENTRIES {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("workspace diff exceeds {MAX_SYNC_ENTRIES} entries"),
+        ));
+    }
     Ok(delta)
 }
 
-fn run_command_in_guest(workspace_dir: &Path, req: &GuestExecRequest) -> Result<ExecOutput, String> {
+fn run_command_in_guest(
+    workspace_dir: &Path,
+    req: &GuestExecRequest,
+) -> Result<ExecOutput, String> {
     let started = Instant::now();
     let mut cmd = Command::new(&req.meta.program);
     cmd.args(&req.meta.args)
@@ -575,6 +658,11 @@ fn run_command_in_guest(workspace_dir: &Path, req: &GuestExecRequest) -> Result<
                 if libc::setsid() < 0 {
                     let _ = libc::setpgid(0, 0);
                 }
+                let zero = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                let _ = libc::setrlimit(libc::RLIMIT_CORE, &zero);
                 if max_cpu > 0 {
                     let cpu = libc::rlimit {
                         rlim_cur: max_cpu,
@@ -629,6 +717,13 @@ fn run_command_in_guest(workspace_dir: &Path, req: &GuestExecRequest) -> Result<
     )
     .map_err(|e| e.to_string());
 
+    // Kill and reap all detached grandchildren BEFORE joining `stdin_writer` so a
+    // background grandchild holding stdin open can never wedge the guest!
+    if std::process::id() == 1 {
+        #[cfg(target_os = "linux")]
+        terminate_all_guest_descendants();
+    }
+
     if let Some(t) = stdin_writer {
         let _ = t.join();
     }
@@ -649,36 +744,59 @@ impl GuestLoopbackRelay {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let dialer = Arc::new(dialer);
+        let active = Arc::new(AtomicUsize::new(0));
 
-        let handle = thread::spawn(move || {
-            while !stop_bg.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((mut client, _)) => {
-                        let _ = client.set_nonblocking(false);
-                        let _ = client.set_nodelay(true);
-                        let d = Arc::clone(&dialer);
-                        thread::spawn(move || {
-                            if let Ok(mut up) = d()
-                                && let Ok(mut up_write) = up.try_clone_box()
-                                && let Ok(mut c_read) = client.try_clone()
-                            {
-                                let t = thread::spawn(move || {
-                                    let _ = io::copy(&mut c_read, &mut up_write);
-                                    up_write.shutdown_write();
-                                });
-                                let _ = io::copy(&mut up, &mut client);
-                                let _ = client.shutdown(std::net::Shutdown::Write);
-                                let _ = t.join();
+        let handle = thread::Builder::new()
+            .name("verso-guest-relay".into())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut client, _)) => {
+                            if active.fetch_add(1, Ordering::AcqRel) >= MAX_GUEST_RELAY_CONNS {
+                                active.fetch_sub(1, Ordering::AcqRel);
+                                drop(client);
+                                continue;
                             }
-                        });
+                            let _ = client.set_nonblocking(false);
+                            let _ = client.set_nodelay(true);
+                            let _ = client.set_read_timeout(Some(Duration::from_secs(35)));
+                            let _ = client.set_write_timeout(Some(Duration::from_secs(35)));
+                            let d = Arc::clone(&dialer);
+                            let act = Arc::clone(&active);
+                            if thread::Builder::new()
+                                .spawn(move || {
+                                    struct Guard(Arc<AtomicUsize>);
+                                    impl Drop for Guard {
+                                        fn drop(&mut self) {
+                                            self.0.fetch_sub(1, Ordering::AcqRel);
+                                        }
+                                    }
+                                    let _g = Guard(act);
+                                    if let Ok(mut up) = d()
+                                        && let Ok(mut up_write) = up.try_clone_box()
+                                        && let Ok(mut c_read) = client.try_clone()
+                                        && let Ok(t) = thread::Builder::new().spawn(move || {
+                                            let _ = io::copy(&mut c_read, &mut up_write);
+                                            up_write.shutdown_write();
+                                        })
+                                    {
+                                        let _ = io::copy(&mut up, &mut client);
+                                        let _ = client.shutdown(std::net::Shutdown::Write);
+                                        let _ = t.join();
+                                    }
+                                })
+                                .is_err()
+                            {
+                                active.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
                     }
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
                 }
-            }
-        });
+            })?;
 
         Ok(Self {
             port,
@@ -691,7 +809,6 @@ impl GuestLoopbackRelay {
 impl Drop for GuestLoopbackRelay {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(("127.0.0.1", self.port));
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -702,7 +819,7 @@ impl Drop for GuestLoopbackRelay {
 fn bootstrap_linux_pid1() {
     use std::ffi::CString;
 
-    fn do_mount(src: &str, target: &str, fstype: &str, data: Option<&str>) {
+    fn do_mount(src: &str, target: &str, fstype: &str, flags: libc::c_ulong, data: Option<&str>) {
         let _ = fs::create_dir_all(target);
         let c_src = CString::new(src).unwrap();
         let c_tgt = CString::new(target).unwrap();
@@ -713,7 +830,7 @@ fn bootstrap_linux_pid1() {
                 c_src.as_ptr(),
                 c_tgt.as_ptr(),
                 c_fs.as_ptr(),
-                0,
+                flags,
                 c_data
                     .as_ref()
                     .map(|c| c.as_ptr() as *const libc::c_void)
@@ -722,11 +839,23 @@ fn bootstrap_linux_pid1() {
         }
     }
 
-    do_mount("proc", "/proc", "proc", None);
-    do_mount("sysfs", "/sys", "sysfs", None);
-    do_mount("devtmpfs", "/dev", "devtmpfs", None);
-    do_mount("tmpfs", "/tmp", "tmpfs", Some("mode=1777,size=128m"));
-    do_mount("tmpfs", "/workspace", "tmpfs", Some("mode=0755,size=128m"));
+    do_mount("proc", "/proc", "proc", 0, None);
+    do_mount("sysfs", "/sys", "sysfs", 0, None);
+    do_mount("devtmpfs", "/dev", "devtmpfs", 0, None);
+    do_mount(
+        "tmpfs",
+        "/tmp",
+        "tmpfs",
+        libc::MS_NOSUID | libc::MS_NODEV,
+        Some("mode=1777,size=128m,nr_inodes=16384"),
+    );
+    do_mount(
+        "tmpfs",
+        "/workspace",
+        "tmpfs",
+        libc::MS_NOSUID | libc::MS_NODEV,
+        Some("mode=0755,size=128m,nr_inodes=16384"),
+    );
 
     // Bring up private loopback `lo` (`127.0.0.1`)
     unsafe {
@@ -770,10 +899,7 @@ fn load_vsock_modules_if_needed() {
             .collect();
         mods.sort();
         for m in mods {
-            let _ = Command::new("/bin/busybox")
-                .arg("insmod")
-                .arg(&m)
-                .status();
+            let _ = Command::new("/bin/busybox").arg("insmod").arg(&m).status();
         }
     }
 }
@@ -784,10 +910,16 @@ fn terminate_all_guest_descendants() {
     unsafe {
         let _ = libc::kill(-1, libc::SIGKILL);
         let mut status: libc::c_int = 0;
-        let deadline = Instant::now() + Duration::from_millis(200);
+        let deadline = Instant::now() + Duration::from_millis(250);
         while Instant::now() < deadline {
-            if libc::waitpid(-1, &mut status, libc::WNOHANG) <= 0 {
+            let rc = libc::waitpid(-1, &mut status, libc::WNOHANG);
+            if rc < 0 {
+                // ECHILD: no more descendants exist
                 break;
+            }
+            if rc == 0 {
+                // Descendants still exiting after SIGKILL; yield briefly and re-check
+                thread::sleep(Duration::from_millis(1));
             }
         }
     }

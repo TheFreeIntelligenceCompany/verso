@@ -13,13 +13,14 @@ use verso_policy::{FsBridgeMode, SandboxPolicy};
 use verso_runtime::{RuntimeConfig, VersoRuntime};
 
 fn make_test_runtime(tag: &str) -> std::sync::Arc<VersoRuntime> {
-    let mut cfg = RuntimeConfig::default();
-    cfg.scratch_root = std::env::temp_dir().join(format!(
-        "verso-redteam-{tag}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&cfg.scratch_root);
-    cfg.warm_pool_size = 0;
+    let scratch_root =
+        std::env::temp_dir().join(format!("verso-redteam-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch_root);
+    let cfg = RuntimeConfig {
+        scratch_root,
+        warm_pool_size: 0,
+        ..RuntimeConfig::default()
+    };
     VersoRuntime::new(cfg).expect("init runtime")
 }
 
@@ -60,8 +61,14 @@ fn redteam_02_deferred_exec_git_hooks_and_config_poisoning_blocked() {
     let mut sb = rt.create_empty(SandboxPolicy::strict()).unwrap();
 
     // Direct VFS write attempts
-    assert!(sb.write_file(".git/hooks/pre-commit", b"#!/bin/sh\nid\n").is_err());
-    assert!(sb.write_file(".git/config", b"[core]\nfsmonitor = pwn\n").is_err());
+    assert!(
+        sb.write_file(".git/hooks/pre-commit", b"#!/bin/sh\nid\n")
+            .is_err()
+    );
+    assert!(
+        sb.write_file(".git/config", b"[core]\nfsmonitor = pwn\n")
+            .is_err()
+    );
     assert!(sb.write_file(".vscode/tasks.json", b"{}").is_err());
     assert!(sb.write_file(".bashrc", b"echo pwn").is_err());
     assert!(sb.write_file(".envrc", b"pwn").is_err());
@@ -167,7 +174,10 @@ fn redteam_05_macos_mach_lookup_launchservices_pasteboard_keychain_blocked() {
 
     // Pasteboard must be blocked
     let pb = sb.exec("/usr/bin/pbpaste", &[], None).unwrap();
-    assert!(!pb.success(), "pbpaste must be blocked by minimal mach-lookup");
+    assert!(
+        !pb.success(),
+        "pbpaste must be blocked by minimal mach-lookup"
+    );
 
     // LaunchServices (`open`) must be blocked
     let open = sb
@@ -213,7 +223,10 @@ fn redteam_07_egress_broker_blocks_ssrf_smuggling_unauth_and_secret_exfil() {
             .unwrap();
         let mut resp = String::new();
         let _ = s.read_to_string(&mut resp);
-        assert!(resp.starts_with("HTTP/1.1 407"), "expected 407, got: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 407"),
+            "expected 407, got: {resp}"
+        );
     }
 
     // Register a sandbox with strict anti-SSRF (allow_private_ips = false)
@@ -240,7 +253,10 @@ fn redteam_07_egress_broker_blocks_ssrf_smuggling_unauth_and_secret_exfil() {
         s.write_all(req.as_bytes()).unwrap();
         let mut resp = String::new();
         let _ = s.read_to_string(&mut resp);
-        assert!(resp.starts_with("HTTP/1.1 403"), "SSRF metadata must be 403: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "SSRF metadata must be 403: {resp}"
+        );
     }
 
     // 3. SSRF to host loopback 127.0.0.1 -> 403 Forbidden!
@@ -252,7 +268,10 @@ fn redteam_07_egress_broker_blocks_ssrf_smuggling_unauth_and_secret_exfil() {
         s.write_all(req.as_bytes()).unwrap();
         let mut resp = String::new();
         let _ = s.read_to_string(&mut resp);
-        assert!(resp.starts_with("HTTP/1.1 403"), "SSRF loopback must be 403: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "SSRF loopback must be 403: {resp}"
+        );
     }
 
     // 4. Host/URI authority mismatch (HTTP smuggling) -> 400 Bad Request!
@@ -264,7 +283,10 @@ fn redteam_07_egress_broker_blocks_ssrf_smuggling_unauth_and_secret_exfil() {
         s.write_all(req.as_bytes()).unwrap();
         let mut resp = String::new();
         let _ = s.read_to_string(&mut resp);
-        assert!(resp.starts_with("HTTP/1.1 400"), "Host mismatch must be 400: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "Host mismatch must be 400: {resp}"
+        );
     }
 
     // 5. Conflicting duplicate Content-Length headers -> 400 Bad Request!
@@ -276,7 +298,10 @@ fn redteam_07_egress_broker_blocks_ssrf_smuggling_unauth_and_secret_exfil() {
         s.write_all(req.as_bytes()).unwrap();
         let mut resp = String::new();
         let _ = s.read_to_string(&mut resp);
-        assert!(resp.starts_with("HTTP/1.1 400"), "Conflicting CL must be 400: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "Conflicting CL must be 400: {resp}"
+        );
     }
 
     // 6. Real secret NEVER appears in sandbox child env; only placeholder does!
@@ -284,7 +309,11 @@ fn redteam_07_egress_broker_blocks_ssrf_smuggling_unauth_and_secret_exfil() {
     let mut sb = rt.create_empty(pol).unwrap();
     let env_out = sb.bash("env").unwrap();
     assert!(env_out.success());
-    assert!(env_out.stdout_str().contains("OPENAI_API_KEY=verso-placeholder-key"));
+    assert!(
+        env_out
+            .stdout_str()
+            .contains("OPENAI_API_KEY=verso-placeholder-key")
+    );
     assert!(!env_out.stdout_str().contains("sk-live-secret-123"));
 }
 
@@ -377,7 +406,10 @@ fn integration_10_decoupled_external_typo_binary_runs_confined_in_verso() {
         return;
     };
     if !typo_bin.is_file() {
-        eprintln!("skipping external typo binary test (binary not found at {})", typo_bin.display());
+        eprintln!(
+            "skipping external typo binary test (binary not found at {})",
+            typo_bin.display()
+        );
         return;
     }
 
@@ -473,7 +505,10 @@ fn redteam_11_egress_broker_blocks_path_traversal_reflection_and_header_flood() 
         s.write_all(req.as_bytes()).unwrap();
         let mut resp = String::new();
         let _ = s.read_to_string(&mut resp);
-        assert!(resp.contains("SAFE"), "path traversal bypassed secret scope: {resp}");
+        assert!(
+            resp.contains("SAFE"),
+            "path traversal bypassed secret scope: {resp}"
+        );
     }
 
     // 2. Encoded traversal `/v1/%2e%2e/admin` must NOT inject secret!
@@ -485,7 +520,10 @@ fn redteam_11_egress_broker_blocks_path_traversal_reflection_and_header_flood() 
         s.write_all(req.as_bytes()).unwrap();
         let mut resp = String::new();
         let _ = s.read_to_string(&mut resp);
-        assert!(resp.contains("SAFE"), "encoded traversal bypassed secret scope: {resp}");
+        assert!(
+            resp.contains("SAFE"),
+            "encoded traversal bypassed secret scope: {resp}"
+        );
     }
 
     // 3. Non-credential header `X-Echo` must NOT have secret substituted (anti-reflection)!
@@ -497,7 +535,10 @@ fn redteam_11_egress_broker_blocks_path_traversal_reflection_and_header_flood() 
         s.write_all(req.as_bytes()).unwrap();
         let mut resp = String::new();
         let _ = s.read_to_string(&mut resp);
-        assert!(resp.contains("SAFE"), "non-credential header reflected secret: {resp}");
+        assert!(
+            resp.contains("SAFE"),
+            "non-credential header reflected secret: {resp}"
+        );
     }
 
     // 4. Oversized newline-free request line rejected cleanly without OOM!
@@ -507,7 +548,10 @@ fn redteam_11_egress_broker_blocks_path_traversal_reflection_and_header_flood() 
         let _ = s.write_all(&flood);
         let mut resp = String::new();
         let _ = s.read_to_string(&mut resp);
-        assert!(resp.starts_with("HTTP/1.1 414"), "expected 414 on line flood, got: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 414"),
+            "expected 414 on line flood, got: {resp}"
+        );
     }
 
     handle.join().unwrap();
@@ -561,7 +605,10 @@ fn integration_13_jsonl_rpc_server_end_to_end() {
         })
         .collect();
     assert_eq!(by_id.len(), 7);
-    assert!(by_id.values().all(|v| v["ok"] == true), "rpc responses: {by_id:?}");
+    assert!(
+        by_id.values().all(|v| v["ok"] == true),
+        "rpc responses: {by_id:?}"
+    );
     assert_eq!(by_id[&5]["result"]["stdout"].as_str(), Some("hello verso"));
     assert_eq!(by_id[&6]["result"]["content"].as_str(), Some("hello world"));
 }
@@ -616,7 +663,11 @@ curl -sS --max-time 5 -X POST "$VERSO_BUS_URL/swarm-room" -d "task-from-alpha"
 "#,
         )
         .unwrap();
-    assert!(alpha_pub.success(), "alpha pub stderr={}", alpha_pub.stderr_str());
+    assert!(
+        alpha_pub.success(),
+        "alpha pub stderr={}",
+        alpha_pub.stderr_str()
+    );
 
     let beta_out = beta_handle.join().unwrap();
     assert!(
@@ -694,7 +745,10 @@ PY"#
     );
     let out = sb.bash(&script).unwrap();
     assert!(
-        out.success() && out.stdout_str().contains("LINUX_SECCOMP_AND_LANDLOCK_V6_VERIFIED"),
+        out.success()
+            && out
+                .stdout_str()
+                .contains("LINUX_SECCOMP_AND_LANDLOCK_V6_VERIFIED"),
         "stdout={} stderr={}",
         out.stdout_str(),
         out.stderr_str()
@@ -800,7 +854,10 @@ fn redteam_16_virtual_mount_rejects_unauthenticated_mount_and_git_indirection_bl
     sock.read_exact(&mut reply).unwrap();
     // Last 4 bytes of mount status (offset 24: xid, msg_type, reply_stat, verf_flav, verf_len, accept_stat, mount_status)
     let mount_status = u32::from_be_bytes(reply[24..28].try_into().unwrap());
-    assert_eq!(mount_status, 13, "unauthenticated MOUNT('/') must return NFS3ERR_ACCES (13), got {mount_status}");
+    assert_eq!(
+        mount_status, 13,
+        "unauthenticated MOUNT('/') must return NFS3ERR_ACCES (13), got {mount_status}"
+    );
     drop(sb);
     drop(rt);
 }
@@ -810,7 +867,10 @@ fn redteam_16_virtual_mount_rejects_unauthenticated_mount_and_git_indirection_bl
 fn redteam_17_optional_microvm_hardware_isolation_sync_and_airgap() {
     let status = verso_vm::inspect_vm_status();
     if !status.ready {
-        eprintln!("skipping live microVM test (assets not initialized): {:?}", status.notes);
+        eprintln!(
+            "skipping live microVM test (assets not initialized): {:?}",
+            status.notes
+        );
         return;
     }
     let rt = make_test_runtime("microvm-rt");
@@ -824,19 +884,80 @@ fn redteam_17_optional_microvm_hardware_isolation_sync_and_airgap() {
         .unwrap();
     assert!(out.success(), "stderr={}", out.stderr_str());
     let stdout = out.stdout_str();
-    assert!(stdout.contains("Linux"), "expected guest Linux kernel, got: {stdout}");
-    assert!(stdout.contains("from-host-vfs"), "expected synced input, got: {stdout}");
+    assert!(
+        stdout.contains("Linux"),
+        "expected guest Linux kernel, got: {stdout}"
+    );
+    assert!(
+        stdout.contains("from-host-vfs"),
+        "expected synced input, got: {stdout}"
+    );
     assert_eq!(sb.read_file("out.txt").unwrap(), "from-linux-vm");
     assert!(sb.list_dir("sub_empty").unwrap().is_empty());
 
     // Deferred-exec path written inside guest VM must fail closed transactionally!
-    let trap = sb.bash("mkdir -p .git/hooks && echo evil > .git/hooks/pre-commit && echo bad > out.txt");
-    assert!(trap.is_err(), "deferred-exec trap from guest microVM must be rejected!");
+    let trap =
+        sb.bash("mkdir -p .git/hooks && echo evil > .git/hooks/pre-commit && echo bad > out.txt");
+    assert!(
+        trap.is_err(),
+        "deferred-exec trap from guest microVM must be rejected!"
+    );
     assert_eq!(
         sb.read_file("out.txt").unwrap(),
         "from-linux-vm",
         "transactional VirtualFs rollback must preserve prior file state!"
     );
+}
+
+#[test]
+fn adversarial_18_virtual_only_rejects_exec_and_rpc_validates_strictly() {
+    use std::io::Cursor;
+    use verso_policy::FsBridgeMode;
+
+    let rt = VersoRuntime::new(RuntimeConfig {
+        warm_pool_size: 0,
+        enable_multiplexed_vfs: false,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+
+    // 1. FsBridgeMode::VirtualOnly allows fast VFS ops but rejects OS process exec!
+    let mut sb = rt
+        .create_empty(SandboxPolicy::strict().with_fs_mode(FsBridgeMode::VirtualOnly))
+        .unwrap();
+    sb.write_file("note.txt", b"vfs-only").unwrap();
+    assert_eq!(sb.read_file("note.txt").unwrap(), "vfs-only");
+    let err = sb.bash("cat note.txt").unwrap_err().to_string();
+    assert!(
+        err.contains("VirtualOnly"),
+        "VirtualOnly exec should fail cleanly, got: {err}"
+    );
+    drop(sb);
+
+    // 2. JSONL RPC strict create validation rejects bad timeout_ms, wildcard secret host, CRLF secrets
+    let script = concat!(
+        "{\"id\":1,\"op\":\"create\",\"timeout_ms\":0}\n",
+        "{\"id\":2,\"op\":\"create\",\"secrets\":[{\"env_var\":\"K\",\"host\":\"*\",\"value\":\"real\"}]}\n",
+        "{\"id\":3,\"op\":\"create\",\"secrets\":[{\"env_var\":\"K\",\"host\":\"api.openai.com\",\"value\":\"a\\r\\nb\"}]}\n",
+        "{\"id\":4,\"op\":\"create\",\"allowed_domains\":[\"https://api.openai.com\"]}\n",
+        "{\"id\":5,\"op\":\"create\",\"sender_id\":\"bad\\r\\nsender\"}\n",
+    );
+    let mut out_buf = Vec::new();
+    verso_runtime::serve_jsonl_rpc(rt, Cursor::new(script.as_bytes()), &mut out_buf).unwrap();
+    let lines: Vec<serde_json::Value> = String::from_utf8(out_buf)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 5);
+    for (idx, resp) in lines.iter().enumerate() {
+        assert_eq!(
+            resp["ok"],
+            false,
+            "RPC case {} should fail validation, got: {resp}",
+            idx + 1
+        );
+    }
 }
 
 fn base64_encode(input: &str) -> String {

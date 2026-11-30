@@ -215,6 +215,6 @@ println!("guest output: {}", out.stdout_str());
 ```
 
 Direct crate exports in `crates/verso-vm/src/lib.rs`:
-- `MicroVmExecutor::new() -> VmResult<Self>` and `MicroVmExecutor::exec(&self, spec: &VmExecSpec) -> VmResult<VmExecOutcome>`
-- `assets::inspect_vm_status() -> VmStatus` and `assets::discover_assets() -> VmResult<VmAssets>`
-- `protocol::{WorkspaceBundle, WorkspaceDelta, MAX_SYNC_ENTRIES, MAX_SYNC_TOTAL_BYTES}`
+- `MicroVmExecutor::new() -> Self` and `MicroVmExecutor::exec_with_workspace(&self, scratch_root: &Path, bundle: &WorkspaceBundle, spec: &VmExecSpec) -> VmResult<(ExecOutput, WorkspaceDelta)>`
+- `assets::inspect_vm_status() -> VmStatus` and `assets::resolve_and_verify_assets() -> Result<ResolvedVmAssets, String>`
+- `protocol::{WorkspaceBundle, WorkspaceDelta, MAX_PATH_DEPTH, MAX_SYNC_ENTRIES, MAX_SYNC_TOTAL_BYTES, MAX_VM_FILE_BYTES}`

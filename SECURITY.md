@@ -1,5 +1,7 @@
 # Verso Security Architecture & Threat Model
 
+> **Status:** Verso (`v0.1.0`) is **pre-1.0, unaudited software**. It has not undergone an independent third-party human security audit. Security properties are continuously tested via automated red-team, fuzz, and property suites in CI, alongside internal multi-model adversarial reviews. See Section 5 for honest platform caveats (notably Windows and Linux Firecracker).
+
 Verso is designed around **defense-in-depth, fail-closed OS kernel confinement, zero cross-tenant process reuse, zero-exposure host secret injection, and confused-deputy-proof host brokers**.
 
 ---
@@ -20,8 +22,8 @@ Verso defaults to **Tier 1 (`IsolationTier::NativeKernel`)** OS confinement behi
 
 For **hostile untrusted multi-tenant workloads** requiring hardware-virtualized kernel isolation, Verso also provides an **optional, zero-bloat Tier 2 (`IsolationTier::MicroVm`)** backend behind `--features microvm` (off by default — zero extra dependencies or entitlements in default builds; see [docs/microvm.md](docs/microvm.md)):
 - **macOS:** Dedicated ad-hoc signed Apple `Virtualization.framework` helper (`verso-vm-macos`, holding `com.apple.security.virtualization` outside the main `verso` binary) with a STDIN parent-liveness pipe (zero orphan VMs on host `SIGKILL`).
-- **Linux:** Pure-Rust Firecracker controller (`/dev/kvm` Unix API socket, `--seccomp-level 2`, optional `jailer`).
-- **Shared Linux guest PID 1 (`verso-guest-init`):** Static musl binary over `virtio-vsock` (port `5000` binary workspace sync with strict size/entry/path caps and transactional `VirtualFs::fork()` staging; zero guest NICs; optional port `5001` bounded `EgressBroker` relay preserving TLS 1.3 zero-exposure secret injection and `$VERSO_BUS_URL`).
+- **Linux:** Pure-Rust Firecracker controller (`/dev/kvm` Unix API socket; Firecracker's default seccomp enabled; fails closed if `VERSO_FIRECRACKER_JAILER` is set until jailer wrapping is implemented).
+- **Shared Linux guest PID 1 (`verso-guest-init`):** Static musl binary over `virtio-vsock` (port `5000` binary workspace sync with tight per-tag frame caps, `MAX_PATH_BYTES = 4096`, `MAX_SYNC_ENTRIES = 8,192`, `MAX_SYNC_TOTAL_BYTES = 64 MiB`, `MS_NOSUID | MS_NODEV` tmpfs mounts, and transactional `VirtualFs::fork()` staging; zero guest NICs; optional port `5001` bounded `EgressBroker` relay preserving TLS 1.3 zero-exposure secret injection and `$VERSO_BUS_URL`).
 - **Fail-closed:** Host `--allow-ro` / `read_only_paths` / `read_write_paths` / `allow_direct_network` are rejected on `IsolationTier::MicroVm`, and default builds without `--features microvm` return `SysError::UnsupportedTier` instead of silently downgrading. (`IsolationTier::Wasm` currently returns `SysError::UnsupportedTier`.)
 
 ---
@@ -32,8 +34,8 @@ For **hostile untrusted multi-tenant workloads** requiring hardware-virtualized 
 
 | Platform | Implemented Kernel Controls |
 |---|---|
-| **macOS (`macos.rs`)** | Default-deny Seatbelt SBPL (`(version 1)(deny default)`) compiled via `sandbox_compile_string` + applied via `sandbox_apply` (process-wide cache strictly bounded to `128` entries with zero handle leaks, using `sandbox_extension_issue_file`/`consume` for local workspaces & per-lease `tmp_dir`, with safe fallback to `sandbox_init`). **Minimal named `mach-lookup` allowlist** (blocks LaunchServices `open`, Pasteboard, Keychain `SecurityServer`, `tccd`, `cfprefsd`), **`(deny process-info*)` + `(allow process-info* (target same-sandbox))`** (blocks `KERN_PROCARGS2` / `proc_pidinfo` host & sibling env/argv scraping), minimal safe `sysctl-read` allowlist, **`/dev/tty` excluded from `file-write*`/`file-ioctl` + `setsid()`** (blocks `TIOCSTI` terminal injection), `(deny file-write-unlink/create)` on literal workspace/tmp roots, `(deny iokit-open)`, and `(deny signal (target others))`. Last-match-wins `(deny file-read*/write*)` for `deny_paths`, Apple Silicon E-core pinning (`QOS_CLASS_BACKGROUND`), disk throttling (`IOPOL_THROTTLE`), `RLIMIT_CPU`/`RLIMIT_NOFILE`, `/dev/fd`-informed `FD_CLOEXEC`-preserving FD closure, `killpg`, and 150 ms bounded pipe-drain preserving captured output (`process.rs`). |
-| **Linux (`linux.rs`)** | **Strictly fail-closed & async-signal-safe `pre_exec` (zero post-fork heap allocations):** `setsid()`, `PR_SET_NO_NEW_PRIVS`, unprivileged `CLONE_NEWUSER \| CLONE_NEWNET \| CLONE_NEWIPC \| CLONE_NEWUTS` (with private `lo`) whenever `!allow_direct_network` and not using host-TCP `proxy_port`. Dynamic **Landlock LSM ABI v1–v6** allowlist (ABI v4 TCP port scoping — fails closed if `proxy_port` without `proxy_socket_path` on ABI `< 4`; ABI v6 `LANDLOCK_SCOPE_SIGNAL` & `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`). **Seccomp-BPF** fail-closed on unsupported architectures (full 25-syscall denylist + `seccomp_data.arch` + x32 rejection on `x86_64`/`aarch64`). `RLIMIT_DATA`, `RLIMIT_CPU`, `RLIMIT_NOFILE`, `setpriority(10)`, `PR_SET_PDEATHSIG(SIGKILL)` in worker children, and `/proc/self/fd`-informed FD closure. |
+| **macOS (`macos.rs`)** | Default-deny Seatbelt SBPL (`(version 1)(deny default)`) compiled via `sandbox_compile_string` + applied via `sandbox_apply` (process-wide cache strictly bounded to `128` entries with zero handle leaks, using `sandbox_extension_issue_file`/`consume` for local workspaces & per-lease `tmp_dir`, with safe fallback to `sandbox_init`). **Minimal named `mach-lookup` allowlist** (blocks LaunchServices `open`, Pasteboard, Keychain `SecurityServer`, `tccd`, `cfprefsd`), **`(deny process-info*)` + `(allow process-info* (target same-sandbox))`** (blocks `KERN_PROCARGS2` / `proc_pidinfo` host & sibling env/argv scraping), minimal safe `sysctl-read` allowlist (excluding `kern.bootargs`), **explicit safe `/dev` device literals only** (blocking host `/dev/ttys*` PTY eavesdropping & `/dev/tty` `TIOCSTI` injection + `setsid()`), `(deny file-write-unlink/create)` on literal workspace/tmp roots, `(deny iokit-open)`, and `(deny signal (target others))`. Last-match-wins `(deny file-read*/write*)` for `deny_paths`, Apple Silicon E-core pinning (`QOS_CLASS_BACKGROUND`), disk throttling (`IOPOL_THROTTLE`), `RLIMIT_CORE=0`/`RLIMIT_CPU`/`RLIMIT_NOFILE`, `/dev/fd`-informed `FD_CLOEXEC`-preserving FD closure, `killpg`, and 150 ms bounded pipe-drain preserving captured output (`process.rs`). |
+| **Linux (`linux.rs`)** | **Strictly fail-closed & async-signal-safe `pre_exec` (zero post-fork heap allocations):** `setsid()`, `PR_SET_NO_NEW_PRIVS`, unprivileged `CLONE_NEWUSER \| CLONE_NEWNET \| CLONE_NEWIPC \| CLONE_NEWUTS` (with private `lo`) whenever `!allow_direct_network` and not using host-TCP `proxy_port`. Dynamic **Landlock LSM ABI v1–v6** allowlist (fails closed if any allowed path overlaps `deny_paths`; ABI v4 TCP bind/connect port scoping — fails closed if `proxy_port` without `proxy_socket_path` on ABI `< 4`; ABI v6 `LANDLOCK_SCOPE_SIGNAL` & `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`). **Seccomp-BPF** fail-closed on unsupported architectures (35-syscall denylist including `process_vm_readv`/`writev`, `kcmp`, and new mount APIs `open_tree`/`move_mount`/`fsopen`/`fsconfig`/`fsmount`/`fspick`/`mount_setattr` + `seccomp_data.arch` + x32 rejection on `x86_64`/`aarch64`). `RLIMIT_CORE=0`, `RLIMIT_DATA`, `RLIMIT_CPU`, `RLIMIT_NOFILE`, `setpriority(10)`, `PR_SET_PDEATHSIG(SIGKILL)` in worker children, and `/proc/self/fd`-informed FD closure. |
 | **Windows (`windows.rs`)** | **Fail-closed Win32 Job Objects:** `CreateJobObjectW` with `JOB_OBJECT_LIMIT_KILL_ON_CLOSE \| DIE_ON_UNHANDLED_EXCEPTION \| ACTIVE_PROCESS` (`max_pids`) + `JOB_OBJECT_LIMIT_JOB_MEMORY` (`max_memory_mib`), `CREATE_NO_WINDOW`, `BELOW_NORMAL_PRIORITY_CLASS`, and `TerminateJobObject` on drop. *(See Section 5 for remaining Windows AppContainer caveats.)* |
 
 > **Linux Landlock Path Allowlist Caveat:** Unlike macOS Seatbelt's last-match-wins `(deny ...)`, Linux Landlock is purely an allowlist without negative subtree exclusions. Verso never grants `$HOME` by default — avoid passing `$HOME` directly to `--allow-ro` on Linux.
@@ -66,7 +68,7 @@ For **hostile untrusted multi-tenant workloads** requiring hardware-virtualized 
 
 ## 3. Automated Red-Team & Integration Verification Suite (`crates/verso-runtime/tests/redteam.rs`)
 
-Run the default core suite (44 tests on macOS, 42 tests on Linux) or include the optional Tier 2 microVM suite (48 tests total with `--features microvm`):
+Run the default core suite (58 tests on macOS, 55 tests on Linux) or include the optional Tier 2 microVM suite (64 tests on macOS / 61 on Linux with `--features microvm` + `-p verso-vm`):
 
 ```sh
 # Default zero-bloat core suite
@@ -75,6 +77,7 @@ RUSTFLAGS="-D warnings" cargo test -- --nocapture
 # Optional Tier 2 microVM tests (verso-vm + redteam_17 + microvm CLI checks)
 RUSTFLAGS="-D warnings" cargo test -p verso-vm
 RUSTFLAGS="-D warnings" cargo test -p verso-runtime --features microvm -- --nocapture
+RUSTFLAGS="-D warnings" cargo test -p verso-cli --features microvm
 ```
 
 Verified security & integration tests in `crates/verso-runtime/tests/redteam.rs`:

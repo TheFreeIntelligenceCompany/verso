@@ -11,19 +11,68 @@ fn worker_bin() -> &'static str {
 #[test]
 fn global_and_per_subcommand_help_write_to_stdout_and_exit_zero() {
     let cases: &[(&[&str], &[&str])] = &[
-        (&["--help"], &["COMMANDS:", "verso help <COMMAND>", "--version"]),
-        (&["-h"], &["COMMANDS:", "info", "profiles", "run", "rpc", "bench"]),
+        (
+            &["--help"],
+            &["COMMANDS:", "verso help <COMMAND>", "--version"],
+        ),
+        (
+            &["-h"],
+            &["COMMANDS:", "info", "profiles", "run", "rpc", "bench"],
+        ),
         (&["help"], &["COMMANDS:", "version"]),
-        (&["help", "run"], &["verso run -", "--secret", "--mode", "VERSO_HTTPS_GATEWAY"]),
-        (&["run", "--help"], &["verso run -", "--dir", "virtual", "EXIT CODES:"]),
-        (&["help", "rpc"], &["verso rpc -", "OPERATIONS (15) & RESULT SHAPES:", "bus_channels", "VERSO_BUS_URL"]),
-        (&["rpc", "--help"], &["verso rpc -", "--warm-pool", "--max-concurrent", "snapshot"]),
-        (&["help", "bench"], &["verso bench -", "--prove-scale", "--torture-100k", "--concurrent-procs"]),
-        (&["bench", "--help"], &["verso bench -", "--payload-bytes", "--with-egress"]),
+        (
+            &["help", "run"],
+            &["verso run -", "--secret", "--mode", "VERSO_HTTPS_GATEWAY"],
+        ),
+        (
+            &["run", "--help"],
+            &["verso run -", "--dir", "virtual", "EXIT CODES:"],
+        ),
+        (
+            &["help", "rpc"],
+            &[
+                "verso rpc -",
+                "OPERATIONS (15) & RESULT SHAPES:",
+                "bus_channels",
+                "VERSO_BUS_URL",
+            ],
+        ),
+        (
+            &["rpc", "--help"],
+            &["verso rpc -", "--warm-pool", "--max-concurrent", "snapshot"],
+        ),
+        (
+            &["help", "bench"],
+            &[
+                "verso bench -",
+                "--prove-scale",
+                "--torture-100k",
+                "--concurrent-procs",
+            ],
+        ),
+        (
+            &["bench", "--help"],
+            &["verso bench -", "--payload-bytes", "--with-egress"],
+        ),
         (&["help", "info"], &["verso info -", "IsolationBackend"]),
         (&["info", "--help"], &["verso info -", "HostGovernor"]),
-        (&["help", "profiles"], &["verso profiles -", "rust", "node", "python", "go", "dev", "llm", "typo"]),
-        (&["profiles", "--help"], &["verso profiles -", "--profile rust,typo"]),
+        (
+            &["help", "profiles"],
+            &[
+                "verso profiles -",
+                "rust",
+                "node",
+                "python",
+                "go",
+                "dev",
+                "llm",
+                "typo",
+            ],
+        ),
+        (
+            &["profiles", "--help"],
+            &["verso profiles -", "--profile rust,typo"],
+        ),
         (&["help", "help"], &["verso help [COMMAND]"]),
     ];
 
@@ -137,20 +186,65 @@ fn missing_option_values_and_unknown_flags_report_actionable_errors() {
 fn adversarial_cli_bounds_and_validation_never_panic() {
     let huge = "18446744073709551615";
     let must_fail_cleanly: &[(&[&str], &str)] = &[
-        (&["bench", "--prove-scale", "1", "--payload-bytes", huge], "out of range"),
-        (&["bench", "--sandboxes", huge, "--execs", "1"], "out of range"),
+        (
+            &["bench", "--prove-scale", "1", "--payload-bytes", huge],
+            "out of range",
+        ),
+        (
+            &["bench", "--sandboxes", huge, "--execs", "1"],
+            "out of range",
+        ),
         (&["bench", "--prove-scale", huge], "out of range"),
         (&["bench", "--concurrent-procs", huge], "out of range"),
-        (&["bench", "--sandboxes", "1", "--execs", huge], "out of range"),
+        (
+            &["bench", "--sandboxes", "1", "--execs", huge],
+            "out of range",
+        ),
         (&["rpc", "--max-concurrent", huge], "out of range"),
-        (&["run", "--timeout", "-5", "--", "/bin/true"], "invalid value '-5'"),
-        (&["run", "--allow-domain", "https://api.github.com", "--", "/bin/true"], "bare hostname"),
-        (&["run", "--secret", "A=val@https://api.openai.com/v1", "--", "/bin/true"], "not a URL"),
-        (&["run", "--allow-domain", "--diff", "--", "/bin/true"], "got flag '--diff'"),
-        (&["run", "--dir", "--diff", "--", "/bin/true"], "got flag '--diff'"),
-        (&["run", "--env", "=val", "--", "/bin/true"], "non-empty KEY"),
-        (&["run", "--commit", "--", "/bin/true"], "--commit requires --dir"),
-        (&["run", "--profile", "", "--", "/bin/true"], "must not be empty"),
+        (
+            &["run", "--timeout", "-5", "--", "/bin/true"],
+            "invalid value '-5'",
+        ),
+        (
+            &[
+                "run",
+                "--allow-domain",
+                "https://api.github.com",
+                "--",
+                "/bin/true",
+            ],
+            "bare hostname",
+        ),
+        (
+            &[
+                "run",
+                "--secret",
+                "A=val@https://api.openai.com/v1",
+                "--",
+                "/bin/true",
+            ],
+            "not a URL",
+        ),
+        (
+            &["run", "--allow-domain", "--diff", "--", "/bin/true"],
+            "got flag '--diff'",
+        ),
+        (
+            &["run", "--dir", "--diff", "--", "/bin/true"],
+            "got flag '--diff'",
+        ),
+        (
+            &["run", "--env", "=val", "--", "/bin/true"],
+            "non-empty KEY",
+        ),
+        (
+            &["run", "--commit", "--", "/bin/true"],
+            "--commit requires --dir",
+        ),
+        (
+            &["run", "--profile", "", "--", "/bin/true"],
+            "must not be empty",
+        ),
         (&["version", "--bogus"], "unknown version option"),
         (&["help", "run", "extra"], "unexpected extra argument"),
     ];
@@ -199,7 +293,9 @@ fn adversarial_rpc_preserves_id_handles_non_utf8_and_prevents_vfs_split_brain() 
         // 3. Invalid UTF-8 line -> MUST emit error and KEEP SERVING subsequent requests!
         stdin.write_all(b"\xff\xfe\xfd\n").unwrap();
         // 4. Valid create + write dir1/sub.txt + write over dir1 -> MUST fail with is a directory!
-        stdin.write_all(b"{\"id\":200,\"op\":\"create\"}\n").unwrap();
+        stdin
+            .write_all(b"{\"id\":200,\"op\":\"create\"}\n")
+            .unwrap();
         stdin
             .write_all(b"{\"id\":201,\"op\":\"write\",\"sandbox_id\":\"sb-1\",\"path\":\"dir1/sub.txt\",\"content\":\"ok\"}\n")
             .unwrap();
@@ -216,7 +312,9 @@ fn adversarial_rpc_preserves_id_handles_non_utf8_and_prevents_vfs_split_brain() 
             .unwrap();
         // 7. Invalid glob in find -> MUST say invalid glob pattern (not escapes sandbox root)!
         stdin
-            .write_all(b"{\"id\":205,\"op\":\"find\",\"sandbox_id\":\"sb-1\",\"pattern\":\"[unclosed\"}\n")
+            .write_all(
+                b"{\"id\":205,\"op\":\"find\",\"sandbox_id\":\"sb-1\",\"pattern\":\"[unclosed\"}\n",
+            )
             .unwrap();
     }
 
@@ -246,10 +344,20 @@ fn adversarial_rpc_preserves_id_handles_non_utf8_and_prevents_vfs_split_brain() 
     assert_eq!(lines[4]["ok"], true);
     assert_eq!(lines[5]["id"], 202);
     assert_eq!(lines[5]["ok"], false);
-    assert!(lines[5]["error"].as_str().unwrap().contains("is a directory"));
+    assert!(
+        lines[5]["error"]
+            .as_str()
+            .unwrap()
+            .contains("is a directory")
+    );
     assert_eq!(lines[6]["id"], 203);
     assert_eq!(lines[6]["ok"], false);
-    assert!(lines[6]["error"].as_str().unwrap().contains("must not be empty"));
+    assert!(
+        lines[6]["error"]
+            .as_str()
+            .unwrap()
+            .contains("must not be empty")
+    );
     assert_eq!(lines[7]["id"], 204);
     assert_eq!(lines[7]["ok"], false);
     assert_eq!(lines[8]["id"], 205);
@@ -287,10 +395,28 @@ fn verso_worker_help_version_and_missing_args_never_panic() {
 
 #[test]
 fn microvm_tier_flag_vm_subcommand_and_fail_closed_policy_validation() {
-    // 1. `verso vm --help` & `verso vm status --json` always succeed cleanly
-    let vm_help = Command::new(verso_bin()).args(["vm", "--help"]).output().unwrap();
+    // 1. `verso vm --help`, bare `verso vm`, `verso vm -j`, and `verso vm status --json` work cleanly
+    let vm_help = Command::new(verso_bin())
+        .args(["vm", "--help"])
+        .output()
+        .unwrap();
     assert!(vm_help.status.success());
-    assert!(String::from_utf8_lossy(&vm_help.stdout).contains("verso vm status"));
+    assert!(String::from_utf8_lossy(&vm_help.stdout).contains("verso vm [status]"));
+
+    let vm_bare = Command::new(verso_bin()).args(["vm"]).output().unwrap();
+    assert!(
+        vm_bare.status.success(),
+        "bare `verso vm` should default to status"
+    );
+
+    let vm_short_json = Command::new(verso_bin())
+        .args(["vm", "-j"])
+        .output()
+        .unwrap();
+    assert!(vm_short_json.status.success());
+    let short_val: serde_json::Value =
+        serde_json::from_slice(&vm_short_json.stdout).expect("valid JSON from verso vm -j");
+    assert!(short_val.is_object());
 
     let vm_status = Command::new(verso_bin())
         .args(["vm", "status", "--json"])
@@ -301,9 +427,26 @@ fn microvm_tier_flag_vm_subcommand_and_fail_closed_policy_validation() {
         serde_json::from_slice(&vm_status.stdout).expect("valid JSON from verso vm status --json");
     assert!(status_val.is_object());
 
+    // Unknown flags on `vm status` must fail cleanly
+    let vm_bad = Command::new(verso_bin())
+        .args(["vm", "status", "--bogus"])
+        .output()
+        .unwrap();
+    assert!(!vm_bad.status.success());
+
     // 2. Host `--allow-ro` with `--tier microvm` must ALWAYS fail closed at policy validation!
     let bad_ro = Command::new(verso_bin())
-        .args(["run", "--tier", "microvm", "--allow-ro", "/tmp", "--", "/bin/sh", "-c", "echo hi"])
+        .args([
+            "run",
+            "--tier",
+            "microvm",
+            "--allow-ro",
+            "/tmp",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo hi",
+        ])
         .output()
         .unwrap();
     assert!(!bad_ro.status.success());
@@ -327,4 +470,94 @@ fn microvm_tier_flag_vm_subcommand_and_fail_closed_policy_validation() {
             "expected UnsupportedTier in default build, got: {err}"
         );
     }
+}
+
+#[test]
+fn short_flags_equals_syntax_duration_suffixes_and_json_output_work() {
+    let tmp = std::env::temp_dir().join(format!("verso-cli-short-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("hello.txt"), "world\n").unwrap();
+
+    // `verso info -j` & `verso profiles -j` & `verso profiles rust`
+    let info_j = Command::new(verso_bin())
+        .args(["info", "-j"])
+        .output()
+        .unwrap();
+    assert!(info_j.status.success());
+    let info_val: serde_json::Value = serde_json::from_slice(&info_j.stdout).unwrap();
+    assert_eq!(info_val["status"], "pre-1.0-unaudited");
+
+    let prof_j = Command::new(verso_bin())
+        .args(["profiles", "rust", "-j"])
+        .output()
+        .unwrap();
+    assert!(prof_j.status.success());
+    let prof_val: serde_json::Value = serde_json::from_slice(&prof_j.stdout).unwrap();
+    assert_eq!(prof_val.as_array().unwrap().len(), 1);
+    assert_eq!(prof_val[0]["name"], "rust");
+
+    // `verso run` with short flags, `--flag=value`, duration suffix `-t 15s`, `-D`, `-j`, `-v`
+    let run_j = Command::new(verso_bin())
+        .args([
+            "run",
+            &format!("--dir={}", tmp.display()),
+            "-t",
+            "15s",
+            "-e",
+            "GREETING=hi",
+            "-D",
+            "-j",
+            "-v",
+            "--",
+            "/bin/sh",
+            "-c",
+            "cat hello.txt && echo $GREETING > created.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_j.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&run_j.stderr)
+    );
+    let run_val: serde_json::Value = serde_json::from_slice(&run_j.stdout).unwrap();
+    assert_eq!(run_val["exit_code"], 0);
+    assert_eq!(run_val["stdout"], "world\n");
+    assert_eq!(run_val["diff"].as_array().unwrap().len(), 1);
+    assert_eq!(run_val["diff"][0]["path"], "created.txt");
+    assert!(String::from_utf8_lossy(&run_j.stderr).contains("[verso] tier="));
+
+    // `--commit` on non-zero exit must NOT mutate host and must inform the user!
+    let skip_commit = Command::new(verso_bin())
+        .args([
+            "run",
+            "-d",
+            &tmp.display().to_string(),
+            "-c",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo nope > bad.txt && exit 7",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(skip_commit.status.code(), Some(7));
+    assert!(!tmp.join("bad.txt").exists());
+    assert!(String::from_utf8_lossy(&skip_commit.stderr).contains("skipped --commit"));
+
+    // `verso-worker` rejects mutually exclusive --policy-stdin and --policy-json
+    let bad_worker = Command::new(worker_bin())
+        .args([
+            "--workspace=/tmp",
+            "--tmp=/tmp",
+            "--policy-stdin",
+            "--policy-json={}",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_worker.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_worker.stderr).contains("mutually exclusive"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
