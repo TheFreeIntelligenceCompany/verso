@@ -22,7 +22,17 @@
   .brand { display: flex; align-items: flex-end; gap: 12px; text-decoration: none; }
   .brand img { height: 34px; display: block; }
   .brand span { font-size: 34px; line-height: 0.8; }
-  nav { font: 12px var(--mono); letter-spacing: 1px; display: flex; gap: 24px; }
+  nav { font: 12px var(--mono); letter-spacing: 1px; display: flex; gap: 24px; align-items: center; }
+  .star { display: inline-flex; align-items: stretch; font: 12px var(--mono); letter-spacing: 1px; text-decoration: none; border: 1px solid var(--ink); color: var(--ink); }
+  .star span { padding: 4px 10px; }
+  .star .glyph { color: var(--proof); padding-right: 0; }
+  .star .count { border-left: 1px solid var(--ink); font-variant-numeric: tabular-nums; }
+  .star .count:empty { display: none; }
+  .star:hover { border-color: var(--proof); color: var(--proof); }
+  .star:hover .count { border-left-color: var(--proof); }
+  .star.big { font-size: 15px; margin: 0 0 32px; }
+  .star.big span { padding: 10px 16px; }
+  .star.big .glyph { padding-right: 0; }
 
   .hero-art { position: relative; margin-top: 16px; }
   .hero-art svg { display: block; width: 100%; height: auto; }
@@ -73,7 +83,7 @@
   <header>
     <a class="brand" href="./"><img src="img/verso.svg" alt=""><span>verso</span></a>
     <nav>
-      <a href="https://github.com/TheFreeIntelligenceCompany/verso">GitHub</a>
+      <a class="star" href="https://github.com/TheFreeIntelligenceCompany/verso" aria-label="Star Verso on GitHub"><span class="glyph">★</span><span>Star</span><span class="count" data-stars></span></a>
       <a href="https://github.com/TheFreeIntelligenceCompany/verso/tree/main/docs">Docs</a>
       <a href="https://github.com/TheFreeIntelligenceCompany/verso/releases">Download</a>
     </nav>
@@ -89,6 +99,8 @@
 
   <h1>Run hundreds of AI agents<br>on one machine. <em>Safely.</em></h1>
   <p class="lede">Verso gives every agent its own copy of your project. Agents can run commands freely, but by default their changes stay in the copy until you commit them, and keys you pass with <code>--secret</code> stay on your machine. You look at what each one changed and keep only what you want. No Docker, no root.</p>
+
+  <a class="star big" href="https://github.com/TheFreeIntelligenceCompany/verso" aria-label="Star Verso on GitHub"><span class="glyph">★</span><span>Star Verso on GitHub</span><span class="count" data-stars></span></a>
 
 <pre><span class="c"># install (macOS and Linux; or: brew install TheFreeIntelligenceCompany/tap/verso)</span>
 curl -fsSL https://raw.githubusercontent.com/TheFreeIntelligenceCompany/verso/main/scripts/install.sh | sh
@@ -188,6 +200,16 @@ verso run -d . -s OPENAI_API_KEY@api.openai.com/v1/ -- sh -c \
   const fallback = () => { svg.outerHTML = '<img src="img/hero-verso.png" alt="verso" style="width:100%;display:block">'; formula.textContent = ''; document.getElementById('refork').hidden = true; };
   const go = (seed) => (document.fonts ? document.fonts.ready : Promise.resolve()).then(() => draw(seed)).catch(fallback);
   go(0x7E50);
+  // live star count; on any failure the count box stays hidden
+  fetch('https://api.github.com/repos/TheFreeIntelligenceCompany/verso')
+    .then(r => r.ok ? r.json() : Promise.reject(r.status))
+    .then(d => {
+      const n = d.stargazers_count;
+      if (typeof n !== 'number' || n < 1) return; // show the count only once there is one
+      const t = n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n);
+      document.querySelectorAll('[data-stars]').forEach(e => { e.textContent = t; });
+    })
+    .catch(() => {});
   document.getElementById('refork').addEventListener('click', () => go(Math.floor(Math.random() * 0xFFFF)));
 })();
 </script>
