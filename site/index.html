@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Verso — run hundreds of AI agents on one machine, safely</title>
+<meta name="description" content="Verso gives every AI agent its own copy-on-write copy of your project. No Docker, no root. Open source, MIT.">
+<meta property="og:title" content="Verso — one sandbox, hundreds of agents">
+<meta property="og:description" content="Copy-on-write sandboxes for AI agents. No Docker, no root. Open source.">
+<meta property="og:image" content="https://thefreeintelligencecompany.github.io/verso/img/hero-verso.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="img/verso.svg">
+<link rel="stylesheet" href="tokens.css">
+<style>
+  body { font-size: 17px; }
+  .wrap { max-width: 1152px; margin: 0 auto; padding: 0 32px; }
+  a { color: inherit; text-decoration-color: var(--rule); text-underline-offset: 3px; }
+  a:hover { text-decoration-color: var(--proof); }
+  .mono { font-family: var(--mono); }
+
+  header { display: flex; align-items: flex-end; justify-content: space-between; padding: 32px 0; }
+  .brand { display: flex; align-items: flex-end; gap: 12px; text-decoration: none; }
+  .brand img { height: 34px; display: block; }
+  .brand span { font-size: 34px; line-height: 0.8; }
+  nav { font: 12px var(--mono); letter-spacing: 1px; display: flex; gap: 24px; }
+
+  .hero-art { position: relative; margin-top: 16px; }
+  .hero-art svg { display: block; width: 100%; height: auto; }
+  .hero-meta { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; font: 12px var(--mono); color: var(--graphite); margin-top: 12px; }
+  .hero-meta button { font: 12px var(--mono); color: var(--ink); background: none; border: 1px solid var(--ink); padding: 4px 12px; cursor: pointer; }
+  .hero-meta button:hover { border-color: var(--proof); color: var(--proof); }
+
+  h1 { font-weight: 400; font-size: clamp(48px, 7vw, 96px); line-height: 1.02; letter-spacing: -1px; margin: 64px 0 32px; }
+  h1 em, h2 em { font-style: italic; }
+  .lede { font: 17px/1.7 var(--mono); max-width: 720px; margin: 0 0 32px; }
+  pre { font: 14px/1.6 var(--mono); background: #EDE9DF; border-left: 3px solid var(--proof); padding: 16px 24px; overflow-x: auto; margin: 0 0 16px; }
+  pre .c { color: var(--graphite); }
+
+  section { padding-top: 128px; }
+  .label { font: 12px var(--mono); letter-spacing: 2px; text-transform: uppercase; color: var(--graphite); margin-bottom: 8px; }
+  h2 { font-weight: 400; font-size: clamp(34px, 4.5vw, 48px); line-height: 1.1; margin: 0 0 32px; }
+
+  .three { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 32px; }
+  .three h3 { font-weight: 400; font-size: 24px; margin: 8px 0 12px; }
+  .three p { font: 15px/1.6 var(--mono); margin: 0; }
+  .three .n { font: 12px var(--mono); color: var(--proof); }
+
+  table.math { border-collapse: collapse; width: 100%; font: 17px var(--mono); }
+  table.math td { padding: 14px 32px 14px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
+  table.math td:first-child { white-space: nowrap; }
+  table.math td:last-child { color: var(--graphite); font-size: 15px; line-height: 1.5; }
+  table.math .op { color: var(--proof); }
+  @media (max-width: 600px) {
+    table.math td { display: block; padding: 4px 0; border: 0; }
+    table.math td:last-child { padding-bottom: 16px; border-bottom: 1px solid var(--rule); }
+    .wrap { padding: 0 20px; }
+  }
+
+  .fig img { width: 100%; display: block; border: 1px solid var(--rule); }
+  .fig { margin: 0 0 48px; }
+  .fig figcaption { font: 12px/1.6 var(--mono); color: var(--graphite); margin-top: 8px; }
+
+  .caveat { font: 15px/1.7 var(--mono); max-width: 760px; }
+  .caveat li { margin-bottom: 8px; }
+
+  footer { margin-top: 128px; padding: 32px 0 64px; border-top: 1px solid var(--rule); display: flex; justify-content: space-between; align-items: flex-end; gap: 32px; flex-wrap: wrap; font: 12px/1.6 var(--mono); color: var(--graphite); }
+  .family { display: flex; gap: 16px; align-items: flex-end; }
+  .family img { height: 34px; display: block; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <a class="brand" href="./"><img src="img/verso.svg" alt=""><span>verso</span></a>
+    <nav>
+      <a href="https://github.com/TheFreeIntelligenceCompany/verso">GitHub</a>
+      <a href="https://github.com/TheFreeIntelligenceCompany/verso/tree/main/docs">Docs</a>
+      <a href="https://github.com/TheFreeIntelligenceCompany/verso/releases">Download</a>
+    </nav>
+  </header>
+
+  <div class="hero-art">
+    <svg id="hero" role="img" aria-label="The word verso carved out of a page that has been forked into hundreds of smaller pages"></svg>
+    <div class="hero-meta">
+      <span id="formula">&nbsp;</span>
+      <button id="refork" type="button">fork again</button>
+    </div>
+  </div>
+
+  <h1>Run hundreds of AI agents<br>on one machine. <em>Safely.</em></h1>
+  <p class="lede">Verso gives every agent its own copy of your project. Agents can run any command, but they can't touch your real files or see your API keys. You look at what each one changed and keep only what you want. No Docker, no root, one download.</p>
+
+<pre><span class="c"># the agent edits a copy; you see the diff; your folder is untouched</span>
+verso run -d . -D -- sh -c 'echo "hello from verso" > test.txt'
+
+<span class="c"># keep the change only if the command succeeded</span>
+verso run -d . -D -c -- sh -c 'echo v2 > app.txt'</pre>
+  <p class="lede" style="font-size:12px;color:var(--graphite)">macOS (Apple Silicon), Linux and Windows. <a href="https://github.com/TheFreeIntelligenceCompany/verso/releases">Download v0.1.0</a> or build with <code>cargo build --release</code>. MIT licensed.</p>
+
+  <section>
+    <div class="label">01 · what it lets you do</div>
+    <h2>Give agents room to work, <em>without the risk.</em></h2>
+    <div class="three">
+      <div><div class="n">01</div><h3>Let an agent run anything</h3><p>Each agent works on a copy-on-write layer over your project. It can install, build, test and delete freely. Nothing reaches your real files until you commit the diff.</p></div>
+      <div><div class="n">02</div><h3>Run many agents at once</h3><p>A new sandbox costs about 2.5 KB of memory and starts in microseconds. Start 50 agents on the same task, compare their diffs, and keep the best one.</p></div>
+      <div><div class="n">03</div><h3>Use your sandbox provider better</h3><p>Instead of renting one cloud sandbox per agent, rent one and run Verso inside it. We ran 300 agents at once on a single 4-core, 8 GB machine.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="label">02 · how it works</div>
+    <h2>Sandboxes are values, <em>not machines.</em></h2>
+    <table class="math">
+      <tr><td>S′ <span class="op">=</span> fork(S)</td><td>A new sandbox is a copy of an existing one. Unchanged files are shared, so the copy is almost free.</td></tr>
+      <tr><td>cost(fork) <span class="op">=</span> O(1)</td><td>Copying takes the same ~2 µs whether your project has ten files or a hundred thousand.</td></tr>
+      <tr><td>Δ <span class="op">=</span> S′ − S</td><td>What the agent changed is the difference between its copy and the original. Verso shows it to you.</td></tr>
+      <tr><td>commit(Δ) <span class="op">⇔</span> exit = 0</td><td>Changes reach your folder only if the command succeeded, and never into <code>.git/hooks</code> or shell startup files.</td></tr>
+      <tr><td>key <span class="op">∉</span> S</td><td>Real API keys stay on your machine. The agent gets a placeholder; Verso adds the real key on the host side, only for the host and path you allow.</td></tr>
+    </table>
+    <p class="lede" style="margin-top:32px">When an agent runs a command, Verso starts a fresh process locked down by the operating system: Seatbelt on macOS, Landlock and seccomp on Linux, AppContainer on Windows. The network is off unless you allow specific domains. For code you think is hostile, an optional mode runs each sandbox in its own small virtual machine.</p>
+  </section>
+
+  <section>
+    <div class="label">03 · numbers</div>
+    <h2>Measured, <em>with sources.</em></h2>
+    <figure class="fig"><img src="img/compare-density.png" alt="Agents that fit in 8 GB: Verso 300 measured, E2B 16, Daytona 8, Vercel Sandbox 2 at default sizes"></figure>
+    <figure class="fig"><img src="img/compare-cost.png" alt="Cost of 300 agents per hour at E2B and Daytona list prices: $32.67 and $19.98 with one sandbox per agent, $0.33 with one sandbox running Verso"></figure>
+    <figure class="fig"><img src="img/compare-startup.png" alt="Time to a new sandbox on a log scale: Verso 1.64 microseconds, first command 7.67 ms, Daytona under 90 ms, Firecracker boot up to 125 ms, Docker and gVisor about 1.2 s"></figure>
+    <p class="caveat">Raw outputs and reproduction commands: <a href="https://github.com/TheFreeIntelligenceCompany/verso/blob/main/EVIDENCE.md">EVIDENCE.md</a> and <a href="https://github.com/TheFreeIntelligenceCompany/verso/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.</p>
+  </section>
+
+  <section>
+    <div class="label">04 · connect it</div>
+    <h2>Use it from <em>anything.</em></h2>
+<pre><span class="c"># any MCP client: Claude Code, Claude Desktop, Cursor</span>
+verso mcp -d .
+
+<span class="c"># many sandboxes at once over JSON lines; TypeScript, Python and Go SDKs wrap this</span>
+verso rpc -c 8
+
+<span class="c"># give an agent an API key it can use but never see</span>
+verso run -d . -s OPENAI_API_KEY@api.openai.com/v1/ -- ./agent.sh</pre>
+    <p class="lede" style="font-size:15px">See the <a href="https://github.com/TheFreeIntelligenceCompany/verso/blob/main/docs/cli.md">CLI reference</a>, the <a href="https://github.com/TheFreeIntelligenceCompany/verso/tree/main/sdks">SDKs</a>, and the <a href="https://github.com/TheFreeIntelligenceCompany/verso/tree/main/examples">agent swarm examples</a>.</p>
+  </section>
+
+  <section>
+    <div class="label">05 · status</div>
+    <h2>Version 0.1. <em>Read this first.</em></h2>
+    <ul class="caveat">
+      <li>Verso has not had an independent security audit yet. The threat model and known limits are in <a href="https://github.com/TheFreeIntelligenceCompany/verso/blob/main/SECURITY.md">SECURITY.md</a>.</li>
+      <li>By default a sandbox shares your computer's operating system kernel. That is what makes it fast and small. For hostile code, use the optional microVM mode.</li>
+      <li>Running Verso inside other sandbox providers has been measured on Instabox only. E2B, Daytona, Modal and Vercel are untested.</li>
+    </ul>
+  </section>
+
+  <footer>
+    <div>Verso is made by The Free Intelligence Company. MIT license.<br>Every drawing on this page is generated from a rule and a seed.</div>
+    <div class="family" title="The Free Intelligence Company family"><img src="img/tfic.svg" alt="The Free Intelligence Company"><img src="img/verso.svg" alt="Verso"><img src="img/typo.svg" alt="Typo"><img src="img/elipsis.svg" alt="Elipsis"></div>
+  </footer>
+</div>
+
+<script src="brand.js"></script>
+<script>
+(function () {
+  const svg = document.getElementById('hero');
+  const formula = document.getElementById('formula');
+  const W = 1152, H = Math.round(W / SQRT2);
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  function draw(seed) {
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    const root = { x: 1, y: 1, w: W - 2, h: H - 2 };
+    const cover = textMask(root, 'verso', `700 ${H * 0.62}px "Iowan Old Style", Charter, Georgia, serif`);
+    const { cells, stats } = forkAroundText(root, cover, { minSide: 2.6, extra: 300, seed, bias: 0.3 });
+    for (const c of cells) {
+      const s = Math.min(c.w, c.h);
+      drawLeaf(svg, c, { stroke: C.ink, sw: s < 14 ? 0.6 : 1, inset: Math.min(1.5, s * 0.1) });
+    }
+    el('rect', { x: 1, y: 1, width: W - 2, height: H - 2, fill: 'none', stroke: C.ink, 'stroke-width': 2 }, svg);
+    formula.textContent = `fork × ${stats.forks} → ${stats.forks + 1} pages − ${stats.dropped} under the word = ${cells.length} sandboxes · seed ${hex(seed)}`;
+  }
+  const go = (seed) => document.fonts.ready.then(() => draw(seed));
+  go(0x7E50);
+  document.getElementById('refork').addEventListener('click', () => go(Math.floor(Math.random() * 0xFFFF)));
+})();
+</script>
+</body>
+</html>

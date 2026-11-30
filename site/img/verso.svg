@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 141.421" role="img" aria-label="Verso">
+  <!-- Leaf 1:√2, top-right corner folded at 45°, fold depth f = w/(2√2) = 35.355 -->
+  <polygon points="0,0 64.645,0 100,35.355 100,141.421 0,141.421" fill="#141414"/>
+  <polygon points="64.645,0 100,35.355 64.645,35.355" fill="#E2401C"/>
+</svg>
