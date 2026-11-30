@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1637,6 +1638,8 @@ fn cmd_rpc(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 /// Measure LIVE whole-process-tree RSS (current engine + all parked workers/children) in MiB
 /// via `ps -o rss=` — honest whole-host accounting rather than `RUSAGE_SELF` alone!
 fn whole_tree_rss_mib(extra_pids: &[u32]) -> f64 {
+    #[cfg(not(unix))]
+    let _ = extra_pids;
     #[cfg(unix)]
     {
         let mut pids = vec![std::process::id()];

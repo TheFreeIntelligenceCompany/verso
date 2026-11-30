@@ -912,7 +912,6 @@ fn redteam_17_optional_microvm_hardware_isolation_sync_and_airgap() {
 #[test]
 fn adversarial_18_virtual_only_rejects_exec_and_rpc_validates_strictly() {
     use std::io::Cursor;
-    use verso_policy::FsBridgeMode;
 
     let rt = VersoRuntime::new(RuntimeConfig {
         warm_pool_size: 0,
