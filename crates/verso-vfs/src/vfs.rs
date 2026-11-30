@@ -608,7 +608,34 @@ impl VirtualFs {
             };
             rest == norm.as_bytes()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            if norm.is_empty() {
+                return true;
+            }
+            let Some(ref base) = self.base_host_dir else {
+                return false;
+            };
+            let mut cur = base.clone();
+            for seg in norm.split('/') {
+                let Ok(rd) = fs::read_dir(&cur) else {
+                    return false;
+                };
+                let mut found_exact = false;
+                for entry in rd.flatten() {
+                    if entry.file_name().to_str() == Some(seg) {
+                        found_exact = true;
+                        break;
+                    }
+                }
+                if !found_exact {
+                    return false;
+                }
+                cur.push(seg);
+            }
+            true
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let _ = norm;
             true
