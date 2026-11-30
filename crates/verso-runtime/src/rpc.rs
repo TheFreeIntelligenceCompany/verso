@@ -8,19 +8,46 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use verso_policy::{FsBridgeMode, SandboxPolicy};
+use verso_vfs::FileChange;
 
 const MAX_RPC_INFLIGHT_EXECS: usize = 256;
 const MAX_RPC_SANDBOXES: usize = 65_536;
 const MAX_RPC_TIMEOUT_MS: u64 = 3_600_000; // 1 hour upper bound
 
+/// Configuration options governing JSONL RPC server capabilities.
+#[derive(Debug, Clone, Default)]
+pub struct RpcOptions {
+    /// Whether the `commit` operation is permitted to write sandbox overlay diffs back to
+    /// existing host directories. Defaults to `false` (fail-closed).
+    pub allow_commit: bool,
+}
+
 struct RpcSandboxEntry {
     sb: Mutex<Sandbox>,
     destroyed: AtomicBool,
+    inflight_ops: AtomicUsize,
+}
+
+struct InflightGuard(Arc<AtomicUsize>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct SandboxInflightGuard(Arc<RpcSandboxEntry>);
+
+impl Drop for SandboxInflightGuard {
+    fn drop(&mut self) {
+        self.0.inflight_ops.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +106,8 @@ struct RpcRequest {
     secrets: Option<Vec<RpcSecretSpec>>,
     #[serde(default)]
     timeout_ms: Option<u64>,
+    #[serde(default)]
+    target_dir: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -100,32 +129,65 @@ fn write_response<W: Write>(writer: &Mutex<W>, resp: &RpcResponse) {
     let _ = w.flush();
 }
 
-fn generate_rpc_placeholder(env_var: &str, idx: usize) -> String {
-    use std::io::Read;
-    let mut rnd = [0u8; 8];
-    let got = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut rnd))
-        .is_ok();
-    if !got {
-        rnd = ((idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)).to_le_bytes();
+fn generate_rpc_placeholder(env_var: &str) -> Result<String, String> {
+    let mut rnd = [0u8; 12];
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::getentropy(rnd.as_mut_ptr().cast::<libc::c_void>(), rnd.len()) };
+        if rc != 0 {
+            return Err(format!(
+                "failed to generate CSPRNG secret placeholder: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
     }
-    let mut hex = String::with_capacity(16);
+    #[cfg(windows)]
+    {
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn SystemFunction036(buf: *mut u8, len: u32) -> u8;
+        }
+        let ok = unsafe { SystemFunction036(rnd.as_mut_ptr(), rnd.len() as u32) };
+        if ok == 0 {
+            return Err(format!(
+                "failed to generate CSPRNG secret placeholder: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        return Err("CSPRNG secret placeholder generation is unsupported on this platform".into());
+    }
+    let mut hex = String::with_capacity(24);
     for b in &rnd {
         use std::fmt::Write as _;
         let _ = write!(&mut hex, "{b:02x}");
     }
-    format!("VERSO_SECRET_{env_var}_{hex}")
+    Ok(format!("VERSO_SECRET_{env_var}_{hex}"))
 }
 
-/// Serve newline-delimited JSON RPC requests from `reader` and write replies to `writer`.
+/// Serve newline-delimited JSON RPC requests from `reader` and write replies to `writer`
+/// using default fail-closed [`RpcOptions`] (`allow_commit: false`).
 ///
 /// Fast VFS operations execute inline in microseconds; OS execution operations (`bash`,
 /// `exec`) run concurrently on scoped worker threads so multiple sandboxes can execute
 /// and communicate over `$VERSO_BUS_URL` simultaneously without head-of-line blocking!
 pub fn serve_jsonl_rpc<R: BufRead, W: Write + Send>(
     runtime: Arc<VersoRuntime>,
+    reader: R,
+    writer: W,
+) -> std::io::Result<()> {
+    serve_jsonl_rpc_with_options(runtime, reader, writer, RpcOptions::default())
+}
+
+/// Serve newline-delimited JSON RPC requests from `reader` and write replies to `writer`
+/// with explicit [`RpcOptions`].
+pub fn serve_jsonl_rpc_with_options<R: BufRead, W: Write + Send>(
+    runtime: Arc<VersoRuntime>,
     mut reader: R,
     writer: W,
+    options: RpcOptions,
 ) -> std::io::Result<()> {
     let sandboxes: Mutex<HashMap<String, Arc<RpcSandboxEntry>>> = Mutex::new(HashMap::new());
     let writer = Mutex::new(writer);
@@ -295,16 +357,13 @@ pub fn serve_jsonl_rpc<R: BufRead, W: Write + Send>(
                     continue;
                 }
 
+                entry_arc.inflight_ops.fetch_add(1, Ordering::AcqRel);
+                let global_guard = InflightGuard(Arc::clone(&inflight));
+                let sb_guard = SandboxInflightGuard(Arc::clone(&entry_arc));
                 let w_ref = &writer;
-                let inflight_c = Arc::clone(&inflight);
                 scope.spawn(move || {
-                    struct InflightGuard(Arc<AtomicUsize>);
-                    impl Drop for InflightGuard {
-                        fn drop(&mut self) {
-                            self.0.fetch_sub(1, Ordering::AcqRel);
-                        }
-                    }
-                    let _g = InflightGuard(inflight_c);
+                    let _g = global_guard;
+                    let _sb_g = sb_guard;
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         run_exec_request(&entry_arc, req)
                     }))
@@ -329,24 +388,23 @@ pub fn serve_jsonl_rpc<R: BufRead, W: Write + Send>(
             }
 
             // Avoid head-of-line blocking the single RPC reader thread if a fast VFS op targets
-            // a sandbox whose mutex is currently held by a running `bash`/`exec`!
-            let target_contended = if req.op != "destroy"
+            // a sandbox with any in-flight `bash`/`exec` or offloaded operation.
+            let contended_entry = if req.op != "destroy"
+                && (req.op != "commit" || options.allow_commit)
                 && let Some(ref sid) = req.sandbox_id
                 && let Some(entry) = sandboxes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(sid)
                     .cloned()
+                && entry.inflight_ops.load(Ordering::Acquire) > 0
             {
-                matches!(
-                    entry.sb.try_lock(),
-                    Err(std::sync::TryLockError::WouldBlock)
-                )
+                Some(entry)
             } else {
-                false
+                None
             };
 
-            if target_contended {
+            if let Some(entry_arc) = contended_entry {
                 if inflight.fetch_add(1, Ordering::AcqRel) >= MAX_RPC_INFLIGHT_EXECS {
                     inflight.fetch_sub(1, Ordering::AcqRel);
                     write_response(
@@ -360,20 +418,18 @@ pub fn serve_jsonl_rpc<R: BufRead, W: Write + Send>(
                     );
                     continue;
                 }
+                entry_arc.inflight_ops.fetch_add(1, Ordering::AcqRel);
+                let global_guard = InflightGuard(Arc::clone(&inflight));
+                let sb_guard = SandboxInflightGuard(entry_arc);
                 let rt_ref = &runtime;
                 let sb_ref = &sandboxes;
+                let opts_ref = &options;
                 let w_ref = &writer;
-                let inflight_c = Arc::clone(&inflight);
                 scope.spawn(move || {
-                    struct InflightGuard(Arc<AtomicUsize>);
-                    impl Drop for InflightGuard {
-                        fn drop(&mut self) {
-                            self.0.fetch_sub(1, Ordering::AcqRel);
-                        }
-                    }
-                    let _g = InflightGuard(inflight_c);
+                    let _g = global_guard;
+                    let _sb_g = sb_guard;
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        handle_fast_request(rt_ref, sb_ref, req)
+                        handle_fast_request(rt_ref, sb_ref, opts_ref, req)
                     }))
                     .unwrap_or_else(|_| Err("internal RPC handler panic".into()));
                     let resp = match outcome {
@@ -395,7 +451,7 @@ pub fn serve_jsonl_rpc<R: BufRead, W: Write + Send>(
                 continue;
             }
 
-            let outcome = handle_fast_request(&runtime, &sandboxes, req);
+            let outcome = handle_fast_request(&runtime, &sandboxes, &options, req);
             let resp = match outcome {
                 Ok(val) => RpcResponse {
                     id,
@@ -460,6 +516,7 @@ fn with_live_sandbox<T>(
 fn handle_fast_request(
     runtime: &Arc<VersoRuntime>,
     sandboxes: &Mutex<HashMap<String, Arc<RpcSandboxEntry>>>,
+    options: &RpcOptions,
     req: RpcRequest,
 ) -> Result<Value, String> {
     match req.op.as_str() {
@@ -527,7 +584,7 @@ fn handle_fast_request(
                 }
             }
             if let Some(secs) = req.secrets {
-                for (idx, sec) in secs.into_iter().enumerate() {
+                for sec in secs {
                     if sec.env_var.is_empty()
                         || sec.env_var.contains('=')
                         || sec.env_var.contains('\0')
@@ -568,7 +625,7 @@ fn handle_fast_request(
                             sec.env_var
                         ));
                     }
-                    let placeholder = generate_rpc_placeholder(&sec.env_var, idx);
+                    let placeholder = generate_rpc_placeholder(&sec.env_var)?;
                     let paths = sec.path_prefix.into_iter().collect();
                     pol = pol.inject_secret_scoped(
                         sec.env_var,
@@ -592,6 +649,7 @@ fn handle_fast_request(
                 Arc::new(RpcSandboxEntry {
                     sb: Mutex::new(sb),
                     destroyed: AtomicBool::new(false),
+                    inflight_ops: AtomicUsize::new(0),
                 }),
             );
             Ok(json!({ "sandbox_id": sid, "virtual_mount": mount }))
@@ -611,6 +669,7 @@ fn handle_fast_request(
                 Arc::new(RpcSandboxEntry {
                     sb: Mutex::new(child),
                     destroyed: AtomicBool::new(false),
+                    inflight_ops: AtomicUsize::new(0),
                 }),
             );
             Ok(json!({ "sandbox_id": cid }))
@@ -654,6 +713,28 @@ fn handle_fast_request(
                     .map_err(|e| e.to_string())
             })?;
             Ok(json!({ "edited": true }))
+        }
+        "delete" => {
+            let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
+            let path = req.path.ok_or("missing path")?;
+            with_live_sandbox(sandboxes, &sid, |sb| {
+                sb.delete(&path).map_err(|e| e.to_string())
+            })?;
+            Ok(json!({ "deleted": true }))
+        }
+        "commit" => {
+            if !options.allow_commit {
+                return Err(
+                    "commit operation is disabled (start `verso rpc --allow-commit` or set RpcOptions::allow_commit = true)"
+                        .into(),
+                );
+            }
+            let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
+            let target_dir = req.target_dir.ok_or("missing target_dir")?;
+            let committed = with_live_sandbox(sandboxes, &sid, |sb| {
+                commit_sandbox_to_target(sb, &target_dir)
+            })?;
+            Ok(json!({ "committed": committed }))
         }
         "ls" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
@@ -703,7 +784,7 @@ fn handle_fast_request(
     }
 }
 
-fn validate_domain_pattern(raw: &str, allow_star: bool) -> Result<String, String> {
+pub fn validate_domain_pattern(raw: &str, allow_star: bool) -> Result<String, String> {
     let d = raw.trim();
     if d.is_empty() {
         return Err("domain must not be empty".into());
@@ -724,7 +805,7 @@ fn validate_domain_pattern(raw: &str, allow_star: bool) -> Result<String, String
     Ok(d.to_string())
 }
 
-fn validate_bus_channel(raw: &str) -> Result<(), String> {
+pub fn validate_bus_channel(raw: &str) -> Result<(), String> {
     if raw == "*" {
         return Ok(());
     }
@@ -743,4 +824,365 @@ fn validate_bus_channel(raw: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn strip_trailing_separators(raw: &str) -> &str {
+    let mut s = raw;
+    loop {
+        let prev = s;
+        #[cfg(windows)]
+        {
+            let bytes = s.as_bytes();
+            let is_drive_root = bytes.len() == 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/');
+            if s.len() > 1 && !is_drive_root {
+                if let Some(stripped) = s.strip_suffix('/').or_else(|| s.strip_suffix('\\')) {
+                    s = stripped;
+                } else if let Some(candidate) =
+                    s.strip_suffix("/.").or_else(|| s.strip_suffix("\\."))
+                {
+                    if candidate.len() == 2
+                        && candidate.as_bytes()[0].is_ascii_alphabetic()
+                        && candidate.as_bytes()[1] == b':'
+                        && let Some(drive_root) = s.strip_suffix('.')
+                    {
+                        s = drive_root;
+                    } else if !candidate.is_empty() {
+                        s = candidate;
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if s.len() > 1
+                && let Some(stripped) = s.strip_suffix('/')
+            {
+                s = stripped;
+            } else if s == "/." {
+                s = "/";
+            } else if let Some(stripped) = s.strip_suffix("/.")
+                && !stripped.is_empty()
+            {
+                s = stripped;
+            }
+        }
+        if s == prev {
+            break;
+        }
+    }
+    s
+}
+
+fn canonicalize_with_missing_tail(p: &Path) -> Option<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return Some(c);
+    }
+    let mut tail = Vec::new();
+    let mut cur = p;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return Some(canon);
+        }
+        cur = parent;
+    }
+    None
+}
+
+fn expand_deny_paths(deny_paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut expanded = Vec::with_capacity(deny_paths.len() * 2);
+    for p in deny_paths {
+        if let Some(canon) = canonicalize_with_missing_tail(p)
+            && canon != *p
+        {
+            expanded.push(canon);
+        }
+        expanded.push(p.clone());
+    }
+    expanded
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PolicyPathRoot {
+    Posix,
+    Unc,
+    Drive(char),
+    Relative,
+}
+
+fn is_ignorable_policy_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
+fn fold_policy_segment(raw_seg: &str) -> String {
+    let mut folded = String::with_capacity(raw_seg.len());
+    for ch in raw_seg.chars() {
+        if is_ignorable_policy_char(ch) {
+            continue;
+        }
+        match ch {
+            '\u{212A}' => folded.push('k'), // KELVIN SIGN -> k
+            '\u{017F}' => folded.push('s'), // LATIN SMALL LETTER LONG S -> s
+            '\u{FF01}'..='\u{FF5E}' => {
+                if let Some(ascii) = char::from_u32(ch as u32 - 0xFEE0) {
+                    folded.push(ascii.to_ascii_lowercase());
+                }
+            }
+            other => {
+                for lc in other.to_lowercase() {
+                    folded.push(lc);
+                }
+            }
+        }
+    }
+    folded
+}
+
+fn normalize_policy_path(path: &Path) -> (PolicyPathRoot, Vec<String>) {
+    let raw = path.to_string_lossy();
+    let slash_norm = raw.replace('\\', "/");
+    let stripped = if let Some(rest) = slash_norm.strip_prefix("//?/") {
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"unc/"))
+        {
+            format!("//{}", &rest[4..])
+        } else {
+            rest.to_string()
+        }
+    } else {
+        slash_norm
+    };
+
+    let (root, body) = if let Some(unc_rest) = stripped.strip_prefix("//")
+        && !unc_rest.starts_with('/')
+    {
+        (PolicyPathRoot::Unc, unc_rest)
+    } else if stripped.starts_with('/') {
+        (PolicyPathRoot::Posix, stripped.trim_start_matches('/'))
+    } else if stripped.len() >= 2
+        && stripped.as_bytes()[0].is_ascii_alphabetic()
+        && stripped.as_bytes()[1] == b':'
+    {
+        let drive = (stripped.as_bytes()[0] as char).to_ascii_lowercase();
+        (
+            PolicyPathRoot::Drive(drive),
+            stripped[2..].trim_start_matches('/'),
+        )
+    } else {
+        (PolicyPathRoot::Relative, stripped.as_str())
+    };
+
+    let mut comps: Vec<String> = Vec::new();
+    for raw_seg in body.split('/') {
+        if raw_seg.is_empty() {
+            continue;
+        }
+        let folded = fold_policy_segment(raw_seg);
+        if folded.is_empty() || folded == "." {
+            continue;
+        }
+        if folded == ".." {
+            if comps.pop().is_none() && root == PolicyPathRoot::Relative {
+                comps.push("..".to_string());
+            }
+            continue;
+        }
+        let without_ads = folded.split(':').next().unwrap_or(&folded);
+        let cleaned = without_ads.trim_end_matches(['.', ' ']);
+        if !cleaned.is_empty() {
+            comps.push(cleaned.to_string());
+        }
+    }
+    (root, comps)
+}
+
+fn path_starts_with_policy(path: &Path, prefix: &Path) -> bool {
+    if path.starts_with(prefix) {
+        return true;
+    }
+    let (path_root, path_comps) = normalize_policy_path(path);
+    let (prefix_root, prefix_comps) = normalize_policy_path(prefix);
+    path_root == prefix_root && path_comps.starts_with(&prefix_comps)
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_system_ancestor_symlink(cur: &Path, has_more_components: bool) -> bool {
+    has_more_components && matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_system_ancestor_symlink(_cur: &Path, _has_more_components: bool) -> bool {
+    false
+}
+
+/// Validate a host target directory for `commit` / `sandbox_commit`.
+///
+/// Rejects empty/whitespace/NUL paths and any `..` parent-directory components, strips trailing
+/// path separators and `/.` (preventing POSIX `lstat("/path/link/")` from following a symlink),
+/// rejects any symlink along existing path components, requires an existing non-symlink
+/// directory (never auto-creating it), and rejects any canonical target falling inside
+/// `deny_paths`.
+pub fn validate_commit_target_dir(raw: &str, deny_paths: &[PathBuf]) -> Result<PathBuf, String> {
+    if raw.contains('\0') {
+        return Err("commit target_dir must not contain NUL bytes".into());
+    }
+    if raw.trim().is_empty() {
+        return Err("commit target_dir must not be empty".into());
+    }
+    if Path::new(raw)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "commit target_dir '{raw}' must not contain '..' components"
+        ));
+    }
+    let clean = strip_trailing_separators(raw);
+    let clean_path = Path::new(clean);
+    if clean_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "commit target_dir '{}' must not contain '..' components",
+            clean_path.display()
+        ));
+    }
+    let comps: Vec<std::path::Component<'_>> = clean_path.components().collect();
+    let mut cur = PathBuf::new();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        if matches!(
+            comp,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
+        if let Ok(cmeta) = std::fs::symlink_metadata(&cur)
+            && cmeta.file_type().is_symlink()
+            && !is_macos_system_ancestor_symlink(&cur, idx + 1 < comps.len())
+        {
+            return Err(format!(
+                "commit target_dir '{}' must not contain symlink component '{}'",
+                clean_path.display(),
+                cur.display()
+            ));
+        }
+    }
+    let meta = std::fs::symlink_metadata(clean_path).map_err(|e| {
+        format!(
+            "commit target_dir '{}' does not exist or is not accessible: {e}",
+            clean_path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "commit target_dir '{}' must not be a symlink",
+            clean_path.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "commit target_dir '{}' is not a directory",
+            clean_path.display()
+        ));
+    }
+    let target_canon = std::fs::canonicalize(clean_path).map_err(|e| {
+        format!(
+            "failed to canonicalize commit target_dir '{}': {e}",
+            clean_path.display()
+        )
+    })?;
+    let expanded_deny = expand_deny_paths(deny_paths);
+    if expanded_deny
+        .iter()
+        .any(|deny| path_starts_with_policy(&target_canon, deny))
+    {
+        return Err(format!(
+            "commit target_dir '{}' is blocked by policy deny_paths",
+            clean_path.display()
+        ));
+    }
+    Ok(target_canon)
+}
+
+/// Verify that no overlay diff destination joined onto `target_canon` lands inside or
+/// replaces an ancestor of any `deny_paths` entry.
+pub fn check_commit_diff_deny_paths(
+    target_canon: &Path,
+    changes: &[FileChange],
+    deny_paths: &[PathBuf],
+) -> Result<(), String> {
+    if deny_paths.is_empty() || changes.is_empty() {
+        return Ok(());
+    }
+    let expanded_deny = expand_deny_paths(deny_paths);
+    for change in changes {
+        let mut dest = target_canon.to_path_buf();
+        for seg in change.path.split(['/', '\\']).filter(|s| !s.is_empty()) {
+            #[cfg(windows)]
+            if seg.len() >= 2
+                && seg.as_bytes()[0].is_ascii_alphabetic()
+                && seg.as_bytes()[1] == b':'
+            {
+                let mut os = dest.into_os_string();
+                os.push("\\");
+                os.push(seg);
+                dest = PathBuf::from(os);
+                continue;
+            }
+            dest.push(seg);
+        }
+        if expanded_deny.iter().any(|deny| {
+            path_starts_with_policy(&dest, deny) || path_starts_with_policy(deny, &dest)
+        }) {
+            return Err(format!(
+                "commit destination '{}' is blocked by policy deny_paths",
+                change.path
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate `raw_target_dir` and all overlay diff destinations against `sb.policy().fs.deny_paths`,
+/// then commit the sandbox overlay to the host directory via [`Sandbox::commit_to_host`].
+pub fn commit_sandbox_to_target(sb: &Sandbox, raw_target_dir: &str) -> Result<usize, String> {
+    let deny_paths = &sb.policy().fs.deny_paths;
+    let target_canon = validate_commit_target_dir(raw_target_dir, deny_paths)?;
+    let changes = sb.diff();
+    check_commit_diff_deny_paths(&target_canon, &changes, deny_paths)?;
+    sb.commit_to_host(&target_canon).map_err(|e| e.to_string())
 }

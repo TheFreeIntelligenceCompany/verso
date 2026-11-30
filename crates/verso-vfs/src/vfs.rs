@@ -187,6 +187,89 @@ fn parent_vpath(norm: &str) -> Option<&str> {
     split_parent_child(norm).map(|(p, _)| p)
 }
 
+fn canonicalize_with_missing_tail(p: &Path) -> Option<PathBuf> {
+    if let Ok(c) = fs::canonicalize(p) {
+        return Some(c);
+    }
+    let mut tail = Vec::new();
+    let mut cur = p;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return Some(canon);
+        }
+        cur = parent;
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn normalize_policy_path_components(path: &Path) -> Vec<String> {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let stripped = if let Some(after_q) = raw.strip_prefix("//?/") {
+        if after_q
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("unc/"))
+        {
+            format!("//{}", &after_q[4..])
+        } else {
+            after_q.to_string()
+        }
+    } else if let Some(rest) = raw.strip_prefix("//./") {
+        rest.to_string()
+    } else {
+        raw
+    };
+
+    let mut comps: Vec<String> = Vec::new();
+    let (has_root, rest) = if let Some(unc) = stripped.strip_prefix("//") {
+        comps.push("//".to_string());
+        (true, unc)
+    } else if let Some(tail) = stripped.strip_prefix('/') {
+        comps.push("/".to_string());
+        (true, tail)
+    } else {
+        let bytes = stripped.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            comps.push(format!("{}:", (bytes[0] as char).to_ascii_lowercase()));
+            (true, stripped[2..].trim_start_matches('/'))
+        } else {
+            (false, stripped.as_str())
+        }
+    };
+    let min_len = usize::from(has_root);
+
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if comps.len() > min_len {
+                comps.pop();
+            }
+            continue;
+        }
+        let folded = seg.to_lowercase().replace('\u{017f}', "s");
+        #[cfg(target_os = "windows")]
+        let folded = {
+            let without_ads = folded.split(':').next().unwrap_or(&folded);
+            without_ads.trim_end_matches(['.', ' ']).to_string()
+        };
+        if !folded.is_empty() {
+            comps.push(folded);
+        }
+    }
+    comps
+}
+
 /// High-speed Persistent Copy-on-Write Virtual Filesystem.
 ///
 /// Forking and snapshotting are strictly O(1) structural-sharing clones (~10 ns).
@@ -253,34 +336,26 @@ impl VirtualFs {
         self.reject_symlink_writes = reject_symlink_writes;
     }
 
+    /// Returns `true` if deferred host-execution paths (e.g. `.git/hooks`, `.bashrc`) are permitted.
+    pub fn allows_deferred_exec_paths(&self) -> bool {
+        self.allow_deferred_exec_paths
+    }
+
+    /// Returns `true` if this sandbox's overlay currently contains any `OverlayEntry::Whiteout`.
+    pub fn has_whiteouts(&self) -> bool {
+        let mut found = false;
+        self.overlay.for_each(|_, entry| {
+            if matches!(entry, OverlayEntry::Whiteout) {
+                found = true;
+            }
+        });
+        found
+    }
+
     /// Enforce host-level `deny_paths` (e.g. `~/.ssh`, `~/.aws`) on the read-only VFS base layer
     /// so mounting `--dir ~` can NEVER expose or mutate denied sensitive host directories — even
     /// when a denied leaf does not exist yet or traverses a symlinked parent like `/var` -> `/private/var`!
     pub fn set_deny_paths(&mut self, paths: Vec<PathBuf>) {
-        fn canonicalize_with_missing_tail(p: &Path) -> Option<PathBuf> {
-            if let Ok(c) = fs::canonicalize(p) {
-                return Some(c);
-            }
-            let mut tail = Vec::new();
-            let mut cur = p;
-            while let Some(parent) = cur.parent() {
-                if let Some(name) = cur.file_name() {
-                    tail.push(name.to_os_string());
-                }
-                if parent.as_os_str().is_empty() {
-                    break;
-                }
-                if let Ok(mut canon) = fs::canonicalize(parent) {
-                    for seg in tail.into_iter().rev() {
-                        canon.push(seg);
-                    }
-                    return Some(canon);
-                }
-                cur = parent;
-            }
-            None
-        }
-
         let mut expanded = Vec::with_capacity(paths.len() * 2);
         for p in paths {
             if let Some(canon) = canonicalize_with_missing_tail(&p)
@@ -442,22 +517,17 @@ impl VirtualFs {
         norm.split('/').any(|seg| self.skip_dirs.contains(seg))
     }
 
-    fn path_starts_with_policy(path: &Path, prefix: &Path) -> bool {
+    pub(crate) fn path_starts_with_policy(path: &Path, prefix: &Path) -> bool {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             if path.starts_with(prefix) {
                 return true;
             }
-            let p_low = path.to_string_lossy().to_ascii_lowercase();
-            let pre_low = prefix.to_string_lossy().to_ascii_lowercase();
-            if p_low == pre_low {
-                return true;
-            }
-            let sep = std::path::MAIN_SEPARATOR;
-            if let Some(rest) = p_low.strip_prefix(&pre_low) {
-                return rest.starts_with(sep) || rest.starts_with('/') || pre_low.ends_with(sep);
-            }
-            false
+            let p_comps = normalize_policy_path_components(path);
+            let pre_comps = normalize_policy_path_components(prefix);
+            !pre_comps.is_empty()
+                && p_comps.len() >= pre_comps.len()
+                && p_comps[..pre_comps.len()] == pre_comps[..]
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -948,6 +1018,11 @@ impl VirtualFs {
             return Err(VfsError::InvalidPath("/".into()));
         }
         self.check_deferred_exec_write(&norm)?;
+        if let Ok(existing) = self.metadata(&norm)
+            && existing.file_type == FileType::Directory
+        {
+            return Err(VfsError::IsADirectory(norm));
+        }
         let target = target.into();
         if self.reject_symlink_writes {
             // Reject absolute symlinks or parent-escaping symlinks that could target host paths!
@@ -1414,10 +1489,39 @@ impl VirtualFs {
         let mut entries = self.overlay.entries();
         entries.sort_by(|a, b| a.0.cmp(b.0));
 
-        // Pre-validate policy rules and CAS blob availability BEFORE mutating `target_dir`
-        // so policy rejections never leave half-committed host state!
+        let canon_target =
+            canonicalize_with_missing_tail(target_dir).unwrap_or_else(|| target_dir.to_path_buf());
+        if !self.deny_paths.is_empty()
+            && self
+                .deny_paths
+                .iter()
+                .any(|deny| Self::path_starts_with_policy(&canon_target, deny))
+        {
+            return Err(VfsError::DeferredExecBlocked(format!(
+                "commit target directory overlaps denied host path: {}",
+                target_dir.display()
+            )));
+        }
+
+        // Pre-validate policy rules, `deny_paths` overlap against `canon_target`, and CAS blob
+        // availability over ALL overlay entries BEFORE mutating `target_dir` so policy rejections
+        // never leave half-committed host state!
         for (rel, entry) in &entries {
             self.check_deferred_exec_write(rel)?;
+            if !self.deny_paths.is_empty() {
+                let mut target_host = canon_target.clone();
+                for seg in rel.split('/').filter(|s| !s.is_empty()) {
+                    target_host.push(seg);
+                }
+                if self.deny_paths.iter().any(|deny| {
+                    Self::path_starts_with_policy(&target_host, deny)
+                        || Self::path_starts_with_policy(deny, &target_host)
+                }) {
+                    return Err(VfsError::DeferredExecBlocked(format!(
+                        "commit target overlaps denied host path: {rel}"
+                    )));
+                }
+            }
             match entry {
                 OverlayEntry::File { hash, .. } => {
                     if self.store.get(hash).is_none() {
@@ -1433,11 +1537,26 @@ impl VirtualFs {
             }
         }
 
-        // Validate `target_dir` is a real directory (not a symlink!) via `safe_fs` before mutating.
+        // Validate `target_dir` is a real directory (not a symlink/reparse point!) via `safe_fs` before mutating.
         #[cfg(unix)]
         let _root_check = safe_fs::open_root_dir(target_dir)?;
         #[cfg(not(unix))]
-        fs::create_dir_all(target_dir)?;
+        {
+            match fs::symlink_metadata(target_dir) {
+                Ok(meta) => {
+                    if safe_fs::is_symlink_or_reparse(&meta) {
+                        return Err(VfsError::SymlinkEscape(target_dir.display().to_string()));
+                    }
+                    if !meta.is_dir() {
+                        return Err(VfsError::NotADirectory(target_dir.display().to_string()));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir_all(target_dir)?;
+                }
+                Err(e) => return Err(VfsError::Io(e)),
+            }
+        }
 
         // Apply in 3 safe phases:
         // 1) Whiteouts FIRST (fixes case-only renames like `readme.md` -> `README.md` on APFS!)

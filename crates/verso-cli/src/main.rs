@@ -4,6 +4,8 @@
 //! cleanly with Typo (`typo --mode rpc` / `typo -p`), Claude Code, Codex, `bash`,
 //! `cargo`, `git`, `python`, or any native binary.
 
+mod mcp;
+
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -14,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use verso_policy::{FsBridgeMode, IsolationTier, SandboxPolicy};
-use verso_runtime::{RuntimeConfig, VersoRuntime, serve_jsonl_rpc};
+use verso_runtime::{RpcOptions, RuntimeConfig, VersoRuntime, serve_jsonl_rpc_with_options};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -24,10 +26,10 @@ fn write_global_help<W: Write>(mut out: W) -> io::Result<()> {
         r#"verso {VERSION} - High-density Rust OS sandbox engine for AI coding agents
 
 STATUS:
-  Pre-1.0, unaudited software. macOS (Seatbelt + NFSv3) and Linux (Landlock + Seccomp + namespaces)
-  enforce OS kernel confinement; Windows currently enforces Job Object resource/process-tree limits
-  only (not a full filesystem/network security boundary). Optional Tier-2 MicroVM requires building
-  with `-p verso-cli --features microvm`.
+  Pre-1.0, unaudited software. macOS (Seatbelt + NFSv3), Linux (Landlock + Seccomp + namespaces +
+  userns OverlayFS + delegated cgroup v2), and Windows (Win32 AppContainer + CREATE_SUSPENDED Job
+  Objects; see SECURITY.md for Windows loopback exemption caveats) enforce OS confinement. Optional
+  Tier-2 MicroVM requires building with `-p verso-cli --features microvm`.
 
 USAGE:
   verso <COMMAND> [OPTIONS]
@@ -35,7 +37,8 @@ USAGE:
 COMMANDS:
   run [OPTIONS] -- <CMD>    Execute a command inside a kernel-confined CoW sandbox
   rpc [OPTIONS]             Start the concurrent duplex JSONL RPC server on stdin/stdout
-  info [-j|--json]          Inspect host OS backend, governor cap, NFSv3 VFS, and warm pool
+  mcp [OPTIONS]             Start the zero-dependency MCP JSON-RPC 2.0 server on stdin/stdout
+  info [-j|--json]          Inspect host OS backend, governor cap, NFSv3/OverlayFS, and warm pool
   profiles [NAME] [-j]      List built-in toolchain/egress profiles resolved for this machine
   vm [status|init]          Inspect (default) or initialize optional Tier-2 MicroVM assets
   bench [OPTIONS]           Run whole-host benchmarks, 100k-file torture test, or scale proofs
@@ -53,6 +56,7 @@ QUICK EXAMPLES:
   verso run -d . -p rust -- cargo test --offline
   verso run -d . -p rust,typo -s MORPH_API_KEY@api.morphllm.com/v1/ -D -- typo -p "fix tests"
   verso rpc -c 8
+  verso mcp -d .
 
 Run `verso help <COMMAND>` or `verso <COMMAND> --help` for full details on any subcommand."#
     )
@@ -157,9 +161,13 @@ USAGE:
 
 OPTIONS:
   -w, --warm-pool <N>       Number of pristine pre-confined workers (default: (cpus-2).clamp(2, 8);
-                            0 disables warm pool; unused on macOS when mux-vfs is active)
+                            0 disables warm pool; unused on macOS when mux-vfs is active or Windows)
   -c, --max-concurrent <N>  HostGovernor cap on simultaneous OS executions
                             (default: (cpus-2).clamp(2, 16))
+  --vm-warm-pool <N>        Pre-boot N pristine air-gapped Tier-2 MicroVMs (0..=16; default: 0 or
+                            $VERSO_VM_WARM_POOL; requires `--features microvm` when > 0)
+  --allow-commit            Enable the `commit` op to write sandbox diffs back to host directories
+                            (disabled by default; fail-closed)
   -h, --help                Print this help message
 
 PROTOCOL OVERVIEW:
@@ -174,7 +182,7 @@ PROTOCOL OVERVIEW:
   Request:  {{"id": 1, "op": "<op>", ...}}
   Response: {{"id": 1, "ok": true, "result": ...}}  |  {{"id": 1, "ok": false, "error": "..."}}
 
-OPERATIONS (15) & RESULT SHAPES:
+OPERATIONS (17) & RESULT SHAPES:
   stats      -> RuntimeStats object (active_sandboxes, total_execs, unique_blobs, ...)
   create     -> {{"sandbox_id": "sb-1", "virtual_mount": null|"<path>"}}
                 Optional request fields (omit `base_dir` for empty VFS; default `tier`:
@@ -193,12 +201,15 @@ OPERATIONS (15) & RESULT SHAPES:
   write      -> {{"written": true}}       (req: `sandbox_id`, `path`, `content`)
   edit       -> {{"edited": true}}        (req: `sandbox_id`, `path`, `old_text`, `new_text`;
                 rejects empty `old_text`, non-UTF-8 binary files, or 0/>1 matches)
+  delete     -> {{"deleted": true}}       (req: `sandbox_id`, `path`; removes file/dir in VFS)
   ls         -> [{{"name","path","file_type","size"}}]  (req: `sandbox_id`, optional `path`)
   grep       -> [{{"path","line_number","line"}}]       (req: `sandbox_id`, `pattern`, opt `path`; cap 200)
   find       -> ["<path>", ...]                         (req: `sandbox_id`, `pattern`; cap 500)
   snapshot   -> {{"snapshot": "<name>", "created_at_secs": u64}}  (req: `sandbox_id`, `snapshot`)
   restore    -> {{"restored": true}}                    (req: `sandbox_id`, `snapshot`)
   diff       -> [{{"path","kind","file_type","size"}}]  (req: `sandbox_id`)
+  commit     -> {{"committed": <usize>}}                (req: `sandbox_id`, `target_dir`; requires
+                `--allow-commit` flag; symlink-safe atomic commit respecting deny paths)
   bash       -> [Concurrent] {{"exit_code","timed_out","stdout","stderr","duration_us","truncated"}}
                 (req: `sandbox_id`, `command`)
   exec       -> [Concurrent] same result shape as `bash` (req: `sandbox_id`, `program`, opt `args`)
@@ -271,8 +282,9 @@ OPTIONS:
   -h, --help                Print this help message
 
 Prints OS/arch, logical CPUs, active IsolationBackend (`macos-seatbelt-precompiled`,
-`linux-landlock-seccomp-ns`, or `windows-job-sandbox`), HostGovernor concurrency cap,
-macOS multiplexed NFSv3 status, Pristine WarmWorkerPool slot count, and MicroVM tier status."#
+`linux-landlock-seccomp-ns`, or `windows-appcontainer-job`), HostGovernor concurrency cap,
+macOS multiplexed NFSv3 / Linux userns OverlayFS + delegated cgroup v2 status, Pristine
+WarmWorkerPool slot count, and optional MicroVM tier status."#
     )
 }
 
@@ -308,20 +320,29 @@ fn write_vm_help<W: Write>(mut out: W) -> io::Result<()> {
         r#"verso vm - Inspect or initialize optional Tier-2 MicroVM hypervisor assets
 
 USAGE:
-  verso vm [status] [-j|--json]  Check hypervisor readiness, launcher paths, and guest SHA-256 assets (default)
-  verso vm init                  Compile macOS helper (`verso-vm-macos`) or print asset setup instructions
+  verso vm [status] [-j|--json]                Check hypervisor readiness, launcher paths, and guest SHA-256 assets (default)
+  verso vm init [--download [--version <TAG>]] Compile macOS helper (`verso-vm-macos`) and/or download verified guest assets
+
+OPTIONS (for `verso vm init`):
+  --download                Download SHA-256-verified prebuilt Linux kernel + initramfs assets
+                            from GitHub Releases into `~/.cache/verso/vm/<arch>/` (HTTPS fail-closed)
+  --version <TAG>           Release tag to download (requires `--download`; default: v{VERSION})
 
 NOTES:
   The MicroVM tier is an optional zero-bloat Cargo feature (off by default):
     cargo build --release -p verso-cli --features microvm
   Guest assets (Linux kernel + minimal static musl `verso-guest-init` initramfs) are stored outside
-  Git in `~/.cache/verso/vm/<arch>/` (build locally with `./scripts/build-vm-assets.sh`).
-  Override paths or pin SHA-256 digests with:
+  Git in `~/.cache/verso/vm/<arch>/` (download with `verso vm init --download` or build locally
+  with `./scripts/build-vm-assets.sh`).
+  Override paths, URLs, warm pool, or pin SHA-256 digests with:
+    VERSO_VM_RELEASE_URL / VERSO_VM_CACHE_DIR
+    VERSO_VM_MANIFEST_SHA256
     VERSO_VM_KERNEL / VERSO_VM_KERNEL_SHA256
     VERSO_VM_INITRD / VERSO_VM_INITRD_SHA256
     VERSO_VM_ROOTFS / VERSO_VM_ROOTFS_SHA256
     VERSO_VM_HELPER / VERSO_VM_HELPER_SHA256  (macOS)
-    VERSO_FIRECRACKER_BIN                      (Linux)"#
+    VERSO_VM_WARM_POOL                        (pre-booted pristine VMs: 0..=16)
+    VERSO_FIRECRACKER_BIN / VERSO_FIRECRACKER_JAILER (Linux)"#
     )
 }
 
@@ -338,6 +359,7 @@ fn cmd_help(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         None | Some("-h") | Some("--help") => write_global_help(stdout)?,
         Some("run") => write_run_help(stdout)?,
         Some("rpc") => write_rpc_help(stdout)?,
+        Some("mcp") => mcp::write_mcp_help(stdout)?,
         Some("vm") => write_vm_help(stdout)?,
         Some("bench") => write_bench_help(stdout)?,
         Some("info") => write_info_help(stdout)?,
@@ -351,12 +373,12 @@ fn cmd_help(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Some("help") => {
             writeln!(
                 io::stdout(),
-                "verso help [COMMAND] - Print general help or detailed help for info, profiles, run, rpc, vm, bench, or version"
+                "verso help [COMMAND] - Print general help or detailed help for info, profiles, run, rpc, mcp, vm, bench, or version"
             )?;
         }
         Some(other) => {
             return Err(format!(
-                "unknown help topic '{other}' (expected: info, profiles, run, rpc, vm, bench, version, help)"
+                "unknown help topic '{other}' (expected: info, profiles, run, rpc, mcp, vm, bench, version, help)"
             )
             .into());
         }
@@ -554,6 +576,7 @@ fn main() {
         "profiles" => cmd_profiles(&args[2..]),
         "run" => cmd_run(&args[2..]),
         "rpc" => cmd_rpc(&args[2..]),
+        "mcp" => cmd_mcp(&args[2..]),
         "vm" => cmd_vm(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         "help" => cmd_help(&args[2..]),
@@ -983,12 +1006,30 @@ fn cmd_info(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(1);
 
     #[cfg(feature = "microvm")]
-    let (vm_compiled, vm_engine, vm_ready) = {
+    let (vm_compiled, vm_engine, vm_ready, vm_warm_pool_env) = {
         let st = verso_vm::inspect_vm_status();
-        (true, Some(st.engine), st.ready)
+        (
+            true,
+            Some(st.engine),
+            st.ready,
+            verso_vm::parse_env_warm_pool_size(),
+        )
     };
     #[cfg(not(feature = "microvm"))]
-    let (vm_compiled, vm_engine, vm_ready): (bool, Option<String>, bool) = (false, None, false);
+    let (vm_compiled, vm_engine, vm_ready, vm_warm_pool_env): (
+        bool,
+        Option<String>,
+        bool,
+        usize,
+    ) = (false, None, false, 0);
+
+    #[cfg(target_os = "linux")]
+    let cgroup_v2_json: serde_json::Value = match rt.cgroup_v2_info() {
+        Some(cg) => serde_json::to_value(cg).unwrap_or(serde_json::Value::Null),
+        None => serde_json::Value::Null,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let cgroup_v2_json: serde_json::Value = serde_json::Value::Null;
 
     if as_json {
         let payload = serde_json::json!({
@@ -1000,11 +1041,14 @@ fn cmd_info(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "kernel_backend": rt.backend_name(),
             "governor_max_concurrent": rt.governor().max_concurrent(),
             "multiplexed_vfs": rt.has_multiplexed_vfs(),
+            "linux_overlayfs": rt.has_linux_overlayfs(),
+            "cgroup_v2": cgroup_v2_json,
             "warm_pool_active": rt.has_warm_pool(),
             "warm_pool_slots": rt.warm_pool_size(),
             "microvm_compiled": vm_compiled,
             "microvm_engine": vm_engine,
             "microvm_ready": vm_ready,
+            "microvm_warm_pool_env": vm_warm_pool_env,
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
@@ -1018,9 +1062,29 @@ fn cmd_info(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("  Logical CPUs:        {cpus}");
     println!("  Kernel Backend:      {}", rt.backend_name());
+    #[cfg(target_os = "linux")]
+    {
+        println!(
+            "  Linux OverlayFS:     {}",
+            if rt.has_linux_overlayfs() {
+                "active (unprivileged userns zero-repo-walk fast-path)"
+            } else {
+                "unavailable (falling back to selective CoW workspace)"
+            }
+        );
+        match rt.cgroup_v2_info() {
+            Some(cg) => println!(
+                "  Delegated cgroup v2: {} (pids={} memory={} kill={})",
+                cg.rel_path, cg.pids_available, cg.memory_available, cg.cgroup_kill
+            ),
+            None => println!(
+                "  Delegated cgroup v2: unavailable (using RLIMIT + timeout/watchdog + killpg)"
+            ),
+        }
+    }
     #[cfg(windows)]
     println!(
-        "  Windows Caveat:      Job Object resource/process-tree limits only (not full OS confinement yet)"
+        "  Windows Isolation:   Win32 AppContainer + CREATE_SUSPENDED Job Object (see SECURITY.md for loopback exemption caveats)"
     );
     println!("  Governor Max Execs:  {}", rt.governor().max_concurrent());
     println!(
@@ -1042,7 +1106,7 @@ fn cmd_info(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     );
     if vm_compiled {
         println!(
-            "  MicroVM Tier:        enabled ({}; ready={vm_ready})",
+            "  MicroVM Tier:        enabled ({}; ready={vm_ready}; env_warm_pool={vm_warm_pool_env})",
             vm_engine.as_deref().unwrap_or("unknown")
         );
     } else {
@@ -1157,11 +1221,23 @@ fn cmd_vm(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "init" => {
-            if let Some(arg) = rest.first() {
-                match arg.as_str() {
+            let mut download = false;
+            let mut version_tag: Option<String> = None;
+            let mut idx = 0;
+            while idx < rest.len() {
+                match rest[idx].as_str() {
                     "-h" | "--help" => {
                         write_vm_help(io::stdout())?;
                         return Ok(());
+                    }
+                    "--download" => {
+                        download = true;
+                        idx += 1;
+                    }
+                    "--version" => {
+                        let val = next_arg(rest, idx, "--version", "vm")?;
+                        version_tag = Some(val.to_string());
+                        idx += 2;
                     }
                     other => {
                         return Err(format!(
@@ -1171,8 +1247,29 @@ fn cmd_vm(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            if version_tag.is_some() && !download {
+                return Err(
+                    "`verso vm init --version <TAG>` requires `--download` (run `verso vm --help`)"
+                        .into(),
+                );
+            }
+            if let Some(ref tag) = version_tag {
+                let valid = !tag.is_empty()
+                    && tag.len() <= 64
+                    && !tag.contains("..")
+                    && tag.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')
+                    });
+                if !valid {
+                    return Err(format!(
+                        "invalid release tag '{tag}' for `--version` (expected e.g. v{VERSION})"
+                    )
+                    .into());
+                }
+            }
             #[cfg(not(feature = "microvm"))]
             {
+                let _ = (download, version_tag);
                 Err(
                     "MicroVM tier is not compiled into this binary (rebuild with `cargo build --release -p verso-cli --features microvm`)"
                         .into(),
@@ -1180,6 +1277,55 @@ fn cmd_vm(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             #[cfg(feature = "microvm")]
             {
+                if download {
+                    let tag = version_tag.unwrap_or_else(|| format!("v{VERSION}"));
+                    verso_vm::validate_release_tag(&tag)?;
+                    let installed =
+                        verso_vm::download_and_install_assets(&verso_vm::DownloadOptions {
+                            version_tag: tag,
+                            release_base_url: None,
+                            cache_dir: None,
+                        })?;
+                    println!(
+                        "Installed verified MicroVM guest assets ({} / {}) into {}:",
+                        installed.tag,
+                        installed.arch,
+                        installed.cache_dir.display()
+                    );
+                    println!(
+                        "  Kernel:   {} (sha256: {})",
+                        installed.kernel_path.display(),
+                        installed.kernel_sha256
+                    );
+                    if let Some(ref p) = installed.initrd_path {
+                        println!(
+                            "  Initrd:   {} (sha256: {})",
+                            p.display(),
+                            installed.initrd_sha256.as_deref().unwrap_or("")
+                        );
+                    }
+                    if let Some(ref p) = installed.rootfs_path {
+                        println!(
+                            "  Rootfs:   {} (sha256: {})",
+                            p.display(),
+                            installed.rootfs_sha256.as_deref().unwrap_or("")
+                        );
+                    }
+                    println!("  Manifest: {}", installed.manifest_path.display());
+                    #[cfg(target_os = "macos")]
+                    {
+                        let helper_dest = installed.cache_dir.join("verso-vm-macos");
+                        if !helper_dest.is_file() {
+                            verso_vm::macos_vf::build_and_sign_embedded_macos_helper(&helper_dest)?;
+                            println!("  Helper:   {} (built & signed)", helper_dest.display());
+                        }
+                    }
+                    println!(
+                        "\nNext: verso vm status && verso run --tier microvm -d . -D -- /bin/sh -c 'uname -a'"
+                    );
+                    return Ok(());
+                }
+
                 let cache = verso_vm::default_cache_dir();
                 fs::create_dir_all(&cache)?;
                 #[cfg(target_os = "macos")]
@@ -1194,19 +1340,19 @@ fn cmd_vm(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     let dest = cache.join("verso-vm-macos");
                     if swift_src.is_file() && ents.is_file() {
                         verso_vm::macos_vf::build_and_sign_macos_helper(&swift_src, &ents, &dest)?;
-                        println!("Built & signed macOS helper: {}", dest.display());
                     } else {
-                        println!(
-                            "macOS helper source not found at {}; run `./scripts/build-vm-assets.sh` from the verso repo.",
-                            swift_src.display()
-                        );
+                        verso_vm::macos_vf::build_and_sign_embedded_macos_helper(&dest)?;
                     }
+                    println!("Built & signed macOS helper: {}", dest.display());
                 }
                 println!(
-                    "To build the minimal Linux kernel + static musl `verso-guest-init` initramfs into {}:",
+                    "To install the minimal Linux kernel + static musl `verso-guest-init` initramfs into {}:",
                     cache.display()
                 );
-                println!("  ./scripts/build-vm-assets.sh");
+                println!(
+                    "  verso vm init --download          # download verified GitHub Release assets"
+                );
+                println!("  ./scripts/build-vm-assets.sh      # or build locally from source");
                 Ok(())
             }
         }
@@ -1604,6 +1750,8 @@ fn install_run_signal_handlers() {
 fn cmd_rpc(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let args = expand_equals_args(raw_args, false);
     let mut cfg = RuntimeConfig::default();
+    let mut allow_commit = false;
+    let mut explicit_vm_warm_pool = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1621,6 +1769,15 @@ fn cmd_rpc(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 cfg.max_concurrent_execs = Some(parse_uint_arg(&args, i, flag, "rpc", 1, 4_096)?);
                 i += 2;
             }
+            "--vm-warm-pool" => {
+                cfg.vm_warm_pool_size = parse_uint_arg(&args, i, "--vm-warm-pool", "rpc", 0, 16)?;
+                explicit_vm_warm_pool = true;
+                i += 2;
+            }
+            "--allow-commit" => {
+                allow_commit = true;
+                i += 1;
+            }
             other => {
                 return Err(
                     format!("unknown rpc option '{other}' (run `verso rpc --help`)").into(),
@@ -1628,10 +1785,81 @@ fn cmd_rpc(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    #[cfg(feature = "microvm")]
+    if !explicit_vm_warm_pool {
+        cfg.vm_warm_pool_size = verso_vm::parse_env_warm_pool_size();
+    }
+    #[cfg(not(feature = "microvm"))]
+    let _ = explicit_vm_warm_pool;
+
     let rt = VersoRuntime::new(cfg)?;
     let stdin = io::stdin();
     let stdout = io::stdout();
-    serve_jsonl_rpc(rt, stdin.lock(), stdout)?;
+    serve_jsonl_rpc_with_options(rt, stdin.lock(), stdout, RpcOptions { allow_commit })?;
+    Ok(())
+}
+
+fn cmd_mcp(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let args = expand_equals_args(raw_args, false);
+    let mut cfg = RuntimeConfig::default();
+    let mut allow_commit = false;
+    let mut default_dir: Option<PathBuf> = None;
+    let mut explicit_vm_warm_pool = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                mcp::write_mcp_help(io::stdout())?;
+                return Ok(());
+            }
+            "--allow-commit" => {
+                allow_commit = true;
+                i += 1;
+            }
+            "-d" | "--dir" => {
+                let flag = args[i].as_str();
+                default_dir = Some(PathBuf::from(next_arg(&args, i, flag, "mcp")?));
+                i += 2;
+            }
+            "-c" | "--max-concurrent" => {
+                let flag = args[i].as_str();
+                cfg.max_concurrent_execs = Some(parse_uint_arg(&args, i, flag, "mcp", 1, 4_096)?);
+                i += 2;
+            }
+            "--vm-warm-pool" => {
+                cfg.vm_warm_pool_size = parse_uint_arg(&args, i, "--vm-warm-pool", "mcp", 0, 16)?;
+                explicit_vm_warm_pool = true;
+                i += 2;
+            }
+            other => {
+                return Err(
+                    format!("unknown mcp option '{other}' (run `verso mcp --help`)").into(),
+                );
+            }
+        }
+    }
+    if let Some(ref d) = default_dir {
+        let meta =
+            fs::metadata(d).map_err(|e| format!("failed to open --dir '{}': {e}", d.display()))?;
+        if !meta.is_dir() {
+            return Err(format!("--dir '{}' is not a directory", d.display()).into());
+        }
+    }
+    #[cfg(feature = "microvm")]
+    if !explicit_vm_warm_pool {
+        cfg.vm_warm_pool_size = verso_vm::parse_env_warm_pool_size();
+    }
+    #[cfg(not(feature = "microvm"))]
+    let _ = explicit_vm_warm_pool;
+
+    let rt = VersoRuntime::new(cfg)?;
+    mcp::run_mcp_server(
+        rt,
+        mcp::McpConfig {
+            allow_commit,
+            default_dir,
+        },
+    )?;
     Ok(())
 }
 

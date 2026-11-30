@@ -9,17 +9,78 @@
 //! - Rejects any symlink, `..`, or absolute path along the path.
 
 use crate::vfs::{VfsError, VfsResult, normalize_vpath};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 #[cfg(unix)]
-use std::fs::File;
-#[cfg(unix)]
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
+#[cfg(not(unix))]
+use std::path::PathBuf;
 
 #[cfg(unix)]
 use std::ffi::CString;
 #[cfg(unix)]
 use std::os::unix::io::{FromRawFd, OwnedFd, RawFd};
+
+/// Returns `true` if `meta` (from `fs::symlink_metadata`) is a symlink or, on Windows,
+/// any NTFS reparse point (junction, mount point, or directory symlink).
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Validate `root_dir` and every existing intermediate component of `norm` (and the leaf
+/// component when `check_leaf` is `true` and it exists), rejecting any symlink or NTFS
+/// reparse point before performing host filesystem operations on non-Unix platforms.
+#[cfg(not(unix))]
+fn validate_no_symlink_or_reparse_components(
+    root_dir: &Path,
+    norm: &str,
+    check_leaf: bool,
+) -> VfsResult<PathBuf> {
+    match fs::symlink_metadata(root_dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(VfsError::SymlinkEscape(root_dir.display().to_string()));
+            }
+            if !meta.is_dir() {
+                return Err(VfsError::NotADirectory(root_dir.display().to_string()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(VfsError::Io(e)),
+    }
+
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    let mut cur = root_dir.to_path_buf();
+    let mut still_exists = true;
+    for (idx, seg) in parts.iter().enumerate() {
+        cur.push(seg);
+        let is_leaf = idx + 1 == parts.len();
+        if !still_exists || (is_leaf && !check_leaf) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(VfsError::SymlinkEscape(norm.to_string()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                still_exists = false;
+            }
+            Err(e) => return Err(VfsError::Io(e)),
+        }
+    }
+    Ok(cur)
+}
 
 /// Open a trusted root directory as an `OwnedFd`, REFUSING to follow symlinks (`O_NOFOLLOW`).
 #[cfg(unix)]
@@ -79,12 +140,8 @@ pub fn safe_clear_dir_contents(root: &Path) -> VfsResult<()> {
     }
     #[cfg(not(unix))]
     {
-        if let Ok(meta) = fs::symlink_metadata(root)
-            && meta.file_type().is_symlink()
-        {
-            return Err(VfsError::SymlinkEscape(root.display().to_string()));
-        }
-        for entry in fs::read_dir(root)? {
+        let root = validate_no_symlink_or_reparse_components(root, "", true)?;
+        for entry in fs::read_dir(&root)? {
             safe_remove_tree_nofollow(&entry?.path())?;
         }
         Ok(())
@@ -147,13 +204,48 @@ pub fn safe_remove_tree_nofollow(path: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        match fs::symlink_metadata(path) {
-            Ok(m) if m.file_type().is_symlink() => fs::remove_file(path),
-            Ok(m) if m.is_dir() => fs::remove_dir_all(path),
-            Ok(_) => fs::remove_file(path),
+        safe_remove_tree_nofollow_depth(path, 0)
+    }
+}
+
+#[cfg(not(unix))]
+fn safe_remove_tree_nofollow_depth(path: &Path, depth: u32) -> std::io::Result<()> {
+    if depth > 256 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory nesting exceeds 256 levels",
+        ));
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if is_symlink_or_reparse(&meta) {
+        #[cfg(windows)]
+        let is_dir_link = {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_type().is_dir() || (meta.file_attributes() & 0x0010) != 0
+        };
+        #[cfg(not(windows))]
+        let is_dir_link = meta.file_type().is_dir();
+        return if is_dir_link {
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        };
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            safe_remove_tree_nofollow_depth(&entry?.path(), depth + 1)?;
+        }
+        match fs::remove_dir(path) {
+            Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         }
+    } else {
+        fs::remove_file(path)
     }
 }
 
@@ -348,12 +440,26 @@ fn safe_remove_dir_contents(dir_fd: RawFd, depth: u32) -> VfsResult<()> {
                 };
                 if st_rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
                     unsafe {
-                        let _ = libc::fchmodat(
+                        let chmod_rc = libc::fchmodat(
                             dir_fd,
                             cname.as_ptr(),
                             0o700,
                             libc::AT_SYMLINK_NOFOLLOW,
                         );
+                        #[cfg(target_os = "linux")]
+                        if chmod_rc != 0
+                            && matches!(
+                                std::io::Error::last_os_error().raw_os_error(),
+                                Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+                            )
+                        {
+                            // Linux `fchmodat` rejects `AT_SYMLINK_NOFOLLOW` with EOPNOTSUPP,
+                            // and kernel overlayfs creates `workdir/work` with mode 0o000.
+                            // We verified `S_IFDIR` with `fstatat(AT_SYMLINK_NOFOLLOW)` above.
+                            let _ = libc::fchmodat(dir_fd, cname.as_ptr(), 0o700, 0);
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = chmod_rc;
                         child_fd = libc::openat(
                             dir_fd,
                             cname.as_ptr(),
@@ -466,9 +572,9 @@ pub fn safe_read_file(root_dir: &Path, rel_path: &str) -> VfsResult<Vec<u8>> {
     }
     #[cfg(not(unix))]
     {
-        let p = root_dir.join(&norm);
+        let p = validate_no_symlink_or_reparse_components(root_dir, &norm, true)?;
         let meta = fs::symlink_metadata(&p)?;
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse(&meta) {
             return Err(VfsError::SymlinkEscape(norm));
         }
         if !meta.is_file() {
@@ -476,13 +582,22 @@ pub fn safe_read_file(root_dir: &Path, rel_path: &str) -> VfsResult<Vec<u8>> {
                 "refusing to read non-regular file: {norm}"
             )));
         }
-        if meta.len() > MAX_VFS_FILE_BYTES as u64 {
+        if meta.len() > MAX_VFS_FILE_BYTES {
             return Err(VfsError::InvalidPath(format!(
                 "file '{norm}' ({} bytes) exceeds maximum VFS file size ({MAX_VFS_FILE_BYTES} bytes)",
                 meta.len()
             )));
         }
-        Ok(fs::read(&p)?)
+        let file = File::open(&p)?;
+        let mut buf = Vec::with_capacity(meta.len().min(MAX_VFS_FILE_BYTES) as usize);
+        file.take(MAX_VFS_FILE_BYTES + 1).read_to_end(&mut buf)?;
+        if (buf.len() as u64) > MAX_VFS_FILE_BYTES {
+            return Err(VfsError::Io(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                format!("file '{norm}' exceeded MAX_VFS_FILE_BYTES during read"),
+            )));
+        }
+        Ok(buf)
     }
 }
 
@@ -590,14 +705,17 @@ pub fn safe_write_file(root_dir: &Path, rel_path: &str, bytes: &[u8], mode: u32)
     #[cfg(not(unix))]
     {
         let _ = mode;
-        let p = root_dir.join(&norm);
+        let p = validate_no_symlink_or_reparse_components(root_dir, &norm, true)?;
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent)?;
         }
-        if let Ok(meta) = fs::symlink_metadata(&p)
-            && meta.file_type().is_symlink()
-        {
-            return Err(VfsError::SymlinkEscape(norm));
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if is_symlink_or_reparse(&meta) {
+                return Err(VfsError::SymlinkEscape(norm));
+            }
+            if meta.is_dir() {
+                safe_remove_tree_nofollow(&p)?;
+            }
         }
         fs::write(&p, bytes)?;
         Ok(())
@@ -671,9 +789,14 @@ pub fn safe_mkdir_all(root_dir: &Path, rel_path: &str) -> VfsResult<()> {
     }
     #[cfg(not(unix))]
     {
-        let p = root_dir.join(norm);
-        if p.is_file() {
-            let _ = fs::remove_file(&p);
+        let p = validate_no_symlink_or_reparse_components(root_dir, &norm, true)?;
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if is_symlink_or_reparse(&meta) {
+                return Err(VfsError::SymlinkEscape(norm));
+            }
+            if meta.is_file() {
+                fs::remove_file(&p)?;
+            }
         }
         fs::create_dir_all(&p)?;
         Ok(())
@@ -709,7 +832,8 @@ pub fn safe_readlink(root_dir: &Path, rel_path: &str) -> VfsResult<String> {
     }
     #[cfg(not(unix))]
     {
-        let target = fs::read_link(root_dir.join(norm))?;
+        let p = validate_no_symlink_or_reparse_components(root_dir, &norm, false)?;
+        let target = fs::read_link(p)?;
         Ok(target.to_string_lossy().into_owned())
     }
 }
@@ -786,12 +910,94 @@ pub fn safe_remove_entry(root_dir: &Path, rel_path: &str) -> VfsResult<()> {
     }
     #[cfg(not(unix))]
     {
-        let p = root_dir.join(norm);
-        if p.is_dir() {
-            let _ = fs::remove_dir_all(&p);
-        } else {
-            let _ = fs::remove_file(&p);
-        }
+        let p = validate_no_symlink_or_reparse_components(root_dir, &norm, false)?;
+        safe_remove_tree_nofollow(&p)?;
         Ok(())
+    }
+}
+
+/// Safely set an extended attribute (e.g. `user.overlay.opaque = "y"`) on a real directory
+/// strictly beneath `root_dir` using `openat(..., O_NOFOLLOW | O_DIRECTORY)` + `fsetxattr`.
+#[cfg(target_os = "linux")]
+pub fn safe_set_dir_xattr(
+    root_dir: &Path,
+    rel_path: &str,
+    name: &str,
+    val: &[u8],
+) -> VfsResult<()> {
+    use std::os::unix::io::AsRawFd;
+    let norm = normalize_vpath(rel_path)?;
+    let root_fd = open_root_dir_existing(root_dir)?;
+    let target_fd = if norm.is_empty() {
+        root_fd
+    } else {
+        let (parent_fd, seg) = open_parent_dir_nofollow(root_fd.as_raw_fd(), &norm, false)?;
+        let cseg = CString::new(seg).map_err(|_| VfsError::InvalidPath(norm.clone()))?;
+        let fd = unsafe {
+            libc::openat(
+                parent_fd.as_raw_fd(),
+                cseg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::EMLINK)) {
+                return Err(VfsError::SymlinkEscape(norm));
+            }
+            return Err(VfsError::Io(err));
+        }
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    };
+    let cname = CString::new(name).map_err(|_| VfsError::InvalidPath(name.to_string()))?;
+    let rc = unsafe {
+        libc::fsetxattr(
+            target_fd.as_raw_fd(),
+            cname.as_ptr(),
+            val.as_ptr() as *const libc::c_void,
+            val.len(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(VfsError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn safe_remove_tree_nofollow_deletes_chmod_000_workdir_without_following_symlink() {
+        let base =
+            std::env::temp_dir().join(format!("verso-safefs-chmod000-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let run_dir = base.join("run");
+        let work_sub = run_dir.join("work/work");
+        let nested_file = work_sub.join("placeholder");
+        let outside = base.join("outside");
+        fs::create_dir_all(&work_sub).unwrap();
+        fs::write(&nested_file, b"x").unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"safe").unwrap();
+        std::os::unix::fs::symlink(&outside, run_dir.join("escape_link")).unwrap();
+
+        // Model kernel overlayfs `workdir/work` with mode 0o000 containing an entry.
+        fs::set_permissions(&work_sub, fs::Permissions::from_mode(0o000)).unwrap();
+
+        safe_remove_tree_nofollow(&run_dir).unwrap();
+        assert!(
+            !run_dir.exists(),
+            "run_dir including chmod 000 workdir/work must be removed"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "safe",
+            "sibling symlink target must never be modified or deleted"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -105,11 +105,26 @@ pub fn kill_process_tree(child: &mut Child) {
 /// Wait for a spawned child with bounded stdout/stderr capture, wall-clock timeout,
 /// optional ANSI escape stripping, and guaranteed process-group cleanup.
 pub fn wait_with_limits(
+    child: Child,
+    timeout: Duration,
+    max_output_bytes: usize,
+    strip_ansi: bool,
+    started: Instant,
+) -> SysResult<ExecOutput> {
+    wait_with_limits_and_reap(child, timeout, max_output_bytes, strip_ansi, started, || {})
+}
+
+/// Wait for a spawned child with bounded stdout/stderr capture, wall-clock timeout,
+/// optional ANSI escape stripping, process-group cleanup, and an `on_kill_tree` hook
+/// (e.g. Linux cgroup v2 `cgroup.kill`) invoked on exit/timeout/interrupt BEFORE joining
+/// stdout/stderr pipe reader threads so even `setsid` grandchildren cannot hold pipes open.
+pub fn wait_with_limits_and_reap<F: FnMut()>(
     mut child: Child,
     timeout: Duration,
     max_output_bytes: usize,
     strip_ansi: bool,
     started: Instant,
+    mut on_kill_tree: F,
 ) -> SysResult<ExecOutput> {
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -149,12 +164,14 @@ pub fn wait_with_limits(
                 if INTERRUPTED.load(Ordering::Acquire) {
                     interrupted = true;
                     kill_process_tree(&mut child);
+                    on_kill_tree();
                     let _ = child.wait();
                     break None;
                 }
                 if started.elapsed() >= timeout {
                     timed_out = true;
                     kill_process_tree(&mut child);
+                    on_kill_tree();
                     let _ = child.wait();
                     break None;
                 }
@@ -169,6 +186,7 @@ pub fn wait_with_limits(
             }
             Err(e) => {
                 kill_process_tree(&mut child);
+                on_kill_tree();
                 let _ = child.wait();
                 let _ =
                     join_with_timeout(out_handle, out_buf, out_detached, Duration::from_millis(50));
@@ -188,6 +206,9 @@ pub fn wait_with_limits(
             }
         }
     }
+    // Reap any surviving descendants (including `setsid()` grandchildren) BEFORE joining
+    // pipe reader threads so stdout/stderr reach EOF immediately.
+    on_kill_tree();
 
     let (raw_stdout, out_trunc) = join_with_timeout(
         out_handle,

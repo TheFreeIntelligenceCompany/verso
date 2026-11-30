@@ -91,6 +91,7 @@ fn print_worker_help() {
 
 USAGE:
   verso-worker --workspace <DIR> --tmp <DIR> [--policy-stdin | --policy-json <JSON>] [--one-shot]
+               [--overlay-lower <DIR> --overlay-upper <DIR> --overlay-work <DIR>]
 
 OPTIONS:
   --workspace <DIR>         Confined sandbox workspace directory (required)
@@ -98,6 +99,9 @@ OPTIONS:
   --policy-stdin            Read serialized SandboxPolicy JSON from line 1 of stdin
   --policy-json <JSON>      Inline serialized SandboxPolicy JSON (defaults to SandboxPolicy::strict)
   --one-shot                Serve exactly one WorkerExecRequest and exit immediately
+  --overlay-lower <DIR>     (Linux) Lower read-only directory for private userns OverlayFS mount
+  --overlay-upper <DIR>     (Linux) Upper writable directory for private userns OverlayFS mount
+  --overlay-work <DIR>      (Linux) Work directory for private userns OverlayFS mount
   -h, --help                Print this help message
   -V, --version             Print version information
 
@@ -159,6 +163,9 @@ fn main() {
     let mut policy_json: Option<String> = None;
     let mut policy_stdin = false;
     let mut one_shot = false;
+    let mut overlay_lower: Option<PathBuf> = None;
+    let mut overlay_upper: Option<PathBuf> = None;
+    let mut overlay_work: Option<PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -183,6 +190,18 @@ fn main() {
                 one_shot = true;
                 i += 1;
             }
+            "--overlay-lower" => {
+                overlay_lower = Some(PathBuf::from(worker_next_arg(&args, i, "--overlay-lower")));
+                i += 2;
+            }
+            "--overlay-upper" => {
+                overlay_upper = Some(PathBuf::from(worker_next_arg(&args, i, "--overlay-upper")));
+                i += 2;
+            }
+            "--overlay-work" => {
+                overlay_work = Some(PathBuf::from(worker_next_arg(&args, i, "--overlay-work")));
+                i += 2;
+            }
             other => {
                 eprintln!(
                     "verso-worker error: unknown option '{other}' (run `verso-worker --help`)"
@@ -191,6 +210,43 @@ fn main() {
             }
         }
     }
+
+    let overlay_spec: Option<verso_sys::OverlayMountSpec> = match (
+        overlay_lower,
+        overlay_upper,
+        overlay_work,
+    ) {
+        (None, None, None) => None,
+        (Some(lower_dir), Some(upper_dir), Some(work_dir)) => {
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (lower_dir, upper_dir, work_dir);
+                eprintln!("verso-worker error: --overlay-* options are only supported on Linux");
+                std::process::exit(2);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let Some(ref ws) = workspace else {
+                    eprintln!(
+                        "verso-worker error: missing required --workspace <DIR> (run `verso-worker --help`)"
+                    );
+                    std::process::exit(2);
+                };
+                Some(verso_sys::OverlayMountSpec {
+                    lower_dir,
+                    upper_dir,
+                    work_dir,
+                    merged_dir: ws.clone(),
+                })
+            }
+        }
+        _ => {
+            eprintln!(
+                "verso-worker error: --overlay-lower, --overlay-upper, and --overlay-work must all be provided together"
+            );
+            std::process::exit(2);
+        }
+    };
 
     if policy_stdin && policy_json.is_some() {
         eprintln!(
@@ -252,7 +308,26 @@ fn main() {
     };
 
     // Fail-closed: permanently enter OS kernel confinement BEFORE accepting any command!
-    if let Err(e) = verso_sys::confine_current_process(&workspace, &tmp, &policy, &[]) {
+    #[cfg(target_os = "linux")]
+    let confine_res = verso_sys::confine_current_process_with_overlay(
+        &workspace,
+        &tmp,
+        &policy,
+        &[],
+        overlay_spec.as_ref(),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let confine_res = {
+        let _ = &overlay_spec;
+        verso_sys::confine_current_process(&workspace, &tmp, &policy, &[])
+    };
+    if let Err(e) = confine_res {
+        if let verso_sys::SysError::OverlayMountFailed(ref io_err) = e {
+            let stdout = io::stdout();
+            let mut out = stdout.lock();
+            let _ = writeln!(out, "VERSO_OVERLAY_MOUNT_FAILED: {io_err}");
+            let _ = out.flush();
+        }
         eprintln!("verso-worker confinement failed: {e}");
         std::process::exit(2);
     }
