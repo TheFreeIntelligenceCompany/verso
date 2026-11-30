@@ -179,6 +179,7 @@ Verso reports **four distinct empirical axes** so parked sandbox state is never 
 ## Documentation Map
 
 ### Top-Level Guides
+- [examples/README.md](examples/README.md) — Runnable zero-dependency LLM agent swarm examples in **Rust** (64 sandboxes), **TypeScript / Bun** (32 sandboxes), **Go** (24 sandboxes), and **Python** (16 `$VERSO_BUS_URL` sandboxes)
 - [SECURITY.md](SECURITY.md) — Threat model, Tier 1 OS kernel controls & optional Tier 2 microVM isolation, zero-exposure TLS 1.3 gateway, `$VERSO_BUS_URL` ACLs, `safe_fs`, 17-test red-team suite, and honest limitations
 - [EVIDENCE.md](EVIDENCE.md) — Raw empirical kernel proofs (500k live sandboxes, CAS disk spill, 300 simultaneous `typo` agents, live-LLM apps & cross-sandbox swarms)
 - [BENCHMARKS.md](BENCHMARKS.md) — Apple M1 Pro (macOS 26.6), Linux 6.8 (`aarch64`), and Linux 6.18 (`x86_64`) benchmark methodology and percentile tables

@@ -1,0 +1,8 @@
+{
+  "name": "verso-typescript-bun-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun run swarm.ts"
+  }
+}
