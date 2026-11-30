@@ -32,7 +32,7 @@ flowchart LR
     end
 
     subgraph VMM ["Isolated Hypervisor Process"]
-        HELPER["macOS: verso-vm-macos (Virtualization.framework)\nLinux: firecracker (/dev/kvm, seccomp-level 2)"]
+        HELPER["macOS: verso-vm-macos (Virtualization.framework)\nLinux: firecracker (/dev/kvm, default seccomp)"]
     end
 
     subgraph Guest ["Hardware-Virtualized Linux Guest (Zero NIC)"]
@@ -56,8 +56,8 @@ flowchart LR
 
 | Host OS | Hypervisor Backend | Implementation | Process / Orphan Safety |
 |---|---|---|---|
-| **macOS (`aarch64` / `x86_64`)** | **Apple `Virtualization.framework`** | `crates/verso-vm/helpers/verso-vm-macos.swift` (~280 lines) + `crates/verso-vm/src/macos_vf.rs` | Separate ad-hoc signed `verso-vm-macos` helper (`com.apple.security.virtualization`), zero NIC, STDIN parent-liveness pipe watcher (if parent `verso` is `SIGKILL`ed, helper immediately stops the VM and exits — zero orphans), short `/tmp/vvm-<pid>-<seq>/` Unix socket dir (`0700`, stays well under macOS `SUN_LEN = 104`), independent host watchdog (`timeout + 15s` grace). |
-| **Linux (`x86_64` / `aarch64`, `/dev/kvm`)** | **Firecracker** | Pure-Rust controller in `crates/verso-vm/src/linux_fc.rs` (zero external HTTP/async crates) | Drives Firecracker's Unix API socket (`PUT /machine-config`, `/boot-source`, `/drives/rootfs`, `/vsock`, `/actions`, zero `/network-interfaces`) with `--seccomp-level 2` and optional `VERSO_FIRECRACKER_JAILER`; listens on `<uds>_5000` (control) and optional `<uds>_5001` (egress); kills process group on drop/timeout. |
+| **macOS (`aarch64` / `x86_64`)** | **Apple `Virtualization.framework`** | `crates/verso-vm/helpers/verso-vm-macos.swift` + `crates/verso-vm/src/macos_vf.rs` | Separate ad-hoc signed `verso-vm-macos` helper (`com.apple.security.virtualization`), zero NIC, dedicated relay threads with graceful `guestDidStop` drain, STDIN parent-liveness pipe watcher (if parent `verso` is `SIGKILL`ed, helper immediately stops the VM and exits — zero orphans), atomic CSPRNG `/tmp/vvm-<16hex>/` Unix socket dir (`0700`, stays well under macOS `SUN_LEN = 104`), independent Condvar host watchdog (`timeout + 15s` grace, joined before PID reap). |
+| **Linux (`x86_64` / `aarch64`, `/dev/kvm`)** | **Firecracker** | Pure-Rust controller in `crates/verso-vm/src/linux_fc.rs` (zero external HTTP/async crates) | Drives Firecracker's Unix API socket (`PUT /machine-config`, `/boot-source`, `/drives/rootfs`, `/vsock`, `/actions`, zero `/network-interfaces`) with Firecracker's default seccomp, `setpgid` + `PR_SET_PDEATHSIG(SIGKILL)`, atomic CSPRNG `/tmp/vfc-<16hex>/` dir (`0700`), and Condvar watchdog; fails closed if `VERSO_FIRECRACKER_JAILER` is set until jailer wrapping is implemented; listens on `<uds>_5000` (control) and optional `<uds>_5001` (egress). |
 
 ---
 
@@ -117,7 +117,7 @@ The reproducible script [`scripts/build-vm-assets.sh`](../scripts/build-vm-asset
 # Hardware-isolated execution with zero-exposure TLS 1.3 secret injection over vsock:5001
 export OPENAI_API_KEY="sk-..."
 ./target/release/verso run --tier microvm \
-  --secret OPENAI_API_KEY@api.openai.com/v1 -- \
+  -s OPENAI_API_KEY@api.openai.com/v1/ -- \
   /bin/sh -c 'curl -sS "$VERSO_HTTPS_GATEWAY/api.openai.com/v1/models" -H "Authorization: Bearer $OPENAI_API_KEY"'
 ```
 

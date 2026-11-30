@@ -9,7 +9,10 @@
 //! - Rejects any symlink, `..`, or absolute path along the path.
 
 use crate::vfs::{VfsError, VfsResult, normalize_vpath};
-use std::fs::{self, File};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
+#[cfg(unix)]
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -21,6 +24,17 @@ use std::os::unix::io::{FromRawFd, OwnedFd, RawFd};
 /// Open a trusted root directory as an `OwnedFd`, REFUSING to follow symlinks (`O_NOFOLLOW`).
 #[cfg(unix)]
 pub fn open_root_dir(root: &Path) -> VfsResult<OwnedFd> {
+    open_root_dir_inner(root, true)
+}
+
+/// Open an already-existing trusted root directory without creating missing directories.
+#[cfg(unix)]
+pub fn open_root_dir_existing(root: &Path) -> VfsResult<OwnedFd> {
+    open_root_dir_inner(root, false)
+}
+
+#[cfg(unix)]
+fn open_root_dir_inner(root: &Path, create_if_missing: bool) -> VfsResult<OwnedFd> {
     use std::os::unix::ffi::OsStrExt;
     match fs::symlink_metadata(root) {
         Ok(meta) => {
@@ -31,7 +45,7 @@ pub fn open_root_dir(root: &Path) -> VfsResult<OwnedFd> {
                 return Err(VfsError::NotADirectory(root.display().to_string()));
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create_if_missing => {
             fs::create_dir_all(root)?;
         }
         Err(e) => return Err(VfsError::Io(e)),
@@ -52,6 +66,29 @@ pub fn open_root_dir(root: &Path) -> VfsResult<OwnedFd> {
         return Err(VfsError::Io(err));
     }
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Clear all entries inside a directory without deleting the directory itself (preserving
+/// its inode for pre-confined Linux Landlock rules) and WITHOUT following symlinks.
+pub fn safe_clear_dir_contents(root: &Path) -> VfsResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let root_fd = open_root_dir_existing(root)?;
+        safe_remove_dir_contents(root_fd.as_raw_fd(), 0)
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = fs::symlink_metadata(root)
+            && meta.file_type().is_symlink()
+        {
+            return Err(VfsError::SymlinkEscape(root.display().to_string()));
+        }
+        for entry in fs::read_dir(root)? {
+            safe_remove_tree_nofollow(&entry?.path())?;
+        }
+        Ok(())
+    }
 }
 
 /// Safely remove a host scratch/tmp directory tree WITHOUT ever following a symlink
@@ -142,8 +179,7 @@ fn open_parent_dir_nofollow(
     let mut cur = unsafe { OwnedFd::from_raw_fd(dup) };
 
     for seg in &parts[..parts.len() - 1] {
-        let cseg =
-            CString::new(*seg).map_err(|_| VfsError::InvalidPath(norm_rel.to_string()))?;
+        let cseg = CString::new(*seg).map_err(|_| VfsError::InvalidPath(norm_rel.to_string()))?;
         let mut next = unsafe {
             libc::openat(
                 std::os::unix::io::AsRawFd::as_raw_fd(&cur),
@@ -237,10 +273,18 @@ fn open_parent_dir_nofollow(
 
 /// Recursively remove all entries inside an already-opened directory fd without
 /// EVER following symlinks (`openat(..., O_NOFOLLOW | O_DIRECTORY)` + `unlinkat`).
+/// Automatically restores owner permissions (`0o700`) on `chmod 000`/`500` subdirs
+/// so a sandboxed process cannot DoS workspace or `$TMPDIR` teardown.
 #[cfg(unix)]
 fn safe_remove_dir_contents(dir_fd: RawFd, depth: u32) -> VfsResult<()> {
-    if depth > 128 {
-        return Err(VfsError::InvalidPath("directory nesting exceeds 128 levels".into()));
+    if depth > 256 {
+        return Err(VfsError::InvalidPath(
+            "directory nesting exceeds 256 levels".into(),
+        ));
+    }
+    // Ensure owner can read/traverse/unlink inside this already-opened dir_fd
+    unsafe {
+        let _ = libc::fchmod(dir_fd, 0o700);
     }
     let dup = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
     if dup < 0 {
@@ -279,18 +323,45 @@ fn safe_remove_dir_contents(dir_fd: RawFd, depth: u32) -> VfsResult<()> {
         if err.raw_os_error() == Some(libc::ENOENT) {
             continue;
         }
-        if matches!(err.raw_os_error(), Some(libc::EISDIR) | Some(libc::EPERM)) {
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::EISDIR) | Some(libc::EPERM) | Some(libc::EACCES)
+        ) {
             let rm_rc = unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), libc::AT_REMOVEDIR) };
             if rm_rc == 0 {
                 continue;
             }
-            let child_fd = unsafe {
+            let mut child_fd = unsafe {
                 libc::openat(
                     dir_fd,
                     cname.as_ptr(),
                     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 )
             };
+            if child_fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES)
+            {
+                // Directory was chmod 000/500 by sandbox: verify it is a real dir (not symlink!)
+                // via fstatat(AT_SYMLINK_NOFOLLOW), then fchmodat(0o700) to allow teardown.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let st_rc = unsafe {
+                    libc::fstatat(dir_fd, cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+                };
+                if st_rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                    unsafe {
+                        let _ = libc::fchmodat(
+                            dir_fd,
+                            cname.as_ptr(),
+                            0o700,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        );
+                        child_fd = libc::openat(
+                            dir_fd,
+                            cname.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        );
+                    }
+                }
+            }
             if child_fd < 0 {
                 return Err(VfsError::Io(std::io::Error::last_os_error()));
             }
@@ -355,7 +426,7 @@ pub fn safe_read_file(root_dir: &Path, rel_path: &str) -> VfsResult<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        let root_fd = open_root_dir(root_dir)?;
+        let root_fd = open_root_dir_existing(root_dir)?;
         let (parent_fd, name) = open_parent_dir_nofollow(root_fd.as_raw_fd(), &norm, false)?;
         let cname = CString::new(name).map_err(|_| VfsError::InvalidPath(norm.clone()))?;
         let fd = unsafe {
@@ -400,6 +471,17 @@ pub fn safe_read_file(root_dir: &Path, rel_path: &str) -> VfsResult<Vec<u8>> {
         if meta.file_type().is_symlink() {
             return Err(VfsError::SymlinkEscape(norm));
         }
+        if !meta.is_file() {
+            return Err(VfsError::InvalidPath(format!(
+                "refusing to read non-regular file: {norm}"
+            )));
+        }
+        if meta.len() > MAX_VFS_FILE_BYTES as u64 {
+            return Err(VfsError::InvalidPath(format!(
+                "file '{norm}' ({} bytes) exceeds maximum VFS file size ({MAX_VFS_FILE_BYTES} bytes)",
+                meta.len()
+            )));
+        }
         Ok(fs::read(&p)?)
     }
 }
@@ -435,28 +517,47 @@ pub fn safe_write_file(root_dir: &Path, rel_path: &str, bytes: &[u8], mode: u32)
             }
         }
 
-        // Atomic temp-file + renameat() inside the pinned parent_fd!
-        // Guarantees we NEVER overwrite a pre-existing hardlinked inode in place.
+        // Atomic temp-file + renameat() inside the pinned parent_fd with unpredictable suffix!
+        // Guarantees we NEVER overwrite a pre-existing hardlinked inode in place and defeats
+        // pre-created `.verso-tmp-*` DoS files.
         use std::sync::atomic::{AtomicU64, Ordering};
         static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-        let tmp_name = format!(
-            ".verso-tmp-{}-{}",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let c_tmp = CString::new(tmp_name).map_err(|_| VfsError::InvalidPath(norm.clone()))?;
-
-        let fd = unsafe {
-            libc::openat(
-                parent_fd.as_raw_fd(),
-                c_tmp.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                (mode & 0o777) as libc::c_uint,
-            )
-        };
-        if fd < 0 {
-            return Err(VfsError::Io(std::io::Error::last_os_error()));
+        let mut opened_fd: Option<(i32, CString)> = None;
+        for attempt in 0..16u64 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut rnd = [0u8; 8];
+            let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut rnd));
+            let salt =
+                u64::from_le_bytes(rnd) ^ (seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ attempt;
+            let tmp_name = format!(".verso-tmp-{}-{salt:016x}", std::process::id());
+            let c_tmp = CString::new(tmp_name).map_err(|_| VfsError::InvalidPath(norm.clone()))?;
+            let fd = unsafe {
+                libc::openat(
+                    parent_fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    (mode & 0o777) as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                opened_fd = Some((fd, c_tmp));
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EEXIST) {
+                return Err(VfsError::Io(err));
+            }
         }
+        let (fd, c_tmp) = opened_fd.ok_or_else(|| {
+            VfsError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to create unique temp file",
+            ))
+        })?;
         let write_res = (|| -> std::io::Result<()> {
             let mut file = unsafe { File::from_raw_fd(fd) };
             file.write_all(bytes)?;
@@ -542,11 +643,25 @@ pub fn safe_mkdir_all(root_dir: &Path, rel_path: &str) -> VfsResult<()> {
                     if u_rc != 0 {
                         return Err(VfsError::Io(std::io::Error::last_os_error()));
                     }
-                    let m_rc = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), cname.as_ptr(), 0o755) };
+                    let m_rc =
+                        unsafe { libc::mkdirat(parent_fd.as_raw_fd(), cname.as_ptr(), 0o755) };
                     if m_rc != 0 {
                         let merr = std::io::Error::last_os_error();
                         if merr.raw_os_error() != Some(libc::EEXIST) {
                             return Err(VfsError::Io(merr));
+                        }
+                        // Re-verify existing entry after EEXIST race is a real directory, not symlink
+                        let mut st2: libc::stat = unsafe { std::mem::zeroed() };
+                        let st2_rc = unsafe {
+                            libc::fstatat(
+                                parent_fd.as_raw_fd(),
+                                cname.as_ptr(),
+                                &mut st2,
+                                libc::AT_SYMLINK_NOFOLLOW,
+                            )
+                        };
+                        if st2_rc != 0 || (st2.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                            return Err(VfsError::SymlinkEscape(norm));
                         }
                     }
                 }
@@ -565,6 +680,75 @@ pub fn safe_mkdir_all(root_dir: &Path, rel_path: &str) -> VfsResult<()> {
     }
 }
 
+/// Safely read a symlink target strictly beneath `root_dir` without following intermediate symlinks.
+pub fn safe_readlink(root_dir: &Path, rel_path: &str) -> VfsResult<String> {
+    let norm = normalize_vpath(rel_path)?;
+    if norm.is_empty() {
+        return Err(VfsError::InvalidPath("cannot readlink root".into()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let root_fd = open_root_dir_existing(root_dir)?;
+        let (parent_fd, name) = open_parent_dir_nofollow(root_fd.as_raw_fd(), &norm, false)?;
+        let cname = CString::new(name).map_err(|_| VfsError::InvalidPath(norm.clone()))?;
+        let mut buf = vec![0u8; 4096];
+        let n = unsafe {
+            libc::readlinkat(
+                parent_fd.as_raw_fd(),
+                cname.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(VfsError::Io(std::io::Error::last_os_error()));
+        }
+        buf.truncate(n as usize);
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+    #[cfg(not(unix))]
+    {
+        let target = fs::read_link(root_dir.join(norm))?;
+        Ok(target.to_string_lossy().into_owned())
+    }
+}
+
+/// Safely create a strictly-relative symlink beneath `root_dir` anchored via `openat(..., O_NOFOLLOW)`
+/// + `symlinkat`, refusing intermediate symlinks or absolute/`..` targets.
+pub fn safe_symlink(root_dir: &Path, rel_path: &str, target: &str) -> VfsResult<()> {
+    let norm = normalize_vpath(rel_path)?;
+    if norm.is_empty() {
+        return Err(VfsError::InvalidPath("cannot symlink root".into()));
+    }
+    if target.is_empty() || target.starts_with('/') || target.split('/').any(|s| s == "..") {
+        return Err(VfsError::SymlinkEscape(target.to_string()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let root_fd = open_root_dir(root_dir)?;
+        let (parent_fd, name) = open_parent_dir_nofollow(root_fd.as_raw_fd(), &norm, true)?;
+        let cname = CString::new(name).map_err(|_| VfsError::InvalidPath(norm.clone()))?;
+        let ctarget = CString::new(target).map_err(|_| VfsError::InvalidPath(target.into()))?;
+        unsafe {
+            let _ = libc::unlinkat(parent_fd.as_raw_fd(), cname.as_ptr(), 0);
+            if libc::symlinkat(ctarget.as_ptr(), parent_fd.as_raw_fd(), cname.as_ptr()) != 0 {
+                return Err(VfsError::Io(std::io::Error::last_os_error()));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root_dir, target);
+        Err(VfsError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlink creation requires unix",
+        )))
+    }
+}
+
 /// Safely unlink a file or recursively remove a directory strictly beneath `root_dir` without following symlinks.
 pub fn safe_remove_entry(root_dir: &Path, rel_path: &str) -> VfsResult<()> {
     let norm = normalize_vpath(rel_path)?;
@@ -574,7 +758,11 @@ pub fn safe_remove_entry(root_dir: &Path, rel_path: &str) -> VfsResult<()> {
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        let root_fd = open_root_dir(root_dir)?;
+        let root_fd = match open_root_dir_existing(root_dir) {
+            Ok(fd) => fd,
+            Err(VfsError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
         let (parent_fd, name) = match open_parent_dir_nofollow(root_fd.as_raw_fd(), &norm, false) {
             Ok(v) => v,
             Err(VfsError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),

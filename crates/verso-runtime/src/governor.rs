@@ -71,9 +71,9 @@ impl HostGovernor {
 
     /// Block smoothly until an execution slot is available, returning an RAII permit.
     pub fn acquire(self: &Arc<Self>) -> GovernorPermit {
-        let mut active = self.state.lock().unwrap();
+        let mut active = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while *active >= self.max_concurrent {
-            active = self.cvar.wait(active).unwrap();
+            active = self.cvar.wait(active).unwrap_or_else(|e| e.into_inner());
         }
         *active += 1;
         let current = *active;
@@ -119,7 +119,7 @@ impl HostGovernor {
     }
 
     pub fn stats(&self, unique_blobs: usize, deduplicated_blob_bytes: usize) -> RuntimeStats {
-        let active_execs = *self.state.lock().unwrap();
+        let active_execs = *self.state.lock().unwrap_or_else(|e| e.into_inner());
         RuntimeStats {
             max_concurrent_execs: self.max_concurrent,
             active_execs,
@@ -143,7 +143,7 @@ pub struct GovernorPermit {
 
 impl Drop for GovernorPermit {
     fn drop(&mut self) {
-        let mut active = self.gov.state.lock().unwrap();
+        let mut active = self.gov.state.lock().unwrap_or_else(|e| e.into_inner());
         *active = active.saturating_sub(1);
         self.gov.cvar.notify_one();
     }

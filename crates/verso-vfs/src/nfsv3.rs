@@ -47,6 +47,7 @@ const NFS3ERR_INVAL: u32 = 22;
 const NFS3ERR_ROFS: u32 = 30;
 const NFS3ERR_NOTEMPTY: u32 = 66;
 const NFS3ERR_STALE: u32 = 70;
+const NFS3ERR_BAD_COOKIE: u32 = 10003;
 const NFS3ERR_NOTSUPP: u32 = 10004;
 
 const NF3REG: u32 = 1;
@@ -103,7 +104,7 @@ impl NfsFh {
         ((self.slot_id as u64) << 32) | (self.local_inode as u64)
     }
 
-    fn to_bytes(&self) -> [u8; 24] {
+    fn to_bytes(self) -> [u8; 24] {
         let mut out = [0u8; 24];
         out[..16].copy_from_slice(&self.secret);
         out[16..20].copy_from_slice(&self.slot_id.to_be_bytes());
@@ -129,6 +130,13 @@ impl NfsFh {
 
 fn random_slot_secret(slot_id: u32) -> [u8; 16] {
     let mut s = [0u8; 16];
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let rc = unsafe { libc::getentropy(s.as_mut_ptr() as *mut libc::c_void, s.len()) };
+        if rc == 0 {
+            return s;
+        }
+    }
     if std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut s))
         .is_err()
@@ -141,6 +149,14 @@ fn random_slot_secret(slot_id: u32) -> [u8; 16] {
         s[4..12].copy_from_slice(&(nanos as u64).to_be_bytes());
     }
     s
+}
+
+fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 struct SlotState {
@@ -276,6 +292,13 @@ struct RouterTable {
 
 impl RouterTable {
     fn multiplexed() -> Arc<Self> {
+        let secret = random_slot_secret(0);
+        let mut export_path = String::with_capacity(33);
+        export_path.push('/');
+        for b in &secret {
+            use std::fmt::Write;
+            let _ = write!(&mut export_path, "{b:02x}");
+        }
         Arc::new(Self {
             next_slot_id: AtomicU32::new(1),
             next_bucket_id: AtomicU32::new(2),
@@ -284,7 +307,7 @@ impl RouterTable {
             by_name: RwLock::new(HashMap::new()),
             by_id: RwLock::new(HashMap::new()),
             single_root: None,
-            single_export_path: None,
+            single_export_path: Some(export_path),
         })
     }
 
@@ -395,7 +418,7 @@ impl RouterTable {
     /// Resolve AND cryptographically verify the 128-bit per-slot capability secret!
     fn resolve_fh(&self, fh: NfsFh) -> Option<(Arc<SlotState>, u32)> {
         if let Some(ref single) = self.single_root {
-            if fh.slot_id == 0 && fh.secret == single.secret {
+            if fh.slot_id == 0 && ct_eq_16(&fh.secret, &single.secret) {
                 return Some((Arc::clone(single), fh.local_inode));
             }
             return None;
@@ -404,7 +427,7 @@ impl RouterTable {
             return None;
         }
         let slot = self.by_id.read().unwrap().get(&fh.slot_id).cloned()?;
-        if slot.secret != fh.secret {
+        if !ct_eq_16(&slot.secret, &fh.secret) {
             return None;
         }
         Some((slot, fh.local_inode))
@@ -441,12 +464,25 @@ impl<'a> XdrReader<'a> {
 
     fn read_opaque(&mut self) -> io::Result<Vec<u8>> {
         let len = self.read_u32()? as usize;
-        let padded = (len + 3) & !3;
-        if self.pos + padded > self.buf.len() {
+        if len > 16 * 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "xdr opaque exceeds 16 MiB",
+            ));
+        }
+        let padded = len
+            .checked_add(3)
+            .map(|v| v & !3)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "xdr opaque overflow"))?;
+        let end = self
+            .pos
+            .checked_add(padded)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "xdr opaque"))?;
+        if end > self.buf.len() {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "xdr opaque"));
         }
         let data = self.buf[self.pos..self.pos + len].to_vec();
-        self.pos += padded;
+        self.pos = end;
         Ok(data)
     }
 
@@ -555,7 +591,11 @@ impl XdrWriter {
         };
         self.write_u32(ftype);
         self.write_u32(meta.mode & 0o7777);
-        self.write_u32(if meta.file_type == FileType::Directory { 2 } else { 1 });
+        self.write_u32(if meta.file_type == FileType::Directory {
+            2
+        } else {
+            1
+        });
         self.write_u32(uid);
         self.write_u32(gid);
         self.write_u64(meta.size);
@@ -616,6 +656,16 @@ fn map_vfs_err(e: &VfsError) -> u32 {
         VfsError::DeferredExecBlocked(_) | VfsError::SymlinkEscape(_) => NFS3ERR_ACCES,
         _ => NFS3ERR_IO,
     }
+}
+
+fn is_valid_nfs_name(name: &str, allow_dots: bool) -> bool {
+    if name.is_empty() || name.len() > 255 || name.contains('/') || name.contains('\0') {
+        return false;
+    }
+    if !allow_dots && (name == "." || name == "..") {
+        return false;
+    }
+    true
 }
 
 fn join_child(dir: &str, name: &str) -> String {
@@ -682,6 +732,7 @@ impl LoopbackNfsServer {
                     }
                     let _ = stream.set_nodelay(true);
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                     let r_c = Arc::clone(&router_bg);
                     let stop_c = Arc::clone(&stop_bg);
                     let conns_c = Arc::clone(&active_conns);
@@ -738,8 +789,17 @@ pub struct MultiplexedNfsMount {
 impl MultiplexedNfsMount {
     pub fn start(mount_point: impl Into<PathBuf>, remove_dir_on_drop: bool) -> VfsResult<Self> {
         let mount_point = mount_point.into();
+        #[cfg(unix)]
+        let _root_check = crate::safe_fs::open_root_dir(&mount_point)?;
+        #[cfg(not(unix))]
         std::fs::create_dir_all(&mount_point)?;
-        let server = LoopbackNfsServer::start_with_router(RouterTable::multiplexed())?;
+        let router = RouterTable::multiplexed();
+        #[cfg(target_os = "macos")]
+        let export_path = router
+            .single_export_path
+            .clone()
+            .unwrap_or_else(|| "/".to_string());
+        let server = LoopbackNfsServer::start_with_router(router)?;
         let port = server.port();
 
         #[cfg(target_os = "macos")]
@@ -748,8 +808,9 @@ impl MultiplexedNfsMount {
             let opts = format!(
                 "locallocks,vers=3,tcp,port={port},mountport={port},soft,intr,rdirplus,actimeo=0,nonegnamecache"
             );
+            let target = format!("127.0.0.1:{export_path}");
             let output = Command::new("/sbin/mount_nfs")
-                .args(["-o", &opts, "127.0.0.1:/"])
+                .args(["-o", &opts, &target])
                 .arg(&mount_point)
                 .output()?;
             if !output.status.success() {
@@ -795,7 +856,12 @@ impl MultiplexedNfsMount {
     ///
     /// Seatbelt compiles ONE bytecode profile per bucket (`s0`..`sN`), while each execution
     /// gets a never-reused `<lease>` directory (zero stale NFS dentry cache, zero repo walk!).
-    pub fn bind_lease(&self, bucket: &str, lease: &str, vfs: Arc<RwLock<VirtualFs>>) -> (PathBuf, PathBuf) {
+    pub fn bind_lease(
+        &self,
+        bucket: &str,
+        lease: &str,
+        vfs: Arc<RwLock<VirtualFs>>,
+    ) -> (PathBuf, PathBuf) {
         self.server.router.bind_lease(bucket, lease, vfs);
         let bucket_path = self.mount_point.join(bucket);
         let lease_path = bucket_path.join(lease);
@@ -813,9 +879,7 @@ impl Drop for MultiplexedNfsMount {
         if self.mounted {
             #[cfg(target_os = "macos")]
             {
-                let status = Command::new("/sbin/umount")
-                    .arg(&self.mount_point)
-                    .status();
+                let status = Command::new("/sbin/umount").arg(&self.mount_point).status();
                 if !matches!(status, Ok(s) if s.success()) {
                     let _ = Command::new("/sbin/umount")
                         .args(["-f"])
@@ -852,11 +916,7 @@ impl NfsMount {
 
         #[cfg(target_os = "macos")]
         {
-            let export_path = server
-                .router
-                .single_export_path
-                .as_deref()
-                .unwrap_or("/");
+            let export_path = server.router.single_export_path.as_deref().unwrap_or("/");
             let remote = format!("127.0.0.1:{export_path}");
             let opts = format!(
                 "locallocks,vers=3,tcp,port={port},mountport={port},soft,intr,rdirplus,actimeo=0,nonegnamecache"
@@ -913,9 +973,7 @@ impl Drop for NfsMount {
         if self.mounted {
             #[cfg(target_os = "macos")]
             {
-                let status = Command::new("/sbin/umount")
-                    .arg(&self.mount_point)
-                    .status();
+                let status = Command::new("/sbin/umount").arg(&self.mount_point).status();
                 if !matches!(status, Ok(s) if s.success()) {
                     let _ = Command::new("/sbin/umount")
                         .args(["-f"])
@@ -932,11 +990,13 @@ impl Drop for NfsMount {
 }
 
 /// Exact partial-buffer reader that NEVER discards partial bytes if a 250ms stop-poll
-/// timeout fires mid-header or mid-payload (eliminates RPC stream desync!).
+/// timeout fires mid-header or mid-payload (eliminates RPC stream desync!), while enforcing
+/// an optional mid-record deadline so slowloris peers cannot stall a connection indefinitely.
 fn read_exact_resumable(
     stream: &mut TcpStream,
     buf: &mut [u8],
     stop: &AtomicBool,
+    deadline: Option<std::time::Instant>,
 ) -> io::Result<bool> {
     let mut filled = 0usize;
     while filled < buf.len() {
@@ -951,6 +1011,14 @@ fn read_exact_resumable(
                 if stop.load(Ordering::Relaxed) {
                     return Ok(false);
                 }
+                if let Some(dl) = deadline
+                    && std::time::Instant::now() >= dl
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "rpc record read deadline exceeded",
+                    ));
+                }
             }
             Err(e) => return Err(e),
         }
@@ -959,15 +1027,34 @@ fn read_exact_resumable(
 }
 
 fn read_rpc_record(stream: &mut TcpStream, stop: &AtomicBool) -> io::Result<Option<Vec<u8>>> {
+    const MAX_RPC_FRAGMENTS: usize = 256;
     let mut message = Vec::new();
+    let mut fragments = 0usize;
+    let mut record_deadline: Option<std::time::Instant> = None;
     loop {
         let mut hdr = [0u8; 4];
-        if !read_exact_resumable(stream, &mut hdr, stop)? {
+        if !read_exact_resumable(stream, &mut hdr, stop, record_deadline)? {
             return Ok(None);
+        }
+        if record_deadline.is_none() {
+            record_deadline = Some(std::time::Instant::now() + Duration::from_secs(10));
+        }
+        fragments += 1;
+        if fragments > MAX_RPC_FRAGMENTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "rpc record exceeds max fragment count",
+            ));
         }
         let raw = u32::from_be_bytes(hdr);
         let is_last = (raw & 0x8000_0000) != 0;
         let len = (raw & 0x7fff_ffff) as usize;
+        if len == 0 && !is_last {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "zero-length non-final rpc fragment",
+            ));
+        }
         if len > 16 * 1024 * 1024 || message.len().saturating_add(len) > 16 * 1024 * 1024 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -980,7 +1067,7 @@ fn read_rpc_record(stream: &mut TcpStream, stop: &AtomicBool) -> io::Result<Opti
         let mut chunk = [0u8; 64 * 1024];
         while remaining > 0 {
             let take = remaining.min(chunk.len());
-            if !read_exact_resumable(stream, &mut chunk[..take], stop)? {
+            if !read_exact_resumable(stream, &mut chunk[..take], stop, record_deadline)? {
                 return Ok(None);
             }
             message.extend_from_slice(&chunk[..take]);
@@ -1072,17 +1159,23 @@ fn ct_eq_str(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn handle_mount(proc_num: u32, r: &mut XdrReader<'_>, w: &mut XdrWriter, router: &Arc<RouterTable>) {
+fn handle_mount(
+    proc_num: u32,
+    r: &mut XdrReader<'_>,
+    w: &mut XdrWriter,
+    router: &Arc<RouterTable>,
+) {
     match proc_num {
         0 => {}
         1 => {
             let dirpath = r.read_string().unwrap_or_default();
-            if let (Some(single), Some(expected)) = (&router.single_root, &router.single_export_path)
+            if let Some(ref expected) = router.single_export_path
+                && !ct_eq_str(&dirpath, expected)
             {
-                if !ct_eq_str(&dirpath, expected) {
-                    w.write_u32(NFS3ERR_ACCES);
-                    return;
-                }
+                w.write_u32(NFS3ERR_ACCES);
+                return;
+            }
+            if let Some(ref single) = router.single_root {
                 w.write_u32(0);
                 w.write_fh(NfsFh::for_slot(single, 1));
                 w.write_u32(2);
@@ -1348,38 +1441,45 @@ fn handle_nfs(
                 return;
             };
             let g = slot.vfs.read().unwrap();
-            let meta = g.metadata(&path).ok();
-            let allowed = match &meta {
-                Some(m) if m.file_type == FileType::File => {
+            let meta = match g.metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    w.write_u32(map_vfs_err(&e));
+                    w.write_post_op_attr(None, uid, gid);
+                    return;
+                }
+            };
+            let allowed = match meta.file_type {
+                FileType::File => {
                     let mut bits = 0u32;
-                    if (m.mode & 0o444) != 0 {
+                    if (meta.mode & 0o444) != 0 {
                         bits |= 0x01; // READ
                     }
-                    if (m.mode & 0o222) != 0 {
+                    if (meta.mode & 0o222) != 0 {
                         bits |= 0x04 | 0x08 | 0x10; // MODIFY | EXTEND | DELETE
                     }
-                    if (m.mode & 0o111) != 0 {
+                    if (meta.mode & 0o111) != 0 {
                         bits |= 0x20; // EXECUTE
                     }
                     bits
                 }
-                Some(m) if m.file_type == FileType::Directory => {
+                FileType::Directory => {
                     let mut bits = 0u32;
-                    if (m.mode & 0o444) != 0 {
+                    if (meta.mode & 0o444) != 0 {
                         bits |= 0x01; // READ
                     }
-                    if (m.mode & 0o111) != 0 {
+                    if (meta.mode & 0o111) != 0 {
                         bits |= 0x02; // LOOKUP
                     }
-                    if (m.mode & 0o222) != 0 {
+                    if (meta.mode & 0o222) != 0 {
                         bits |= 0x04 | 0x08 | 0x10; // MODIFY | EXTEND | DELETE
                     }
                     bits
                 }
-                _ => 0x3f,
+                FileType::Symlink => 0x3f,
             };
             w.write_u32(NFS3_OK);
-            w.write_post_op_attr(meta.as_ref().map(|m| (fh, m)), uid, gid);
+            w.write_post_op_attr(Some((fh, &meta)), uid, gid);
             w.write_u32(req_access & allowed);
         }
         5 => {
@@ -1419,7 +1519,7 @@ fn handle_nfs(
                 return;
             };
             let offset = r.read_u64().unwrap_or(0) as usize;
-            let count = r.read_u32().unwrap_or(0) as usize;
+            let count = (r.read_u32().unwrap_or(0) as usize).min(65536);
             let Some((slot, local)) = router.resolve_fh(fh) else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_post_op_attr(None, uid, gid);
@@ -1521,6 +1621,11 @@ fn handle_nfs(
                 w.write_wcc_data(None, uid, gid);
                 return;
             };
+            if !is_valid_nfs_name(&name, false) {
+                w.write_u32(NFS3ERR_INVAL);
+                w.write_wcc_data(None, uid, gid);
+                return;
+            }
             let child_path = join_child(&dir_path, &name);
             let mut g = slot.vfs.write().unwrap();
             // Reject macOS AppleDouble (`._*`) extended-attribute sidecar creation so
@@ -1540,10 +1645,13 @@ fn handle_nfs(
                 return;
             }
             let file_mode = sattr.mode.unwrap_or(0o644);
-            let res = if g.exists(&child_path) && sattr.size.is_none() {
-                Ok(())
-            } else {
-                g.write_bytes_with_mode(&child_path, b"", file_mode)
+            let res = match g.metadata(&child_path) {
+                Ok(m) if m.file_type == FileType::Directory => {
+                    Err(VfsError::IsADirectory(child_path.clone()))
+                }
+                Ok(_) if sattr.size.is_none() => Ok(()),
+                Ok(_) => g.truncate(&child_path, sattr.size.unwrap_or(0)),
+                Err(_) => g.write_bytes_with_mode(&child_path, b"", file_mode),
             };
             let dmeta = g.metadata(&dir_path).ok();
             match res {
@@ -1589,6 +1697,11 @@ fn handle_nfs(
                 w.write_wcc_data(None, uid, gid);
                 return;
             };
+            if !is_valid_nfs_name(&name, false) {
+                w.write_u32(NFS3ERR_INVAL);
+                w.write_wcc_data(None, uid, gid);
+                return;
+            }
             let child_path = join_child(&dir_path, &name);
             let mut g = slot.vfs.write().unwrap();
             let res = if g.exists(&child_path) {
@@ -1639,6 +1752,11 @@ fn handle_nfs(
                 w.write_wcc_data(None, uid, gid);
                 return;
             };
+            if !is_valid_nfs_name(&name, false) {
+                w.write_u32(NFS3ERR_INVAL);
+                w.write_wcc_data(None, uid, gid);
+                return;
+            }
             let child_path = join_child(&dir_path, &name);
             let mut g = slot.vfs.write().unwrap();
             let res = g.symlink(&child_path, target);
@@ -1680,11 +1798,18 @@ fn handle_nfs(
                 w.write_wcc_data(None, uid, gid);
                 return;
             };
+            if !is_valid_nfs_name(&name, false) {
+                w.write_u32(NFS3ERR_INVAL);
+                w.write_wcc_data(None, uid, gid);
+                return;
+            }
             let child_path = join_child(&dir_path, &name);
             let mut g = slot.vfs.write().unwrap();
             let res = if proc_num == 13 {
                 match g.list_dir(&child_path) {
-                    Ok(entries) if !entries.is_empty() => Err(VfsError::NotEmpty(child_path.clone())),
+                    Ok(entries) if !entries.is_empty() => {
+                        Err(VfsError::NotEmpty(child_path.clone()))
+                    }
                     Ok(_) => g.remove(&child_path),
                     Err(e) => Err(e),
                 }
@@ -1754,6 +1879,12 @@ fn handle_nfs(
                 w.write_wcc_data(None, uid, gid);
                 return;
             };
+            if !is_valid_nfs_name(&from_name, false) || !is_valid_nfs_name(&to_name, false) {
+                w.write_u32(NFS3ERR_INVAL);
+                w.write_wcc_data(None, uid, gid);
+                w.write_wcc_data(None, uid, gid);
+                return;
+            }
             let src = join_child(&from_dir, &from_name);
             let dst = join_child(&to_dir, &to_name);
             let mut g = fslot.vfs.write().unwrap();
@@ -1814,6 +1945,12 @@ fn handle_nfs(
                 w.write_wcc_data(None, uid, gid);
                 return;
             };
+            if !is_valid_nfs_name(&name, false) {
+                w.write_u32(NFS3ERR_INVAL);
+                w.write_post_op_attr(None, uid, gid);
+                w.write_wcc_data(None, uid, gid);
+                return;
+            }
             let dst_path = join_child(&dir_path, &name);
             let mut g = fslot.vfs.write().unwrap();
             let res = if g.exists(&dst_path) {
@@ -1847,11 +1984,11 @@ fn handle_nfs(
                 w.write_u32(NFS3ERR_INVAL);
                 return;
             };
-            let cookie = r.read_u64().unwrap_or(0) as usize;
+            let cookie_u64 = r.read_u64().unwrap_or(0);
             let _cookieverf = r.read_u64().unwrap_or(0);
-            let dircount = r.read_u32().unwrap_or(8192) as usize;
+            let dircount = (r.read_u32().unwrap_or(8192) as usize).min(65536);
             let maxcount = if is_plus {
-                r.read_u32().unwrap_or(32768) as usize
+                (r.read_u32().unwrap_or(32768) as usize).min(65536)
             } else {
                 dircount
             };
@@ -1863,7 +2000,8 @@ fn handle_nfs(
                 w.write_post_op_attr(Some((dir_fh, &rm)), uid, gid);
                 w.write_fixed(&WRITE_VERF);
                 let dots = [".", ".."];
-                for (idx, name) in dots.iter().enumerate().skip(cookie) {
+                let skip_n = usize::try_from(cookie_u64).unwrap_or(dots.len());
+                for (idx, name) in dots.iter().enumerate().skip(skip_n) {
                     w.write_bool(true);
                     w.write_u64(dir_fh.fileid());
                     w.write_string(name);
@@ -1891,21 +2029,33 @@ fn handle_nfs(
             };
             let g = slot.vfs.read().unwrap();
             let dmeta = g.metadata(&dir_path).ok();
+            let after_name = if cookie_u64 >= 3 {
+                match slot
+                    .inodes
+                    .lock()
+                    .unwrap()
+                    .lookup_readdir_cookie(cookie_u64)
+                {
+                    Some(name) => Some(name),
+                    None => {
+                        // Cookie expired or forged: return RFC 1813 NFS3ERR_BAD_COOKIE instead of
+                        // treating a global counter as a positional slice index (which drops files)!
+                        w.write_u32(NFS3ERR_BAD_COOKIE);
+                        w.write_post_op_attr(dmeta.as_ref().map(|m| (dir_fh, m)), uid, gid);
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             match g.list_dir_names(&dir_path) {
                 Ok(names) => {
                     w.write_u32(NFS3_OK);
                     w.write_post_op_attr(dmeta.as_ref().map(|m| (dir_fh, m)), uid, gid);
                     w.write_fixed(&WRITE_VERF);
 
-                    // Stable name-ordered pagination using opaque cookies so deleting
-                    // entries between pages (e.g. `rm -rf` of a multi-page dir) NEVER skips files!
-                    let cookie_u64 = cookie as u64;
-                    let after_name = if cookie_u64 >= 3 {
-                        slot.inodes.lock().unwrap().lookup_readdir_cookie(cookie_u64)
-                    } else {
-                        None
-                    };
                     let mut eof = true;
+                    let limit = maxcount.clamp(512, 65536);
 
                     // Emit `.` and `..` when starting at cookie 0 or 1
                     let dot_entries: &[(&str, u64)] = match cookie_u64 {
@@ -1914,7 +2064,7 @@ fn handle_nfs(
                         _ => &[],
                     };
                     for &(dname, next_c) in dot_entries {
-                        if w.buf.len() + 256 > maxcount.max(1024) {
+                        if w.buf.len() + 256 > limit {
                             eof = false;
                             break;
                         }
@@ -1940,14 +2090,10 @@ fn handle_nfs(
                     if eof {
                         let start_idx = match after_name.as_deref() {
                             Some(last) => names.partition_point(|n| n.as_str() <= last),
-                            None if cookie_u64 >= 3 => {
-                                // Cookie evicted or unknown; fallback to bounded positional offset
-                                (cookie_u64 as usize).saturating_sub(2).min(names.len())
-                            }
                             None => 0,
                         };
                         for n in &names[start_idx..] {
-                            if w.buf.len() + 256 > maxcount.max(1024) {
+                            if w.buf.len() + 256 > limit {
                                 eof = false;
                                 break;
                             }
@@ -1990,6 +2136,12 @@ fn handle_nfs(
                 w.write_u32(NFS3ERR_INVAL);
                 return;
             };
+            let is_mux_root = router.single_root.is_none() && fh.slot_id == 0;
+            if !is_mux_root && router.resolve_fh(fh).is_none() {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_post_op_attr(None, uid, gid);
+                return;
+            }
             let rm = root_dir_meta();
             w.write_u32(NFS3_OK);
             w.write_post_op_attr(Some((fh, &rm)), uid, gid);
@@ -2008,6 +2160,12 @@ fn handle_nfs(
                 w.write_u32(NFS3ERR_INVAL);
                 return;
             };
+            let is_mux_root = router.single_root.is_none() && fh.slot_id == 0;
+            if !is_mux_root && router.resolve_fh(fh).is_none() {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_post_op_attr(None, uid, gid);
+                return;
+            }
             let rm = root_dir_meta();
             w.write_u32(NFS3_OK);
             w.write_post_op_attr(Some((fh, &rm)), uid, gid);
@@ -2029,6 +2187,12 @@ fn handle_nfs(
                 w.write_u32(NFS3ERR_INVAL);
                 return;
             };
+            let is_mux_root = router.single_root.is_none() && fh.slot_id == 0;
+            if !is_mux_root && router.resolve_fh(fh).is_none() {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_post_op_attr(None, uid, gid);
+                return;
+            }
             let rm = root_dir_meta();
             w.write_u32(NFS3_OK);
             w.write_post_op_attr(Some((fh, &rm)), uid, gid);
@@ -2047,14 +2211,125 @@ fn handle_nfs(
             };
             let _offset = r.read_u64().unwrap_or(0);
             let _count = r.read_u32().unwrap_or(0);
-            let meta = router.resolve_fh(fh).and_then(|(slot, local)| {
-                let path = slot.inodes.lock().unwrap().path_of(local)?;
-                slot.vfs.read().unwrap().metadata(&path).ok()
-            });
+            let Some((slot, local)) = router.resolve_fh(fh) else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_wcc_data(None, uid, gid);
+                return;
+            };
+            let meta = slot
+                .inodes
+                .lock()
+                .unwrap()
+                .path_of(local)
+                .and_then(|path| slot.vfs.read().unwrap().metadata(&path).ok());
             w.write_u32(NFS3_OK);
             w.write_wcc_data(meta.as_ref().map(|m| (fh, m)), uid, gid);
             w.write_fixed(&WRITE_VERF);
         }
         _ => w.write_u32(NFS3ERR_NOTSUPP),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nfs_name_validation_and_constant_time_token_eq() {
+        for bad in ["", ".", "..", "a/b", "/a", "a/", "a\0b"] {
+            assert!(
+                !is_valid_nfs_name(bad, false),
+                "must reject mutating name {bad:?}"
+            );
+        }
+        assert!(is_valid_nfs_name(".", true));
+        assert!(is_valid_nfs_name("..", true));
+        assert!(is_valid_nfs_name("normal.txt", false));
+
+        let a = [0x42u8; 16];
+        let mut b = a;
+        assert!(ct_eq_16(&a, &b));
+        b[15] ^= 1;
+        assert!(!ct_eq_16(&a, &b));
+    }
+
+    #[test]
+    fn rpc_record_reader_rejects_zero_length_non_final_fragments_and_overflow() {
+        let stop = AtomicBool::new(false);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 1. Zero-length non-final fragment (header 0x0000_0000) -> InvalidData
+        let t1 = thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.write_all(&[0u8; 4]).unwrap();
+        });
+        let (mut srv1, _) = listener.accept().unwrap();
+        let err = read_rpc_record(&mut srv1, &stop).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        t1.join().unwrap();
+
+        // 2. Oversized fragment > 16 MiB -> InvalidData
+        let t2 = thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            let huge = (0x8000_0000u32 | (16 * 1024 * 1024 + 1)).to_be_bytes();
+            client.write_all(&huge).unwrap();
+        });
+        let (mut srv2, _) = listener.accept().unwrap();
+        let err2 = read_rpc_record(&mut srv2, &stop).unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+        t2.join().unwrap();
+    }
+
+    #[test]
+    fn nfs_dispatch_rejects_stale_cookie_and_slash_create_name() {
+        use crate::BlobStore;
+        let store = Arc::new(BlobStore::new());
+        let mut vfs = VirtualFs::empty(store);
+        vfs.write_bytes("hello.txt", b"hello world").unwrap();
+        let router = RouterTable::single(Arc::new(RwLock::new(vfs)));
+        let slot = router.single_root.as_ref().unwrap();
+        let root_fh = NfsFh::for_slot(slot, 1);
+
+        // READDIR with nonexistent non-zero cookie -> NFS3ERR_BAD_COOKIE (10003)
+        let mut args = XdrWriter::new();
+        args.write_fh(root_fh);
+        args.write_u64(999_999); // unknown cookie
+        args.write_fixed(&[0u8; 8]);
+        args.write_u32(4096);
+        let mut out = XdrWriter::new();
+        handle_nfs(
+            16,
+            &mut XdrReader::new(&args.buf),
+            &mut out,
+            &router,
+            501,
+            20,
+        );
+        let mut reply = XdrReader::new(&out.buf);
+        assert_eq!(reply.read_u32().unwrap(), NFS3ERR_BAD_COOKIE);
+
+        // CREATE with slash-injected name -> NFS3ERR_INVAL
+        let mut cargs = XdrWriter::new();
+        cargs.write_fh(root_fh);
+        cargs.write_string("../escape");
+        cargs.write_u32(0);
+        cargs.write_u32(0); // sattr3 all false
+        cargs.write_u32(0);
+        cargs.write_u32(0);
+        cargs.write_u32(0);
+        cargs.write_u32(0);
+        cargs.write_u32(0);
+        let mut cout = XdrWriter::new();
+        handle_nfs(
+            8,
+            &mut XdrReader::new(&cargs.buf),
+            &mut cout,
+            &router,
+            501,
+            20,
+        );
+        let mut creply = XdrReader::new(&cout.buf);
+        assert_eq!(creply.read_u32().unwrap(), NFS3ERR_INVAL);
     }
 }

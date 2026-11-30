@@ -1,8 +1,10 @@
-//! Fail-Closed Windows Native Kernel Sandbox Backend:
-//! - Race-free Win32 Job Object confinement (`CreateJobObjectW`,
+//! Experimental Windows Job Object Backend (Resource & Process-Tree Limits Only):
+//! - Win32 Job Object limits (`CreateJobObjectW`,
 //!   `JOB_OBJECT_LIMIT_KILL_ON_CLOSE | DIE_ON_UNHANDLED_EXCEPTION | ACTIVE_PROCESS | JOB_MEMORY`,
-//!   `AssignProcessToJobObject`, `TerminateJobObject` on drop) — **FAILS CLOSED**!
-//! - Background scheduling priority (`BELOW_NORMAL_PRIORITY_CLASS`) + clean-room env.
+//!   `AssignProcessToJobObject`, `TerminateJobObject` on drop).
+//! - Background scheduling priority (`BELOW_NORMAL_PRIORITY_CLASS`).
+//! - **Security caveat:** Does NOT yet enforce AppContainer filesystem/network/UI ACLs or
+//!   `CREATE_SUSPENDED` assignment. Do not rely on Windows alone as a hostile security boundary.
 
 use crate::process::wait_with_limits;
 use crate::{ExecOutput, ExecSpec, IsolationBackend, SysError, SysResult};
@@ -92,10 +94,12 @@ impl OwnedJob {
         let mut flags = JOB_OBJECT_LIMIT_KILL_ON_CLOSE
             | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
             | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-        info.basic_limit_information.active_process_limit = policy.limits.max_pids.min(u32::MAX as u64) as u32;
+        info.basic_limit_information.active_process_limit =
+            policy.limits.max_pids.min(u32::MAX as u64) as u32;
         if policy.limits.max_memory_mib > 0 {
             flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
-            info.job_memory_limit = (policy.limits.max_memory_mib as usize).saturating_mul(1024 * 1024);
+            let bytes = policy.limits.max_memory_mib.saturating_mul(1024 * 1024);
+            info.job_memory_limit = usize::try_from(bytes).unwrap_or(usize::MAX);
         }
         info.basic_limit_information.limit_flags = flags;
 
@@ -223,11 +227,12 @@ impl IsolationBackend for WindowsJobBackend {
             spec.policy.limits.strip_ansi_output,
             started,
         );
+        // Drop `job` BEFORE joining `stdin_writer` so TerminateJobObject closes any
+        // grandchild holding stdin open and prevents permanent join deadlock!
+        drop(job);
         if let Some(t) = stdin_writer {
             let _ = t.join();
         }
-        // `job` drops here -> TerminateJobObject guarantees zero orphan grandchildren!
-        drop(job);
         res
     }
 }

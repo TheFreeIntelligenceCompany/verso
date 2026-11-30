@@ -50,7 +50,7 @@ impl BlobHash {
 #[derive(Debug)]
 struct CachedBlob {
     data: Arc<[u8]>,
-    last_touch: u64,
+    last_touch: AtomicU64,
 }
 
 /// Thread-safe, 16-way sharded, bounded-RAM content-addressed blob store.
@@ -62,6 +62,7 @@ pub struct BlobStore {
     ram_bytes: AtomicUsize,
     disk_blobs: AtomicUsize,
     clock: AtomicU64,
+    evict_cursor: AtomicUsize,
     gc_lock: Mutex<()>,
 }
 
@@ -112,6 +113,7 @@ impl BlobStore {
             ram_bytes: AtomicUsize::new(0),
             disk_blobs: AtomicUsize::new(existing_disk_blobs),
             clock: AtomicU64::new(1),
+            evict_cursor: AtomicUsize::new(0),
             gc_lock: Mutex::new(()),
         }
     }
@@ -150,8 +152,10 @@ impl BlobStore {
         let shard = self.shard(&hash);
 
         if let Ok(guard) = shard.read()
-            && guard.contains_key(&hash)
+            && let Some(entry) = guard.get(&hash)
         {
+            let tick = self.clock.fetch_add(1, Ordering::Relaxed);
+            entry.last_touch.store(tick, Ordering::Relaxed);
             return (hash, len);
         }
 
@@ -170,7 +174,7 @@ impl BlobStore {
                 hash,
                 CachedBlob {
                     data: arc,
-                    last_touch: tick,
+                    last_touch: AtomicU64::new(tick),
                 },
             );
             self.ram_bytes.fetch_add(len, Ordering::Relaxed);
@@ -183,6 +187,8 @@ impl BlobStore {
         if let Ok(guard) = self.shard(hash).read()
             && let Some(entry) = guard.get(hash)
         {
+            let tick = self.clock.fetch_add(1, Ordering::Relaxed);
+            entry.last_touch.store(tick, Ordering::Relaxed);
             return Some(Arc::clone(&entry.data));
         }
         // Fallback: reload from disk spill if evicted from RAM cache, verifying SHA-256 integrity!
@@ -207,7 +213,7 @@ impl BlobStore {
                     *hash,
                     CachedBlob {
                         data: Arc::clone(&arc),
-                        last_touch: tick,
+                        last_touch: AtomicU64::new(tick),
                     },
                 );
                 self.ram_bytes.fetch_add(len, Ordering::Relaxed);
@@ -225,11 +231,13 @@ impl BlobStore {
         let _gc_guard = self.gc_lock.lock().unwrap_or_else(|e| e.into_inner());
         let target_free = needed.max(self.max_ram_bytes / 8);
         let mut freed = 0usize;
+        let start_shard = self.evict_cursor.fetch_add(1, Ordering::Relaxed) % self.shards.len();
 
-        for shard in &self.shards {
+        for step in 0..self.shards.len() {
             if freed >= target_free {
                 break;
             }
+            let shard = &self.shards[(start_shard + step) % self.shards.len()];
             // Select coldest candidates under read lock, then spill to disk WITHOUT holding shard lock!
             let candidates: Vec<(BlobHash, u64, Arc<[u8]>)> = {
                 let Ok(guard) = shard.read() else {
@@ -240,7 +248,7 @@ impl BlobStore {
                 }
                 let mut order: Vec<(BlobHash, u64, usize)> = guard
                     .iter()
-                    .map(|(h, b)| (*h, b.last_touch, b.data.len()))
+                    .map(|(h, b)| (*h, b.last_touch.load(Ordering::Relaxed), b.data.len()))
                     .collect();
                 order.sort_by_key(|x| x.1);
                 let mut picked = Vec::new();
@@ -264,10 +272,8 @@ impl BlobStore {
                 };
                 // Atomic spill-before-evict: ALWAYS verify or atomically republish before evicting RAM!
                 let existed = p.exists();
-                let verified_existing = existed
-                    && fs::read(&p)
-                        .map(|b| BlobHash::of(&b) == h)
-                        .unwrap_or(false);
+                let verified_existing =
+                    existed && fs::read(&p).map(|b| BlobHash::of(&b) == h).unwrap_or(false);
                 let published = if verified_existing {
                     true
                 } else {
@@ -300,9 +306,14 @@ impl BlobStore {
                 && let Ok(mut guard) = shard.write()
             {
                 for (h, orig_touch, p) in published_hashes {
-                    // Only evict if the RAM entry has the exact same touch tick AND disk file exists!
-                    let same_gen = guard.get(&h).is_some_and(|b| b.last_touch == orig_touch);
-                    if same_gen && p.exists() && let Some(evicted) = guard.remove(&h) {
+                    // Only evict if the RAM entry was NOT re-touched AND disk file exists!
+                    let same_gen = guard
+                        .get(&h)
+                        .is_some_and(|b| b.last_touch.load(Ordering::Relaxed) == orig_touch);
+                    if same_gen
+                        && p.exists()
+                        && let Some(evicted) = guard.remove(&h)
+                    {
                         let sz = evicted.data.len();
                         self.ram_bytes.fetch_sub(sz, Ordering::Relaxed);
                         freed += sz;

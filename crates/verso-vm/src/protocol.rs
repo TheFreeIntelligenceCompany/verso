@@ -35,6 +35,12 @@ pub const MAX_SYNC_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SYNC_ENTRIES: usize = 8_192;
 /// Maximum relative path nesting depth.
 pub const MAX_PATH_DEPTH: usize = 64;
+/// Maximum UTF-8 byte length of a single relative workspace path.
+pub const MAX_PATH_BYTES: usize = 4_096;
+/// Maximum UTF-8 byte length of a single path segment.
+pub const MAX_SEGMENT_BYTES: usize = 255;
+/// Maximum payload size for control/metadata/error frames (`TAG_READY`, `TAG_ERROR`).
+pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 
 pub const TAG_READY: u8 = 0x01;
 pub const TAG_SYNC_DIR: u8 = 0x02;
@@ -151,9 +157,10 @@ struct GuestExecRespMeta {
 }
 
 /// Validate a relative workspace path strictly (rejecting absolute paths, `..`, `.`,
-/// NUL bytes, backslashes, empty segments, and excessive depth).
+/// NUL bytes, backslashes, empty segments, oversized segments/paths, and excessive depth).
 pub fn validate_rel_path(raw: &str) -> ProtoResult<String> {
     if raw.is_empty()
+        || raw.len() > MAX_PATH_BYTES
         || raw.starts_with('/')
         || raw.ends_with('/')
         || raw.contains('\0')
@@ -163,7 +170,7 @@ pub fn validate_rel_path(raw: &str) -> ProtoResult<String> {
     }
     let mut depth = 0usize;
     for seg in raw.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.len() > MAX_SEGMENT_BYTES {
             return Err(ProtoError::InvalidPath(raw.to_string()));
         }
         depth += 1;
@@ -189,14 +196,22 @@ pub fn write_frame<W: Write>(w: &mut W, tag: u8, payload: &[u8]) -> ProtoResult<
     Ok(())
 }
 
-/// Read a single `[u8 tag | u32 BE len | payload]` frame with incremental chunked reads
-/// so a malicious peer claiming 64 MiB cannot force immediate 64 MiB RAM allocation!
-pub fn read_frame<R: Read>(r: &mut R) -> ProtoResult<(u8, Vec<u8>)> {
+/// Read a single `[u8 tag | u32 BE len | payload]` frame with a per-call maximum payload
+/// ceiling checked BEFORE reading or allocating any payload bytes.
+pub fn read_frame_bounded<R: Read>(r: &mut R, max_len: usize) -> ProtoResult<(u8, Vec<u8>)> {
+    read_frame_with_tag_cap(r, |_| max_len)
+}
+
+fn read_frame_with_tag_cap<R: Read>(
+    r: &mut R,
+    cap_for_tag: impl FnOnce(u8) -> usize,
+) -> ProtoResult<(u8, Vec<u8>)> {
     let mut hdr = [0u8; 5];
     r.read_exact(&mut hdr)?;
     let tag = hdr[0];
     let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
-    if len > MAX_FRAME_BYTES {
+    let effective_max = cap_for_tag(tag).min(MAX_FRAME_BYTES);
+    if len > effective_max {
         return Err(ProtoError::FrameTooLarge(len));
     }
     let mut out = Vec::with_capacity(len.min(64 * 1024));
@@ -211,6 +226,12 @@ pub fn read_frame<R: Read>(r: &mut R) -> ProtoResult<(u8, Vec<u8>)> {
     Ok((tag, out))
 }
 
+/// Read a single `[u8 tag | u32 BE len | payload]` frame with incremental chunked reads
+/// so a malicious peer claiming 64 MiB cannot force immediate 64 MiB RAM allocation!
+pub fn read_frame<R: Read>(r: &mut R) -> ProtoResult<(u8, Vec<u8>)> {
+    read_frame_bounded(r, MAX_FRAME_BYTES)
+}
+
 pub fn write_ready<W: Write>(w: &mut W, ready: &GuestReady) -> ProtoResult<()> {
     let json = serde_json::to_vec(ready)?;
     write_frame(w, TAG_READY, &json)?;
@@ -219,7 +240,7 @@ pub fn write_ready<W: Write>(w: &mut W, ready: &GuestReady) -> ProtoResult<()> {
 }
 
 pub fn read_ready<R: Read>(r: &mut R) -> ProtoResult<GuestReady> {
-    let (tag, payload) = read_frame(r)?;
+    let (tag, payload) = read_frame_bounded(r, MAX_CONTROL_FRAME_BYTES)?;
     match tag {
         TAG_READY => Ok(serde_json::from_slice(&payload)?),
         TAG_ERROR => Err(ProtoError::Guest(
@@ -235,6 +256,17 @@ pub fn write_error<W: Write>(w: &mut W, msg: &str) -> ProtoResult<()> {
     Ok(())
 }
 
+fn sync_tag_cap(tag: u8) -> usize {
+    match tag {
+        TAG_SYNC_END => 0,
+        TAG_SYNC_DELETE => MAX_PATH_BYTES,
+        TAG_SYNC_DIR => 6 + MAX_PATH_BYTES,
+        TAG_SYNC_FILE => MAX_FRAME_BYTES,
+        TAG_ERROR => MAX_CONTROL_FRAME_BYTES,
+        _ => MAX_CONTROL_FRAME_BYTES,
+    }
+}
+
 /// Stream a `WorkspaceBundle` (`SyncIn`) over the control channel.
 pub fn write_workspace_bundle<W: Write>(w: &mut W, bundle: &WorkspaceBundle) -> ProtoResult<()> {
     if bundle.entry_count() > MAX_SYNC_ENTRIES {
@@ -247,6 +279,12 @@ pub fn write_workspace_bundle<W: Write>(w: &mut W, bundle: &WorkspaceBundle) -> 
     let mut total_bytes = 0usize;
     for d in &bundle.dirs {
         let path = validate_rel_path(&d.path)?;
+        total_bytes = total_bytes.saturating_add(path.len());
+        if total_bytes > MAX_SYNC_TOTAL_BYTES {
+            return Err(ProtoError::SyncLimitExceeded(format!(
+                "aggregate workspace size exceeds {MAX_SYNC_TOTAL_BYTES} bytes"
+            )));
+        }
         let mut buf = Vec::with_capacity(6 + path.len());
         let plen: u16 = path
             .len()
@@ -267,7 +305,9 @@ pub fn write_workspace_bundle<W: Write>(w: &mut W, bundle: &WorkspaceBundle) -> 
                 MAX_VM_FILE_BYTES
             )));
         }
-        total_bytes = total_bytes.saturating_add(f.bytes.len());
+        total_bytes = total_bytes
+            .saturating_add(path.len())
+            .saturating_add(f.bytes.len());
         if total_bytes > MAX_SYNC_TOTAL_BYTES {
             return Err(ProtoError::SyncLimitExceeded(format!(
                 "aggregate workspace size exceeds {MAX_SYNC_TOTAL_BYTES} bytes"
@@ -294,7 +334,7 @@ pub fn read_workspace_bundle<R: Read>(r: &mut R) -> ProtoResult<WorkspaceBundle>
     let mut bundle = WorkspaceBundle::default();
     let mut total_bytes = 0usize;
     loop {
-        let (tag, payload) = read_frame(r)?;
+        let (tag, payload) = read_frame_with_tag_cap(r, sync_tag_cap)?;
         match tag {
             TAG_SYNC_END => break,
             TAG_SYNC_DIR => {
@@ -305,11 +345,19 @@ pub fn read_workspace_bundle<R: Read>(r: &mut R) -> ProtoResult<WorkspaceBundle>
                 if !rest.is_empty() {
                     return Err(ProtoError::Malformed("trailing bytes in SYNC_DIR".into()));
                 }
+                total_bytes = total_bytes.saturating_add(path.len());
+                if total_bytes > MAX_SYNC_TOTAL_BYTES {
+                    return Err(ProtoError::SyncLimitExceeded(
+                        "aggregate workspace bytes exceeded".into(),
+                    ));
+                }
                 bundle.dirs.push(SyncDirEntry { path, mode });
             }
             TAG_SYNC_FILE => {
                 if bundle.entry_count() >= MAX_SYNC_ENTRIES {
-                    return Err(ProtoError::SyncLimitExceeded("too many file entries".into()));
+                    return Err(ProtoError::SyncLimitExceeded(
+                        "too many file entries".into(),
+                    ));
                 }
                 let (path, mode, bytes) = decode_path_and_mode(&payload)?;
                 if bytes.len() > MAX_VM_FILE_BYTES {
@@ -318,7 +366,9 @@ pub fn read_workspace_bundle<R: Read>(r: &mut R) -> ProtoResult<WorkspaceBundle>
                         path
                     )));
                 }
-                total_bytes = total_bytes.saturating_add(bytes.len());
+                total_bytes = total_bytes
+                    .saturating_add(path.len())
+                    .saturating_add(bytes.len());
                 if total_bytes > MAX_SYNC_TOTAL_BYTES {
                     return Err(ProtoError::SyncLimitExceeded(
                         "aggregate workspace bytes exceeded".into(),
@@ -349,12 +399,25 @@ pub fn write_workspace_delta<W: Write>(w: &mut W, delta: &WorkspaceDelta) -> Pro
             "delta entry count {total_entries} exceeds {MAX_SYNC_ENTRIES}"
         )));
     }
+    let mut total_bytes = 0usize;
     for del in &delta.deleted {
         let path = validate_rel_path(del)?;
+        total_bytes = total_bytes.saturating_add(path.len());
+        if total_bytes > MAX_SYNC_TOTAL_BYTES {
+            return Err(ProtoError::SyncLimitExceeded(
+                "aggregate delta bytes exceeded".into(),
+            ));
+        }
         write_frame(w, TAG_SYNC_DELETE, path.as_bytes())?;
     }
     for d in &delta.dirs {
         let path = validate_rel_path(&d.path)?;
+        total_bytes = total_bytes.saturating_add(path.len());
+        if total_bytes > MAX_SYNC_TOTAL_BYTES {
+            return Err(ProtoError::SyncLimitExceeded(
+                "aggregate delta bytes exceeded".into(),
+            ));
+        }
         let plen: u16 = path
             .len()
             .try_into()
@@ -365,7 +428,6 @@ pub fn write_workspace_delta<W: Write>(w: &mut W, delta: &WorkspaceDelta) -> Pro
         buf.extend_from_slice(&(d.mode & 0o777).to_be_bytes());
         write_frame(w, TAG_SYNC_DIR, &buf)?;
     }
-    let mut total_bytes = 0usize;
     for f in &delta.files {
         let path = validate_rel_path(&f.path)?;
         if f.bytes.len() > MAX_VM_FILE_BYTES {
@@ -374,7 +436,9 @@ pub fn write_workspace_delta<W: Write>(w: &mut W, delta: &WorkspaceDelta) -> Pro
                 path
             )));
         }
-        total_bytes = total_bytes.saturating_add(f.bytes.len());
+        total_bytes = total_bytes
+            .saturating_add(path.len())
+            .saturating_add(f.bytes.len());
         if total_bytes > MAX_SYNC_TOTAL_BYTES {
             return Err(ProtoError::SyncLimitExceeded(
                 "aggregate delta bytes exceeded".into(),
@@ -402,33 +466,52 @@ pub fn read_workspace_delta<R: Read>(r: &mut R) -> ProtoResult<WorkspaceDelta> {
     let mut total_entries = 0usize;
     let mut total_bytes = 0usize;
     loop {
-        let (tag, payload) = read_frame(r)?;
+        let (tag, payload) = read_frame_with_tag_cap(r, sync_tag_cap)?;
         match tag {
             TAG_SYNC_END => break,
             TAG_SYNC_DELETE => {
                 total_entries += 1;
                 if total_entries > MAX_SYNC_ENTRIES {
-                    return Err(ProtoError::SyncLimitExceeded("too many delta entries".into()));
+                    return Err(ProtoError::SyncLimitExceeded(
+                        "too many delta entries".into(),
+                    ));
                 }
                 let raw = std::str::from_utf8(&payload)
                     .map_err(|_| ProtoError::Malformed("non-utf8 delete path".into()))?;
-                delta.deleted.push(validate_rel_path(raw)?);
+                let path = validate_rel_path(raw)?;
+                total_bytes = total_bytes.saturating_add(path.len());
+                if total_bytes > MAX_SYNC_TOTAL_BYTES {
+                    return Err(ProtoError::SyncLimitExceeded(
+                        "aggregate delta bytes exceeded".into(),
+                    ));
+                }
+                delta.deleted.push(path);
             }
             TAG_SYNC_DIR => {
                 total_entries += 1;
                 if total_entries > MAX_SYNC_ENTRIES {
-                    return Err(ProtoError::SyncLimitExceeded("too many delta entries".into()));
+                    return Err(ProtoError::SyncLimitExceeded(
+                        "too many delta entries".into(),
+                    ));
                 }
                 let (path, mode, rest) = decode_path_and_mode(&payload)?;
                 if !rest.is_empty() {
                     return Err(ProtoError::Malformed("trailing bytes in SYNC_DIR".into()));
+                }
+                total_bytes = total_bytes.saturating_add(path.len());
+                if total_bytes > MAX_SYNC_TOTAL_BYTES {
+                    return Err(ProtoError::SyncLimitExceeded(
+                        "aggregate delta bytes exceeded".into(),
+                    ));
                 }
                 delta.dirs.push(SyncDirEntry { path, mode });
             }
             TAG_SYNC_FILE => {
                 total_entries += 1;
                 if total_entries > MAX_SYNC_ENTRIES {
-                    return Err(ProtoError::SyncLimitExceeded("too many delta entries".into()));
+                    return Err(ProtoError::SyncLimitExceeded(
+                        "too many delta entries".into(),
+                    ));
                 }
                 let (path, mode, bytes) = decode_path_and_mode(&payload)?;
                 if bytes.len() > MAX_VM_FILE_BYTES {
@@ -437,7 +520,9 @@ pub fn read_workspace_delta<R: Read>(r: &mut R) -> ProtoResult<WorkspaceDelta> {
                         path
                     )));
                 }
-                total_bytes = total_bytes.saturating_add(bytes.len());
+                total_bytes = total_bytes
+                    .saturating_add(path.len())
+                    .saturating_add(bytes.len());
                 if total_bytes > MAX_SYNC_TOTAL_BYTES {
                     return Err(ProtoError::SyncLimitExceeded(
                         "aggregate delta bytes exceeded".into(),
@@ -490,12 +575,15 @@ pub fn read_exec_request<R: Read>(r: &mut R) -> ProtoResult<GuestExecRequest> {
     }
     let meta_len = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
     let has_stdin = payload[4] != 0;
-    if 5 + meta_len > payload.len() {
+    let meta_end = 5usize
+        .checked_add(meta_len)
+        .ok_or_else(|| ProtoError::Malformed("EXEC_REQ meta overflow".into()))?;
+    if meta_end > payload.len() {
         return Err(ProtoError::Malformed("truncated EXEC_REQ meta".into()));
     }
-    let meta: GuestExecMeta = serde_json::from_slice(&payload[5..5 + meta_len])?;
+    let meta: GuestExecMeta = serde_json::from_slice(&payload[5..meta_end])?;
     let stdin = if has_stdin {
-        Some(payload[5 + meta_len..].to_vec())
+        Some(payload[meta_end..].to_vec())
     } else {
         None
     };
@@ -515,7 +603,8 @@ pub fn write_exec_response<W: Write>(
         error,
     };
     let meta_json = serde_json::to_vec(&meta)?;
-    let mut payload = Vec::with_capacity(12 + meta_json.len() + out.stdout.len() + out.stderr.len());
+    let mut payload =
+        Vec::with_capacity(12 + meta_json.len() + out.stdout.len() + out.stderr.len());
     payload.extend_from_slice(&(meta_json.len() as u32).to_be_bytes());
     payload.extend_from_slice(&(out.stdout.len() as u32).to_be_bytes());
     payload.extend_from_slice(&(out.stderr.len() as u32).to_be_bytes());
@@ -527,8 +616,20 @@ pub fn write_exec_response<W: Write>(
     Ok(())
 }
 
-pub fn read_exec_response<R: Read>(r: &mut R) -> ProtoResult<ExecOutput> {
-    let (tag, payload) = read_frame(r)?;
+/// Receive an `EXEC_RESP` frame enforcing a tight pre-read ceiling derived from the
+/// sandbox's `max_output_bytes` policy limit.
+pub fn read_exec_response_bounded<R: Read>(
+    r: &mut R,
+    max_output_bytes: usize,
+) -> ProtoResult<ExecOutput> {
+    let max_frame = max_output_bytes
+        .saturating_mul(2)
+        .saturating_add(MAX_CONTROL_FRAME_BYTES)
+        .min(MAX_FRAME_BYTES);
+    let (tag, payload) = read_frame_with_tag_cap(r, |t| match t {
+        TAG_EXEC_RESP => max_frame,
+        _ => MAX_CONTROL_FRAME_BYTES,
+    })?;
     if tag == TAG_ERROR {
         return Err(ProtoError::Guest(
             String::from_utf8_lossy(&payload).into_owned(),
@@ -543,19 +644,27 @@ pub fn read_exec_response<R: Read>(r: &mut R) -> ProtoResult<ExecOutput> {
     let meta_len = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
     let stdout_len = u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
     let stderr_len = u32::from_be_bytes(payload[8..12].try_into().unwrap()) as usize;
-    let needed = 12usize
-        .saturating_add(meta_len)
-        .saturating_add(stdout_len)
-        .saturating_add(stderr_len);
+    if stdout_len > max_output_bytes.saturating_add(256)
+        || stderr_len > max_output_bytes.saturating_add(256)
+    {
+        return Err(ProtoError::FrameTooLarge(stdout_len.max(stderr_len)));
+    }
+    let stdout_start = 12usize
+        .checked_add(meta_len)
+        .ok_or_else(|| ProtoError::Malformed("EXEC_RESP meta overflow".into()))?;
+    let stderr_start = stdout_start
+        .checked_add(stdout_len)
+        .ok_or_else(|| ProtoError::Malformed("EXEC_RESP stdout overflow".into()))?;
+    let needed = stderr_start
+        .checked_add(stderr_len)
+        .ok_or_else(|| ProtoError::Malformed("EXEC_RESP stderr overflow".into()))?;
     if needed != payload.len() {
         return Err(ProtoError::Malformed("EXEC_RESP length mismatch".into()));
     }
-    let meta: GuestExecRespMeta = serde_json::from_slice(&payload[12..12 + meta_len])?;
+    let meta: GuestExecRespMeta = serde_json::from_slice(&payload[12..stdout_start])?;
     if let Some(err) = meta.error {
         return Err(ProtoError::Guest(err));
     }
-    let stdout_start = 12 + meta_len;
-    let stderr_start = stdout_start + stdout_len;
     Ok(ExecOutput {
         exit_code: meta.exit_code,
         timed_out: meta.timed_out,
@@ -564,6 +673,10 @@ pub fn read_exec_response<R: Read>(r: &mut R) -> ProtoResult<ExecOutput> {
         duration_us: meta.duration_us,
         truncated: meta.truncated,
     })
+}
+
+pub fn read_exec_response<R: Read>(r: &mut R) -> ProtoResult<ExecOutput> {
+    read_exec_response_bounded(r, MAX_FRAME_BYTES)
 }
 
 fn decode_path_and_mode(payload: &[u8]) -> ProtoResult<(String, u32, &[u8])> {
@@ -628,7 +741,15 @@ mod tests {
 
     #[test]
     fn protocol_rejects_path_traversal_and_oversized_frames() {
-        for bad in ["", "/etc/passwd", "../escape", "a/../b", "a/./b", "a\\b", "a/"] {
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../escape",
+            "a/../b",
+            "a/./b",
+            "a\\b",
+            "a/",
+        ] {
             assert!(validate_rel_path(bad).is_err(), "must reject {bad:?}");
         }
         // Oversized frame header claiming 128 MiB must fail BEFORE allocating!
@@ -637,6 +758,40 @@ mod tests {
         fake[1..5].copy_from_slice(&(128u32 * 1024 * 1024).to_be_bytes());
         assert!(matches!(
             read_frame(&mut Cursor::new(&fake)),
+            Err(ProtoError::FrameTooLarge(_))
+        ));
+
+        // TAG_SYNC_DELETE claiming 64 MiB must fail BEFORE reading payload (tight 4 KiB tag cap)!
+        let mut fake_del = [0u8; 5];
+        fake_del[0] = TAG_SYNC_DELETE;
+        fake_del[1..5].copy_from_slice(&(64u32 * 1024 * 1024).to_be_bytes());
+        assert!(matches!(
+            read_workspace_delta(&mut Cursor::new(&fake_del)),
+            Err(ProtoError::FrameTooLarge(_))
+        ));
+
+        // Path length > 4096 bytes and segment > 255 bytes must fail validation
+        let long_seg = "a".repeat(256);
+        assert!(validate_rel_path(&long_seg).is_err());
+        let long_path = (0..30)
+            .map(|_| "a".repeat(150))
+            .collect::<Vec<_>>()
+            .join("/");
+        assert!(validate_rel_path(&long_path).is_err());
+
+        // read_exec_response_bounded must reject EXEC_RESP exceeding max_output_bytes budget
+        let huge_out = ExecOutput {
+            exit_code: 0,
+            timed_out: false,
+            stdout: vec![b'x'; 200_000],
+            stderr: Vec::new(),
+            duration_us: 1,
+            truncated: false,
+        };
+        let mut wire = Vec::new();
+        write_exec_response(&mut wire, &huge_out, None).unwrap();
+        assert!(matches!(
+            read_exec_response_bounded(&mut Cursor::new(&wire), 1024),
             Err(ProtoError::FrameTooLarge(_))
         ));
     }

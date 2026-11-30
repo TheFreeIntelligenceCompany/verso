@@ -14,14 +14,105 @@
 use crate::worker_protocol::{WorkerExecRequest, WorkerExecResponse};
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use verso_policy::SandboxPolicy;
 use verso_sys::ExecOutput;
+
+const MAX_WORKER_LINE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Bounded line read from worker stdout so a buggy/hostile worker cannot OOM the host.
+fn read_line_capped<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<String> {
+    let mut raw = Vec::with_capacity(256);
+    let n = reader
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut raw)?;
+    if n == 0 {
+        return Ok(String::new());
+    }
+    if raw.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("worker output line exceeded {max_bytes} byte limit"),
+        ));
+    }
+    String::from_utf8(raw).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "worker emitted invalid UTF-8",
+        )
+    })
+}
+
+/// Instant-wakeup Condvar-based host watchdog with RAII drop cancellation.
+struct WorkerWatchdog {
+    state: Arc<(Mutex<bool>, Condvar)>,
+    timed_out: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl WorkerWatchdog {
+    fn start(worker_pid: u32, deadline: Duration) -> Self {
+        #[cfg(not(unix))]
+        let _ = worker_pid;
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let st_bg = Arc::clone(&state);
+        let to_bg = Arc::clone(&timed_out);
+        let handle = thread::spawn(move || {
+            let (lock, cvar) = &*st_bg;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let end = Instant::now() + deadline;
+            while !*done {
+                let now = Instant::now();
+                if now >= end {
+                    to_bg.store(true, Ordering::Release);
+                    #[cfg(unix)]
+                    if worker_pid > 0 {
+                        unsafe {
+                            let _ = libc::killpg(worker_pid as libc::pid_t, libc::SIGKILL);
+                            let _ = libc::kill(worker_pid as libc::pid_t, libc::SIGKILL);
+                        }
+                    }
+                    break;
+                }
+                let (g, _) = cvar
+                    .wait_timeout(done, end - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                done = g;
+            }
+        });
+        Self {
+            state,
+            timed_out,
+            handle: Some(handle),
+        }
+    }
+
+    fn cancel_and_join(&mut self) -> bool {
+        {
+            let (lock, cvar) = &*self.state;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            cvar.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        self.timed_out.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for WorkerWatchdog {
+    fn drop(&mut self) {
+        let _ = self.cancel_and_join();
+    }
+}
 
 #[derive(Debug)]
 pub struct PristineWorker {
@@ -32,6 +123,7 @@ pub struct PristineWorker {
     pub tmp_dir: PathBuf,
     pub uses_multiplexed_vfs: bool,
     child: Child,
+    reaped: bool,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
@@ -47,7 +139,7 @@ impl PristineWorker {
         let slot_name = format!("slot-{slot_id}");
         let root_dir = pool_root.join(&slot_name);
         let tmp_dir = root_dir.join("tmp");
-        let _ = fs::remove_dir_all(&root_dir);
+        let _ = verso_vfs::safe_fs::safe_remove_tree_nofollow(&root_dir);
         fs::create_dir_all(&tmp_dir)?;
 
         let (workspace_dir, uses_multiplexed_vfs) = match mux_mount_root {
@@ -85,6 +177,7 @@ impl PristineWorker {
         // `VERSO_WORKER_READY`. Omitting `pre_exec` here lets Rust use `posix_spawn`/`vfork`,
         // avoiding O(parent_RSS) page-table copies when 100k-500k+ sandboxes are live!
         let mut child = cmd.spawn()?;
+        let mut hs_watchdog = WorkerWatchdog::start(child.id(), Duration::from_secs(10));
         let handshake = (|| -> std::io::Result<(ChildStdin, BufReader<ChildStdout>)> {
             let mut stdin = child.stdin.take().ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::BrokenPipe, "worker stdin missing")
@@ -97,8 +190,7 @@ impl PristineWorker {
             })?;
             let mut stdout = BufReader::new(stdout_raw);
 
-            let mut ready_line = String::new();
-            stdout.read_line(&mut ready_line)?;
+            let ready_line = read_line_capped(&mut stdout, 4096)?;
             if ready_line.trim() != "VERSO_WORKER_READY" {
                 return Err(std::io::Error::other(format!(
                     "verso-worker failed confinement handshake: '{ready_line}'"
@@ -106,6 +198,7 @@ impl PristineWorker {
             }
             Ok((stdin, stdout))
         })();
+        let _ = hs_watchdog.cancel_and_join();
 
         let (stdin, stdout) = match handshake {
             Ok(pair) => pair,
@@ -135,38 +228,38 @@ impl PristineWorker {
             tmp_dir,
             uses_multiplexed_vfs,
             child,
+            reaped: false,
             stdin,
             stdout,
         })
     }
 
+    /// Idempotently kill and reap the worker's entire process group (called BEFORE
+    /// `sync_back_to_vfs` so no background child can race host reverse-sync!).
+    pub fn kill_and_reap(&mut self) {
+        if self.reaped {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let pid = self.child.id() as libc::pid_t;
+            if pid > 0 {
+                unsafe {
+                    let _ = libc::killpg(pid, libc::SIGKILL);
+                    let _ = libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.reaped = true;
+    }
+
     /// Execute a single command inside this pristine confined worker with a host-side
     /// watchdog so a hostile child cannot hang the runtime (e.g. `kill -STOP $PPID`).
     pub fn exec_once(&mut self, req: &WorkerExecRequest) -> std::io::Result<ExecOutput> {
-        let worker_pid = self.child.id();
-        let done_flag = Arc::new(AtomicBool::new(false));
-        let timed_out_host = Arc::new(AtomicBool::new(false));
-        let done_bg = Arc::clone(&done_flag);
-        let to_bg = Arc::clone(&timed_out_host);
-        let host_deadline =
-            std::time::Duration::from_millis(req.timeout_ms.saturating_add(3_000));
-        let watchdog = thread::spawn(move || {
-            let start = std::time::Instant::now();
-            while !done_bg.load(Ordering::Acquire) {
-                if start.elapsed() >= host_deadline {
-                    to_bg.store(true, Ordering::Release);
-                    #[cfg(unix)]
-                    if worker_pid > 0 {
-                        unsafe {
-                            let _ = libc::killpg(worker_pid as libc::pid_t, libc::SIGKILL);
-                            let _ = libc::kill(worker_pid as libc::pid_t, libc::SIGKILL);
-                        }
-                    }
-                    break;
-                }
-                thread::sleep(std::time::Duration::from_millis(25));
-            }
-        });
+        let host_deadline = Duration::from_millis(req.timeout_ms.saturating_add(3_000));
+        let mut watchdog = WorkerWatchdog::start(self.child.id(), host_deadline);
 
         let io_res = (|| -> std::io::Result<String> {
             let line = serde_json::to_string(req)
@@ -175,9 +268,8 @@ impl PristineWorker {
             self.stdin.write_all(b"\n")?;
             self.stdin.flush()?;
 
-            let mut resp_line = String::new();
-            let n = self.stdout.read_line(&mut resp_line)?;
-            if n == 0 {
+            let resp_line = read_line_capped(&mut self.stdout, MAX_WORKER_LINE_BYTES)?;
+            if resp_line.is_empty() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "pristine worker exited unexpectedly",
@@ -186,10 +278,9 @@ impl PristineWorker {
             Ok(resp_line)
         })();
 
-        done_flag.store(true, Ordering::Release);
-        let _ = watchdog.join();
+        let timed_out_host = watchdog.cancel_and_join();
 
-        if timed_out_host.load(Ordering::Acquire) {
+        if timed_out_host {
             return Ok(ExecOutput {
                 exit_code: 124,
                 timed_out: true,
@@ -249,31 +340,8 @@ impl PristineWorker {
         let mut child = cmd.spawn()?;
         let worker_pid = child.id();
 
-        // Host-side watchdog thread: if a sandboxed child runs `kill -STOP $PPID` on the worker,
-        // kill the entire worker process group after `timeout_ms + 3s` grace so the host can NEVER hang!
-        let done_flag = Arc::new(AtomicBool::new(false));
-        let timed_out_host = Arc::new(AtomicBool::new(false));
-        let done_bg = Arc::clone(&done_flag);
-        let to_bg = Arc::clone(&timed_out_host);
-        let host_deadline =
-            std::time::Duration::from_millis(req.timeout_ms.saturating_add(3_000));
-        let watchdog = thread::spawn(move || {
-            let start = std::time::Instant::now();
-            while !done_bg.load(Ordering::Acquire) {
-                if start.elapsed() >= host_deadline {
-                    to_bg.store(true, Ordering::Release);
-                    #[cfg(unix)]
-                    if worker_pid > 0 {
-                        unsafe {
-                            let _ = libc::killpg(worker_pid as libc::pid_t, libc::SIGKILL);
-                            let _ = libc::kill(worker_pid as libc::pid_t, libc::SIGKILL);
-                        }
-                    }
-                    break;
-                }
-                thread::sleep(std::time::Duration::from_millis(25));
-            }
-        });
+        let host_deadline = Duration::from_millis(req.timeout_ms.saturating_add(3_000));
+        let mut watchdog = WorkerWatchdog::start(worker_pid, host_deadline);
 
         let io_res = (|| -> std::io::Result<String> {
             let mut stdin = child.stdin.take().ok_or_else(|| {
@@ -288,8 +356,7 @@ impl PristineWorker {
             })?;
             let mut stdout = BufReader::new(stdout_raw);
 
-            let mut ready_line = String::new();
-            stdout.read_line(&mut ready_line)?;
+            let ready_line = read_line_capped(&mut stdout, 4096)?;
             if ready_line.trim() != "VERSO_WORKER_READY" {
                 return Err(std::io::Error::other(format!(
                     "verso-worker failed confinement handshake: '{ready_line}'"
@@ -303,9 +370,8 @@ impl PristineWorker {
             stdin.flush()?;
             drop(stdin);
 
-            let mut resp_line = String::new();
-            let n = stdout.read_line(&mut resp_line)?;
-            if n == 0 {
+            let resp_line = read_line_capped(&mut stdout, MAX_WORKER_LINE_BYTES)?;
+            if resp_line.is_empty() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "one-shot worker exited unexpectedly",
@@ -314,8 +380,8 @@ impl PristineWorker {
             Ok(resp_line)
         })();
 
-        // Unconditionally reap worker process group & join watchdog (ZERO zombie leaks on any error!)
-        done_flag.store(true, Ordering::Release);
+        // Cancel & join watchdog BEFORE reaping PID (eliminates PID-reuse signal race!)
+        let timed_out_host = watchdog.cancel_and_join();
         #[cfg(unix)]
         if worker_pid > 0 {
             unsafe {
@@ -325,9 +391,8 @@ impl PristineWorker {
         }
         let _ = child.kill();
         let _ = child.wait();
-        let _ = watchdog.join();
 
-        if timed_out_host.load(Ordering::Acquire) {
+        if timed_out_host {
             return Ok(ExecOutput {
                 exit_code: 124,
                 timed_out: true,
@@ -358,18 +423,7 @@ impl PristineWorker {
 impl Drop for PristineWorker {
     fn drop(&mut self) {
         // Retire & kill entire worker process group so NO descendant can ever survive!
-        #[cfg(unix)]
-        {
-            let pid = self.child.id() as libc::pid_t;
-            if pid > 0 {
-                unsafe {
-                    let _ = libc::killpg(pid, libc::SIGKILL);
-                    let _ = libc::kill(pid, libc::SIGKILL);
-                }
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.kill_and_reap();
         let _ = verso_vfs::safe_fs::safe_remove_tree_nofollow(&self.root_dir);
     }
 }
@@ -382,7 +436,7 @@ struct PoolInner {
     target_size: usize,
     next_slot_id: AtomicU64,
     ready: Mutex<VecDeque<PristineWorker>>,
-    ready_cvar: Condvar,
+    in_flight_spawns: AtomicUsize,
     refill_lock: Mutex<usize>,
     refill_cvar: Condvar,
     stop: AtomicBool,
@@ -444,13 +498,14 @@ impl WarmWorkerPool {
             target_size,
             next_slot_id: AtomicU64::new(1),
             ready: Mutex::new(VecDeque::with_capacity(target_size)),
-            ready_cvar: Condvar::new(),
+            in_flight_spawns: AtomicUsize::new(0),
             refill_lock: Mutex::new(0),
             refill_cvar: Condvar::new(),
             stop: AtomicBool::new(false),
         });
 
-        // Initial parallel boot of all pristine workers
+        // Initial parallel boot of all pristine workers — join ALL handles before returning
+        // any error so no background boot thread is ever abandoned on partial failure!
         let handles: Vec<_> = (0..target_size)
             .map(|_| {
                 let inn = Arc::clone(&inner);
@@ -467,12 +522,31 @@ impl WarmWorkerPool {
             })
             .collect();
 
+        let mut first_err: Option<std::io::Error> = None;
+        let mut booted = Vec::with_capacity(target_size);
+        for h in handles {
+            match h.join() {
+                Ok(Ok(w)) => booted.push(w),
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(std::io::Error::other("pristine worker boot panicked"));
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            drop(booted);
+            let _ = verso_vfs::safe_fs::safe_remove_tree_nofollow(&inner.pool_root);
+            return Err(err);
+        }
         {
-            let mut q = inner.ready.lock().unwrap();
-            for h in handles {
-                let w = h
-                    .join()
-                    .map_err(|_| std::io::Error::other("pristine worker boot panicked"))??;
+            let mut q = inner.ready.lock().unwrap_or_else(|e| e.into_inner());
+            for w in booted {
                 q.push_back(w);
             }
         }
@@ -505,9 +579,13 @@ impl WarmWorkerPool {
             q.pop_front()
         };
 
-        // Wake replenisher to keep queue topped up
-        {
-            let mut needed = self.inner.refill_lock.lock().unwrap();
+        if popped.is_some() {
+            // Wake replenisher only when we actually consumed a queued worker
+            let mut needed = self
+                .inner
+                .refill_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             *needed += 1;
             self.inner.refill_cvar.notify_one();
         }
@@ -543,36 +621,42 @@ impl WarmWorkerPool {
 fn replenish_loop(inner: Arc<PoolInner>) {
     loop {
         {
-            let mut needed = inner.refill_lock.lock().unwrap();
-            while *needed == 0 && !inner.stop.load(Ordering::Relaxed) {
-                needed = inner.refill_cvar.wait(needed).unwrap();
+            let mut needed = inner.refill_lock.lock().unwrap_or_else(|e| e.into_inner());
+            while *needed == 0 && !inner.stop.load(Ordering::Acquire) {
+                needed = inner
+                    .refill_cvar
+                    .wait(needed)
+                    .unwrap_or_else(|e| e.into_inner());
             }
-            if inner.stop.load(Ordering::Relaxed) {
+            if inner.stop.load(Ordering::Acquire) {
                 return;
             }
             *needed = needed.saturating_sub(1);
         }
 
-        if inner.ready.lock().unwrap().len() >= inner.target_size {
+        let ready_len = inner.ready.lock().unwrap_or_else(|e| e.into_inner()).len();
+        if ready_len + inner.in_flight_spawns.load(Ordering::Acquire) >= inner.target_size {
             continue;
         }
-
+        inner.in_flight_spawns.fetch_add(1, Ordering::AcqRel);
         let id = inner.next_slot_id.fetch_add(1, Ordering::Relaxed);
-        if let Ok(worker) = PristineWorker::spawn(
+        let spawned = PristineWorker::spawn(
             id,
             &inner.worker_bin,
             &inner.pool_root,
             inner.mux_mount_root.as_deref(),
             &inner.policy,
-        ) {
-            if inner.stop.load(Ordering::Relaxed) {
+        );
+        inner.in_flight_spawns.fetch_sub(1, Ordering::AcqRel);
+
+        if let Ok(worker) = spawned {
+            if inner.stop.load(Ordering::Acquire) {
                 drop(worker);
                 return;
             }
-            let mut q = inner.ready.lock().unwrap();
+            let mut q = inner.ready.lock().unwrap_or_else(|e| e.into_inner());
             if q.len() < inner.target_size {
                 q.push_back(worker);
-                inner.ready_cvar.notify_one();
             }
         }
     }
@@ -582,7 +666,11 @@ impl Drop for WarmWorkerPool {
     fn drop(&mut self) {
         // Hold `refill_lock` while setting `stop` + notifying so no replenisher can miss the wakeup!
         {
-            let _guard = self.inner.refill_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = self
+                .inner
+                .refill_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             self.inner.stop.store(true, Ordering::Release);
             self.inner.refill_cvar.notify_all();
         }

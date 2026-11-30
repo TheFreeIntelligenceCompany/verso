@@ -28,25 +28,27 @@ use crate::egress_relay::VmEgressRelay;
 #[cfg(target_os = "linux")]
 use crate::protocol::{
     GuestExecMeta, GuestExecRequest, VSOCK_CONTROL_PORT, VSOCK_EGRESS_PORT, WorkspaceBundle,
-    WorkspaceDelta, read_exec_response, read_ready, read_workspace_delta, write_exec_request,
-    write_workspace_bundle,
+    WorkspaceDelta, read_exec_response_bounded, read_ready, read_workspace_delta,
+    write_exec_request, write_workspace_bundle,
 };
 #[cfg(target_os = "linux")]
 use crate::{VmError, VmExecSpec, VmResult};
 #[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixListener;
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
 #[cfg(target_os = "linux")]
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 #[cfg(target_os = "linux")]
 use std::thread;
 #[cfg(target_os = "linux")]
@@ -56,6 +58,9 @@ use verso_sys::ExecOutput;
 
 /// Send a single HTTP/1.1 `PUT <path>` JSON request over Firecracker's Unix API socket
 /// and require a `2xx` status code.
+///
+/// Parses the HTTP status line and response headers directly (respecting `204 No Content`
+/// and `Content-Length`) so keep-alive connections never block waiting for peer EOF.
 #[cfg(unix)]
 pub fn firecracker_api_put(api_sock: &Path, path: &str, json_body: &str) -> io::Result<()> {
     let mut stream = UnixStream::connect(api_sock)?;
@@ -68,17 +73,66 @@ pub fn firecracker_api_put(api_sock: &Path, path: &str, json_body: &str) -> io::
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
 
-    let mut resp = String::new();
-    stream.read_to_string(&mut resp)?;
-    let status_line = resp.lines().next().unwrap_or("");
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    let n = (&mut reader).take(4096).read_line(&mut status_line)?;
+    if n == 0 || !status_line.ends_with('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("Firecracker PUT {path}: malformed or empty HTTP status line"),
+        ));
+    }
     let code = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
+
+    let mut content_length: Option<usize> = None;
+    let mut header_bytes = status_line.len();
+    loop {
+        let mut line = String::new();
+        let n = (&mut reader).take(4096).read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        header_bytes = header_bytes.saturating_add(n);
+        if header_bytes > 16 * 1024 {
+            return Err(io::Error::other(format!(
+                "Firecracker PUT {path}: response headers exceeded 16 KiB"
+            )));
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, val)) = trimmed.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+            && let Ok(len) = val.trim().parse::<usize>()
+        {
+            content_length = Some(len);
+        }
+    }
+
+    let mut body = Vec::new();
+    if code != 204 && code != 304 {
+        if let Some(len) = content_length {
+            let cap = len.min(64 * 1024);
+            let mut buf = vec![0u8; cap];
+            if cap > 0 {
+                reader.read_exact(&mut buf)?;
+                body = buf;
+            }
+        } else if !(200..300).contains(&code) {
+            let _ = (&mut reader).take(64 * 1024).read_to_end(&mut body);
+        }
+    }
+
     if !(200..300).contains(&code) {
         return Err(io::Error::other(format!(
-            "Firecracker PUT {path} failed ({status_line}): {resp}"
+            "Firecracker PUT {path} failed ({}): {}",
+            status_line.trim(),
+            String::from_utf8_lossy(&body)
         )));
     }
     Ok(())
@@ -95,13 +149,13 @@ pub fn firecracker_vsock_connect(
     let mut stream = UnixStream::connect(vsock_uds)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
-    write!(stream, "CONNECT {guest_port}\n")?;
+    writeln!(stream, "CONNECT {guest_port}")?;
     stream.flush()?;
 
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    reader.read_line(&mut line)?;
-    if !line.starts_with("OK ") {
+    let n = (&mut reader).take(128).read_line(&mut line)?;
+    if n == 0 || !line.ends_with('\n') || !line.starts_with("OK ") {
         return Err(io::Error::other(format!(
             "Firecracker vsock CONNECT {guest_port} rejected: '{}'",
             line.trim()
@@ -111,12 +165,43 @@ pub fn firecracker_vsock_connect(
 }
 
 #[cfg(target_os = "linux")]
-static FC_SEQ: AtomicU64 = AtomicU64::new(1);
+struct FcRunDirGuard(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Drop for FcRunDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn create_private_fc_run_dir() -> io::Result<FcRunDirGuard> {
+    for _ in 0..16 {
+        let mut rnd = [0u8; 8];
+        let rc = unsafe { libc::getentropy(rnd.as_mut_ptr() as *mut libc::c_void, rnd.len()) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+        let run_dir = PathBuf::from(format!("/tmp/vfc-{hex}"));
+        match fs::DirBuilder::new().mode(0o700).create(&run_dir) {
+            Ok(()) => {
+                fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700))?;
+                return Ok(FcRunDirGuard(run_dir));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create unique private Firecracker runtime directory",
+    ))
+}
 
 #[cfg(target_os = "linux")]
 struct FcGuard {
     child: Child,
-    run_dir: PathBuf,
 }
 
 #[cfg(target_os = "linux")]
@@ -124,16 +209,20 @@ impl Drop for FcGuard {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.run_dir);
     }
 }
 
 #[cfg(target_os = "linux")]
-fn wait_for_socket(path: &Path, timeout: Duration) -> io::Result<()> {
+fn wait_for_socket(path: &Path, child: &mut Child, timeout: Duration) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if path.exists() && UnixStream::connect(path).is_ok() {
             return Ok(());
+        }
+        if let Ok(Some(st)) = child.try_wait() {
+            return Err(io::Error::other(format!(
+                "firecracker exited prematurely with status {st}"
+            )));
         }
         thread::sleep(Duration::from_millis(5));
     }
@@ -144,7 +233,11 @@ fn wait_for_socket(path: &Path, timeout: Duration) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn accept_with_timeout(listener: &UnixListener, timeout: Duration) -> io::Result<UnixStream> {
+fn accept_with_timeout(
+    listener: &UnixListener,
+    child: &mut Child,
+    timeout: Duration,
+) -> io::Result<UnixStream> {
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + timeout;
     loop {
@@ -154,6 +247,11 @@ fn accept_with_timeout(listener: &UnixListener, timeout: Duration) -> io::Result
                 return Ok(stream);
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if let Ok(Some(st)) = child.try_wait() {
+                    return Err(io::Error::other(format!(
+                        "firecracker exited prematurely with status {st}"
+                    )));
+                }
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -175,28 +273,42 @@ pub fn run_firecracker_microvm(
     bundle: &WorkspaceBundle,
     spec: &VmExecSpec,
 ) -> VmResult<(ExecOutput, WorkspaceDelta)> {
+    if assets.firecracker_jailer.is_some()
+        || std::env::var("VERSO_FIRECRACKER_JAILER")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    {
+        return Err(VmError::Unavailable(
+            "VERSO_FIRECRACKER_JAILER is set, but jailer wrapping is not yet implemented; unset VERSO_FIRECRACKER_JAILER to launch firecracker directly"
+                .into(),
+        ));
+    }
+
     let fc_bin = assets.firecracker_bin.as_ref().ok_or_else(|| {
         VmError::Unavailable(
             "`firecracker` binary not found in PATH or VERSO_FIRECRACKER_BIN".into(),
         )
     })?;
-    if fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_err() {
+    if fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_err()
+    {
         return Err(VmError::Unavailable(
             "/dev/kvm is unavailable or lacks read/write permission".into(),
         ));
     }
 
     let _ = scratch_root;
-    let seq = FC_SEQ.fetch_add(1, Ordering::Relaxed);
-    let run_dir = PathBuf::from(format!("/tmp/vfc-{}-{seq}", std::process::id()));
-    fs::create_dir_all(&run_dir)?;
-    let _ = fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700));
+    let run_dir_guard = create_private_fc_run_dir()?;
+    let run_dir = run_dir_guard.0.clone();
 
     let api_sock = run_dir.join("api.sock");
     let vsock_base = run_dir.join("v.sock");
     let ctrl_sock = PathBuf::from(format!("{}_{}", vsock_base.display(), VSOCK_CONTROL_PORT));
     let ctrl_listener = UnixListener::bind(&ctrl_sock)?;
-    let _ = fs::set_permissions(&ctrl_sock, fs::Permissions::from_mode(0o600));
+    fs::set_permissions(&ctrl_sock, fs::Permissions::from_mode(0o600))?;
 
     let _egress_relay = if let Some(ref target) = spec.egress_target {
         let esock = PathBuf::from(format!("{}_{}", vsock_base.display(), VSOCK_EGRESS_PORT));
@@ -206,13 +318,19 @@ pub fn run_firecracker_microvm(
     };
 
     let mut cmd = Command::new(fc_bin);
+    // Modern Firecracker (>= 1.x) enables full seccomp filtering by default without `--seccomp-level`.
     cmd.arg("--api-sock")
         .arg(&api_sock)
-        .arg("--seccomp-level")
-        .arg("2")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setpgid(0, 0);
+            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
 
     let mut child = cmd
         .spawn()
@@ -227,21 +345,20 @@ pub fn run_firecracker_microvm(
         String::from_utf8_lossy(&buf).into_owned()
     });
 
-    let _guard = FcGuard {
-        child,
-        run_dir: run_dir.clone(),
-    };
+    let mut guard = FcGuard { child };
 
     let total_deadline_ms = spec.policy.limits.timeout_ms.saturating_add(15_000);
-    let done = Arc::new(AtomicBool::new(false));
+    let wd_state = Arc::new((Mutex::new(false), Condvar::new()));
     let timed_out_host = Arc::new(AtomicBool::new(false));
-    let done_bg = Arc::clone(&done);
+    let wd_bg = Arc::clone(&wd_state);
     let to_bg = Arc::clone(&timed_out_host);
     let watchdog = thread::spawn(move || {
-        let start = Instant::now();
-        let limit = Duration::from_millis(total_deadline_ms);
-        while !done_bg.load(Ordering::Acquire) {
-            if start.elapsed() >= limit {
+        let (lock, cvar) = &*wd_bg;
+        let deadline = Instant::now() + Duration::from_millis(total_deadline_ms);
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let now = Instant::now();
+            if now >= deadline {
                 to_bg.store(true, Ordering::Release);
                 if fc_pid > 0 {
                     unsafe {
@@ -250,12 +367,15 @@ pub fn run_firecracker_microvm(
                 }
                 break;
             }
-            thread::sleep(Duration::from_millis(25));
+            let (g, _) = cvar
+                .wait_timeout(done, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            done = g;
         }
     });
 
     let result = (|| -> VmResult<(ExecOutput, WorkspaceDelta)> {
-        wait_for_socket(&api_sock, Duration::from_secs(5))?;
+        wait_for_socket(&api_sock, &mut guard.child, Duration::from_secs(5))?;
 
         let mem_mib = spec.policy.limits.max_memory_mib.clamp(128, 4096);
         let machine_cfg = serde_json::json!({
@@ -296,14 +416,12 @@ pub fn run_firecracker_microvm(
         firecracker_api_put(&api_sock, "/vsock", &vsock.to_string())?;
 
         // Hardware-enforced air-gap: NEVER configure `/network-interfaces`!
-        firecracker_api_put(
-            &api_sock,
-            "/actions",
-            r#"{"action_type":"InstanceStart"}"#,
-        )?;
+        firecracker_api_put(&api_sock, "/actions", r#"{"action_type":"InstanceStart"}"#)?;
 
-        let mut stream = accept_with_timeout(&ctrl_listener, Duration::from_secs(15))?;
-        let io_timeout = Duration::from_millis(spec.policy.limits.timeout_ms.saturating_add(10_000));
+        let mut stream =
+            accept_with_timeout(&ctrl_listener, &mut guard.child, Duration::from_secs(15))?;
+        let io_timeout =
+            Duration::from_millis(spec.policy.limits.timeout_ms.saturating_add(10_000));
         let _ = stream.set_read_timeout(Some(io_timeout));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
@@ -334,14 +452,21 @@ pub fn run_firecracker_microvm(
         };
         write_exec_request(&mut stream, &req)?;
 
-        let out = read_exec_response(&mut stream)?;
+        let out = read_exec_response_bounded(&mut stream, spec.policy.limits.max_output_bytes)?;
         let delta = read_workspace_delta(&mut stream)?;
         Ok((out, delta))
     })();
 
-    done.store(true, Ordering::Release);
-    drop(_guard);
+    // Cancel & join watchdog BEFORE dropping `guard` (eliminates PID-reuse kill race!)
+    {
+        let (lock, cvar) = &*wd_state;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
     let _ = watchdog.join();
+    drop(guard);
+    drop(_egress_relay);
+    drop(run_dir_guard);
     let fc_stderr = stderr_thread.join().unwrap_or_default();
 
     if timed_out_host.load(Ordering::Acquire) {
@@ -362,7 +487,10 @@ pub fn run_firecracker_microvm(
         if fc_stderr.trim().is_empty() {
             e
         } else {
-            VmError::Launch(format!("{e}\n--- firecracker stderr ---\n{}", fc_stderr.trim()))
+            VmError::Launch(format!(
+                "{e}\n--- firecracker stderr ---\n{}",
+                fc_stderr.trim()
+            ))
         }
     })
 }
@@ -411,6 +539,44 @@ mod tests {
         assert_eq!(rest, "PAYLOAD_AFTER_NL");
         t2.join().unwrap();
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn firecracker_api_put_does_not_hang_on_keep_alive_204() {
+        use std::sync::{Arc, Condvar, Mutex};
+        let dir = std::env::temp_dir().join(format!("verso-fc-ka-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let api_sock = dir.join("api.sock");
+        let listener = UnixListener::bind(&api_sock).unwrap();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let rel_bg = Arc::clone(&release);
+        let t = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req).unwrap();
+            // Send 204 No Content and DELIBERATELY keep the connection open until test signals!
+            s.write_all(b"HTTP/1.1 204 No Content\r\nServer: Firecracker\r\n\r\n")
+                .unwrap();
+            s.flush().unwrap();
+            let (lock, cv) = &*rel_bg;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                done = cv.wait(done).unwrap();
+            }
+        });
+
+        // Must return immediately without waiting for peer EOF!
+        firecracker_api_put(&api_sock, "/actions", r#"{"action_type":"InstanceStart"}"#).unwrap();
+
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        t.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -46,8 +46,8 @@ func parseArgs() -> Config {
         case "--rootfs": cfg.rootfs = nextVal()
         case "--control-sock": cfg.controlSock = nextVal()
         case "--egress-sock": cfg.egressSock = nextVal()
-        case "--mem-mib": cfg.memMib = UInt64(nextVal()) ?? 256
-        case "--vcpus": cfg.vcpus = max(1, Int(nextVal()) ?? 2)
+        case "--mem-mib": cfg.memMib = min(max(UInt64(nextVal()) ?? 256, 128), 65536)
+        case "--vcpus": cfg.vcpus = min(max(Int(nextVal()) ?? 2, 1), 64)
         case "--boot-args": cfg.bootArgs = nextVal()
         case "--help", "-h":
             fputs("verso-vm-macos --kernel <path> [--initrd <path>] [--rootfs <path>] --control-sock <uds> [--egress-sock <uds>] [--mem-mib N] [--vcpus N]\n", stdout)
@@ -119,15 +119,29 @@ func pumpFd(from srcFd: Int32, to dstFd: Int32) {
     }
 }
 
+func setSocketTimeouts(fd: Int32, seconds: Int) {
+    if seconds <= 0 { return }
+    var tv = timeval(tv_sec: seconds, tv_usec: 0)
+    _ = withUnsafePointer(to: &tv) { ptr in
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
+    }
+    _ = withUnsafePointer(to: &tv) { ptr in
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
+    }
+}
+
 final class SocketRelayDelegate: NSObject, VZVirtioSocketListenerDelegate {
     private let targetUdsPath: String
     private let maxConcurrent: Int
+    private let socketTimeoutSecs: Int
     private let lock = NSLock()
     private var activeConnections: [ObjectIdentifier: VZVirtioSocketConnection] = [:]
+    let drainGroup = DispatchGroup()
 
-    init(targetUdsPath: String, maxConcurrent: Int) {
+    init(targetUdsPath: String, maxConcurrent: Int, socketTimeoutSecs: Int) {
         self.targetUdsPath = targetUdsPath
         self.maxConcurrent = maxConcurrent
+        self.socketTimeoutSecs = socketTimeoutSecs
         super.init()
     }
 
@@ -147,13 +161,19 @@ final class SocketRelayDelegate: NSObject, VZVirtioSocketListenerDelegate {
         lock.unlock()
 
         let udsPath = self.targetUdsPath
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let timeoutSecs = self.socketTimeoutSecs
+        drainGroup.enter()
+
+        // Use dedicated OS threads (not GCD's bounded cooperative pool) so blocked
+        // socket pumps can never starve Virtualization.framework or other relays.
+        Thread.detachNewThread { [weak self] in
             defer {
                 connection.close()
                 if let self = self {
                     self.lock.lock()
                     self.activeConnections.removeValue(forKey: key)
                     self.lock.unlock()
+                    self.drainGroup.leave()
                 }
             }
             let hostFd = connectUnixSocket(path: udsPath)
@@ -163,26 +183,40 @@ final class SocketRelayDelegate: NSObject, VZVirtioSocketListenerDelegate {
             defer { Darwin.close(hostFd) }
 
             let guestFd = connection.fileDescriptor
-            let group = DispatchGroup()
+            setSocketTimeouts(fd: hostFd, seconds: timeoutSecs)
+            setSocketTimeouts(fd: guestFd, seconds: timeoutSecs)
 
-            group.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
+            let pairDone = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
                 pumpFd(from: guestFd, to: hostFd)
                 Darwin.shutdown(hostFd, SHUT_WR)
-                group.leave()
+                pairDone.signal()
             }
 
             pumpFd(from: hostFd, to: guestFd)
             Darwin.shutdown(guestFd, SHUT_WR)
-            group.wait()
+            pairDone.wait()
         }
         return true
     }
 }
 
 final class VmDelegate: NSObject, VZVirtualMachineDelegate {
+    private let controlDrainGroup: DispatchGroup
+
+    init(controlDrainGroup: DispatchGroup) {
+        self.controlDrainGroup = controlDrainGroup
+        super.init()
+    }
+
     func guestDidStop(_ virtualMachine: VZVirtualMachine) {
-        Darwin._exit(0)
+        // Give in-flight control relay pumps up to 2 s to flush final SyncOut frames
+        // to the host Unix socket after the Linux guest invokes RB_POWER_OFF!
+        let group = self.controlDrainGroup
+        Thread.detachNewThread {
+            _ = group.wait(timeout: .now() + 2.0)
+            Darwin._exit(0)
+        }
     }
 
     func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
@@ -271,18 +305,29 @@ do {
 
 let vmQueue = DispatchQueue(label: "verso.vm.queue")
 let vm = VZVirtualMachine(configuration: vmConfig, queue: vmQueue)
-let vmDelegate = VmDelegate()
-vm.delegate = vmDelegate
 
 // Strongly retain listeners & delegates for process lifetime!
-let controlDelegate = SocketRelayDelegate(targetUdsPath: cfg.controlSock, maxConcurrent: 4)
+// Control socket relies on host-side io_timeout (0 = no per-read timeout inside relay),
+// while egress relay connections enforce a 35s read/write timeout.
+let controlDelegate = SocketRelayDelegate(
+    targetUdsPath: cfg.controlSock,
+    maxConcurrent: 4,
+    socketTimeoutSecs: 0
+)
 let controlListener = VZVirtioSocketListener()
 controlListener.delegate = controlDelegate
+
+let vmDelegate = VmDelegate(controlDrainGroup: controlDelegate.drainGroup)
+vm.delegate = vmDelegate
 
 var egressDelegate: SocketRelayDelegate? = nil
 var egressListener: VZVirtioSocketListener? = nil
 if let esock = cfg.egressSock {
-    let ed = SocketRelayDelegate(targetUdsPath: esock, maxConcurrent: 32)
+    let ed = SocketRelayDelegate(
+        targetUdsPath: esock,
+        maxConcurrent: 32,
+        socketTimeoutSecs: 35
+    )
     let el = VZVirtioSocketListener()
     el.delegate = ed
     egressDelegate = ed
@@ -290,7 +335,7 @@ if let esock = cfg.egressSock {
 }
 
 // Parent-liveness watcher: if parent `verso` exits or is SIGKILL'd, STDIN hits EOF -> stop VM immediately!
-DispatchQueue.global(qos: .utility).async {
+Thread.detachNewThread {
     var b: UInt8 = 0
     while true {
         let n = Darwin.read(STDIN_FILENO, &b, 1)

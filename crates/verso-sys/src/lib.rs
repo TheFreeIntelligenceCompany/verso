@@ -138,7 +138,10 @@ mod tests {
         let ok = backend
             .exec(&ExecSpec {
                 program: "/bin/sh".into(),
-                args: vec!["-c".into(), "echo hello-verso > out.txt && cat out.txt".into()],
+                args: vec![
+                    "-c".into(),
+                    "echo hello-verso > out.txt && cat out.txt".into(),
+                ],
                 cwd: ws.clone(),
                 workspace_root: ws.clone(),
                 tmp_dir: tmp.clone(),

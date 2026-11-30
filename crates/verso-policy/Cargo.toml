@@ -8,5 +8,4 @@ description = "Security policies, capability rules, resource caps, and secret bi
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true

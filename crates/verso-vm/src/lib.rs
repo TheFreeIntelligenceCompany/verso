@@ -15,11 +15,13 @@ pub mod linux_fc;
 pub mod macos_vf;
 pub mod protocol;
 
-pub use assets::{ResolvedVmAssets, VmAssetManifest, VmStatus, default_cache_dir, inspect_vm_status};
+pub use assets::{
+    ResolvedVmAssets, VmAssetManifest, VmStatus, default_cache_dir, inspect_vm_status,
+};
 pub use egress_relay::EgressTarget;
 pub use protocol::{
-    MAX_SYNC_ENTRIES, MAX_SYNC_TOTAL_BYTES, MAX_VM_FILE_BYTES, SyncDirEntry, SyncFileEntry,
-    WorkspaceBundle, WorkspaceDelta,
+    MAX_PATH_DEPTH, MAX_SYNC_ENTRIES, MAX_SYNC_TOTAL_BYTES, MAX_VM_FILE_BYTES, SyncDirEntry,
+    SyncFileEntry, WorkspaceBundle, WorkspaceDelta,
 };
 
 use std::path::Path;

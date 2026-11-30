@@ -11,7 +11,7 @@ Verso defaults to **kernel-enforced air-gap** (zero outbound TCP/UDP). When outb
 - **TCP listener:** `127.0.0.1:<ephemeral_port>` on all platforms.
 - **Unix domain socket (Linux only):** `<scratch_root>/egress.sock` (permissions `0600`), bridged into each egress-enabled sandbox's private `CLONE_NEWNET` by `verso-worker`.
 - **Optional Tier 2 MicroVM `vsock:5001` relay (`--features microvm`):** Hardware-isolated microVMs boot with zero `virtio-net` NICs; when egress/secrets/bus are enabled, `VmEgressRelay` (`crates/verso-vm/src/egress_relay.rs`, max `32` connections, `35 s` idle timeout) bridges guest `127.0.0.1:<port>` → `AF_VSOCK(CID=2, port=5001)` → host `EgressBroker`, preserving identical `$HTTP_PROXY`, `$VERSO_HTTPS_GATEWAY`, and `$VERSO_BUS_URL` behavior ([docs/microvm.md](microvm.md)).
-- **Per-sandbox `EgressLease`:** `broker.register(policy)` issues a **128-bit OS-random bearer token** (`vrs_<32 hex chars>` from `/dev/urandom`, with timestamp/seq fallback) and inserts the sandbox's `NetworkPolicy` into a `RwLock<HashMap<String, NetworkPolicy>>`. Dropping the `Sandbox` drops its `EgressLease`, immediately revoking the token (`HTTP 407`).
+- **Per-sandbox `EgressLease`:** `broker.register(policy)` issues a **128-bit CSPRNG bearer token** (`vrs_<32 hex chars>` via `rustls`'s `ring` `SecureRandom`, fail-closed with zero predictable fallback) and inserts the sandbox's `NetworkPolicy` into a `RwLock<HashMap<String, NetworkPolicy>>`. Dropping the `Sandbox` drops its `EgressLease`, immediately revoking the token (`HTTP 407`).
 - **Connection cap & timeouts:** `MAX_BROKER_CONNS = 512` simultaneous client connections (`HTTP 503` when full). Client header/request read/write timeouts are `35 s` (raised to `120 s` once a `CONNECT` tunnel is established); upstream connect timeout is `10 s` (plain HTTP upstream read/write `60 s`; TLS gateway upstream read `120 s`, write `60 s`; `CONNECT` tunnel read/write `120 s`).
 - **Bind-before-spawn:** Both TCP and Unix listeners bind before spawning accept threads, preventing leaked threads on bind errors.
 
@@ -36,9 +36,9 @@ Every incoming request passes through bounded parsers before authentication:
 ### Anti-SSRF & Anti-DNS-Rebinding (`is_forbidden_ip` & `resolve_and_validate`)
 Unless `NetworkPolicy::allow_private_ips` is explicitly `true` (`--allow-private-ips`), `resolve_and_validate()` resolves DNS **once** on the host, rejects the request with `HTTP 403` if **any** returned record is forbidden (defeating split-horizon / dual-record DNS rebinding), and connects strictly to the validated pinned `SocketAddr`.
 
-Blocked IP ranges (`crates/verso-net/src/lib.rs:70-114`):
+Blocked IP ranges (`is_forbidden_ip` in `crates/verso-net/src/lib.rs`):
 - **IPv4:** `0.0.0.0/8` (unspecified), `127.0.0.0/8` (loopback), `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` (RFC1918 private), `169.254.0.0/16` (link-local & AWS/GCP/Azure metadata `169.254.169.254`), `255.255.255.255` (broadcast), `224.0.0.0/4` (multicast), `100.64.0.0/10` (CGNAT), `192.0.0.0/24` (IETF protocol), `192.0.2.0/24` (TEST-NET-1), `198.18.0.0/15` (benchmark), `240.0.0.0/4` (reserved).
-- **IPv6:** `::` (unspecified), `::1` (loopback), `ff00::/8` (multicast), `fc00::/7` (unique local), `fe80::/10` (link-local), **IPv4-mapped `::ffff:0:0/96`**, **deprecated IPv4-compatible `::/96`**, **6to4 `2002::/16`** (recursively checks embedded IPv4), **Teredo `2001:0000::/32`**, and **NAT64 `64:ff9b::/96` / `64:ff9b:1::/48`** (recursively checks embedded IPv4).
+- **IPv6:** `::` (unspecified), `::1` (loopback), `ff00::/8` (multicast), `fc00::/7` (unique local), `fe80::/10` (link-local), `fec0::/10` (site-local), `100::/64` (discard), `2001:db8::/32` (documentation), `2001:2::/48` (benchmarking), `2001:10::/28` & `2001:20::/28` (ORCHID), **IPv4-mapped `::ffff:0:0/96`**, **SIIT IPv4-translated `::ffff:0:0:0/96`**, **deprecated IPv4-compatible `::/96`**, **6to4 `2002::/16`** (recursively checks embedded IPv4), **Teredo `2001:0000::/32`**, and **NAT64 `64:ff9b::/96` / `64:ff9b:1::/48`** (recursively checks embedded IPv4).
 
 ---
 
@@ -86,7 +86,7 @@ VERSO_HTTPS_GATEWAY=http://127.0.0.1:<port>/__verso_tls__/<token>
 
 ```sh
 # Inside a Verso sandbox launched with:
-#   verso run --secret OPENAI_API_KEY@api.openai.com/v1 -- ...
+#   verso run -s OPENAI_API_KEY@api.openai.com/v1/ -- ...
 export OPENAI_BASE_URL="$VERSO_HTTPS_GATEWAY/api.openai.com/v1"
 curl -sS "$OPENAI_BASE_URL/chat/completions" \
   -H "Authorization: Bearer $OPENAI_API_KEY" \
@@ -94,7 +94,7 @@ curl -sS "$OPENAI_BASE_URL/chat/completions" \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}'
 ```
 
-Even if the sandboxed agent runs `env`, prints `$OPENAI_API_KEY`, or sends `$OPENAI_API_KEY` to an allowed non-matching path (`/v1/../admin`, `/other`) or a non-credential header (`X-Echo`), it only ever sees `VERSO_SECRET_OPENAI_API_KEY_<16-hex>`. Furthermore, `SecretInjectionRule::real_value` is annotated `#[serde(default, skip_serializing)]`, so it is never serialized into worker policy JSON.
+Even if the sandboxed agent runs `env`, prints `$OPENAI_API_KEY`, or sends `$OPENAI_API_KEY` to an allowed non-matching path (`/v1/../admin`, `/other`) or a non-credential header (`X-Echo`), it only ever sees `VERSO_SECRET_OPENAI_API_KEY_<24-hex>`. Furthermore, `SecretInjectionRule::real_value` is annotated `#[serde(default, skip_serializing)]`, so it is never serialized into worker policy JSON.
 
 ---
 

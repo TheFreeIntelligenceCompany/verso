@@ -72,10 +72,8 @@ impl Default for RuntimeConfig {
         let _ = std::fs::File::open("/dev/urandom")
             .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut rnd));
         let tag = u64::from_le_bytes(rnd);
-        let scratch_root = std::env::temp_dir().join(format!(
-            "verso-rt-{}-{seq}-{tag:016x}",
-            std::process::id()
-        ));
+        let scratch_root =
+            std::env::temp_dir().join(format!("verso-rt-{}-{seq}-{tag:016x}", std::process::id()));
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
@@ -98,33 +96,41 @@ impl Default for RuntimeConfig {
 struct BucketPool {
     free: Mutex<VecDeque<String>>,
     cvar: Condvar,
+    next_quarantine: AtomicU64,
 }
 
 impl BucketPool {
     fn new(count: usize) -> Self {
-        let mut q = VecDeque::with_capacity(count);
-        for i in 0..count.max(1) {
+        let n = count.max(1);
+        let mut q = VecDeque::with_capacity(n);
+        for i in 0..n {
             q.push_back(format!("s{i}"));
         }
         Self {
             free: Mutex::new(q),
             cvar: Condvar::new(),
+            next_quarantine: AtomicU64::new(1),
         }
     }
 
     fn acquire(&self) -> String {
-        let mut q = self.free.lock().unwrap();
+        let mut q = self.free.lock().unwrap_or_else(|e| e.into_inner());
         while q.is_empty() {
-            q = self.cvar.wait(q).unwrap();
+            q = self.cvar.wait(q).unwrap_or_else(|e| e.into_inner());
         }
         q.pop_front().unwrap()
     }
 
     fn release(&self, bucket: String) {
-        let mut q = self.free.lock().unwrap();
+        let mut q = self.free.lock().unwrap_or_else(|e| e.into_inner());
         // LIFO keeps the hottest precompiled Seatbelt bucket at the front!
         q.push_front(bucket);
         self.cvar.notify_one();
+    }
+
+    fn alloc_disjoint_quarantine_bucket(&self) -> String {
+        let qid = self.next_quarantine.fetch_add(1, Ordering::Relaxed);
+        format!("q{qid}")
     }
 }
 
@@ -195,16 +201,14 @@ impl VersoRuntime {
         let warm_pool = if config.warm_pool_size > 0 && mux_nfs.is_none() {
             if let Some(ref bin) = worker_bin {
                 let pool_root = config.scratch_root.join("warm-pool");
-                match WarmWorkerPool::start(
+                WarmWorkerPool::start(
                     bin.clone(),
                     pool_root,
                     None,
                     config.warm_pool_size,
                     SandboxPolicy::strict(),
-                ) {
-                    Ok(pool) => Some(pool),
-                    Err(_) => None,
-                }
+                )
+                .ok()
             } else {
                 None
             }
@@ -319,7 +323,6 @@ impl VersoRuntime {
         }
 
         let id = format!("sb-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-        self.governor.record_sandbox_created();
 
         // Register in the SINGLE multiplexed egress broker (zero per-sandbox listener threads!)
         let egress_lease = if !policy.network.allowed_domains.is_empty()
@@ -362,12 +365,19 @@ impl VersoRuntime {
 
         let shared_vfs = Arc::new(RwLock::new(vfs));
         // MicroVMs execute over vsock-synced private in-VM tmpfs; skip host EagerCow/NFS mounts!
+        let sb_dir = self.scratch_root.join(&id);
         let eager_ws = if policy.tier == IsolationTier::NativeKernel
             && policy.fs_mode == FsBridgeMode::EagerCow
         {
-            let ws_dir = self.scratch_root.join(&id).join("ws");
-            let vfs_guard = shared_vfs.read().unwrap();
-            Some(MaterializedWorkspace::materialize(&vfs_guard, ws_dir, true)?)
+            let ws_dir = sb_dir.join("ws");
+            let vfs_guard = shared_vfs.read().unwrap_or_else(|e| e.into_inner());
+            match MaterializedWorkspace::materialize(&vfs_guard, ws_dir, true) {
+                Ok(ws) => Some(ws),
+                Err(e) => {
+                    let _ = verso_vfs::safe_fs::safe_remove_tree_nofollow(&sb_dir);
+                    return Err(e.into());
+                }
+            }
         } else {
             None
         };
@@ -375,11 +385,20 @@ impl VersoRuntime {
         let nfs_mount = if policy.tier == IsolationTier::NativeKernel
             && policy.fs_mode == FsBridgeMode::VirtualMount
         {
-            let mnt_dir = self.scratch_root.join(&id).join("mnt");
-            Some(NfsMount::mount(Arc::clone(&shared_vfs), mnt_dir, true)?)
+            let mnt_dir = sb_dir.join("mnt");
+            match NfsMount::mount(Arc::clone(&shared_vfs), mnt_dir, true) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    drop(eager_ws);
+                    let _ = verso_vfs::safe_fs::safe_remove_tree_nofollow(&sb_dir);
+                    return Err(e.into());
+                }
+            }
         } else {
             None
         };
+
+        self.governor.record_sandbox_created();
 
         Ok(Sandbox {
             id,
@@ -478,7 +497,8 @@ impl Sandbox {
     pub fn restore(&self, name: &str) -> RuntimeResult<()> {
         self.runtime.governor.record_vfs_op();
         self.vfs.write().unwrap().restore(name)?;
-        self.eager_needs_rematerialize.store(true, Ordering::Release);
+        self.eager_needs_rematerialize
+            .store(true, Ordering::Release);
         if let Some(ref mount) = self.nfs_mount {
             mount.reset_inodes();
         }
@@ -525,7 +545,8 @@ impl Sandbox {
     pub fn delete(&self, path: &str) -> RuntimeResult<()> {
         self.runtime.governor.record_vfs_op();
         self.vfs.write().unwrap().remove(path)?;
-        self.eager_needs_rematerialize.store(true, Ordering::Release);
+        self.eager_needs_rematerialize
+            .store(true, Ordering::Release);
         Ok(())
     }
 
@@ -597,7 +618,15 @@ impl Sandbox {
         }
 
         if self.policy.tier != IsolationTier::NativeKernel {
-            return Err(RuntimeError::Sys(SysError::UnsupportedTier(self.policy.tier)));
+            return Err(RuntimeError::Sys(SysError::UnsupportedTier(
+                self.policy.tier,
+            )));
+        }
+
+        if self.policy.fs_mode == FsBridgeMode::VirtualOnly {
+            return Err(RuntimeError::Sys(SysError::ConfinementFailed(
+                "FsBridgeMode::VirtualOnly prohibits OS process execution (use in-process VFS tools or HybridCow/EagerCow/VirtualMount)".into(),
+            )));
         }
 
         // Path 1: Dedicated per-sandbox Virtual Mount (`FsBridgeMode::VirtualMount`)
@@ -626,12 +655,15 @@ impl Sandbox {
         if let Some(ref mut ws) = self.eager_ws {
             self.runtime.governor.record_cold_exec();
             {
-                let g = self.vfs.read().unwrap();
-                if self.eager_needs_rematerialize.swap(false, Ordering::AcqRel) {
-                    self.eager_vfs_dirty.store(false, Ordering::Release);
+                let g = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+                if self.eager_needs_rematerialize.load(Ordering::Acquire) {
                     ws.reset_from_vfs(&g)?;
-                } else if self.eager_vfs_dirty.swap(false, Ordering::AcqRel) {
+                    self.eager_needs_rematerialize
+                        .store(false, Ordering::Release);
+                    self.eager_vfs_dirty.store(false, Ordering::Release);
+                } else if self.eager_vfs_dirty.load(Ordering::Acquire) {
                     ws.sync_from_vfs(&g)?;
+                    self.eager_vfs_dirty.store(false, Ordering::Release);
                 }
             }
             let seq = self.runtime.next_id.fetch_add(1, Ordering::Relaxed);
@@ -706,6 +738,8 @@ impl Sandbox {
             && self.egress_lease.is_none()
             && !self.policy.network.allow_direct_network
             && !self.policy.network.allow_loopback
+            && self.policy.network.proxy_port.is_none()
+            && self.policy.network.proxy_socket_path.is_none()
             && self.policy.fs.read_only_paths.is_empty()
             && self.policy.fs.read_write_paths.is_empty()
             && self.policy.fs.allow_system_toolchain == strict_ref.fs.allow_system_toolchain
@@ -716,9 +750,7 @@ impl Sandbox {
             && self.policy.limits.max_pids == strict_ref.limits.max_pids
             && self.policy.limits.background_qos == strict_ref.limits.background_qos;
 
-        if warm_eligible
-            && let Some(ref pool) = self.runtime.warm_pool
-        {
+        if warm_eligible && let Some(ref pool) = self.runtime.warm_pool {
             self.runtime.governor.record_warm_hit();
             let mut worker = pool.take_pristine()?;
             let mut mat = {
@@ -739,8 +771,11 @@ impl Sandbox {
                 stdin,
             };
             let out = worker.exec_once(&req)?;
+            // Kill & reap entire worker process group BEFORE host reverse-sync so no
+            // background child can race `sync_back_to_vfs`!
+            worker.kill_and_reap();
             {
-                let mut g = self.vfs.write().unwrap();
+                let mut g = self.vfs.write().unwrap_or_else(|e| e.into_inner());
                 mat.sync_back_to_vfs(&mut g)?;
             }
             drop(worker);
@@ -750,7 +785,10 @@ impl Sandbox {
         // Path 4: Direct precompiled kernel execution on a transient selective CoW workspace
         self.runtime.governor.record_cold_exec();
         let seq = self.runtime.next_id.fetch_add(1, Ordering::Relaxed);
-        let run_dir = self.runtime.scratch_root.join(format!("{}-exec-{seq}", self.id));
+        let run_dir = self
+            .runtime
+            .scratch_root
+            .join(format!("{}-exec-{seq}", self.id));
         let _run_guard = TempTreeGuard(run_dir.clone());
         let tmp_dir = run_dir.join("tmp");
         fs::create_dir_all(&tmp_dir)?;
@@ -850,10 +888,11 @@ fn collect_dir_rec(
     total_bytes: &mut usize,
     depth: usize,
 ) -> RuntimeResult<()> {
-    if depth > 64 {
-        return Err(RuntimeError::Sys(SysError::ConfinementFailed(
-            "workspace directory nesting depth exceeds microVM sync limit (64)".into(),
-        )));
+    if depth >= verso_vm::MAX_PATH_DEPTH {
+        return Err(RuntimeError::Sys(SysError::ConfinementFailed(format!(
+            "workspace directory nesting depth exceeds microVM sync limit ({})",
+            verso_vm::MAX_PATH_DEPTH
+        ))));
     }
     let names = vfs.list_dir_names(dir)?;
     for name in names {
@@ -881,6 +920,15 @@ fn collect_dir_rec(
                 collect_dir_rec(vfs, &rel, out, total_bytes, depth + 1)?;
             }
             verso_vfs::FileType::File => {
+                let sz = usize::try_from(meta.size).unwrap_or(usize::MAX);
+                if sz > verso_vm::MAX_VM_FILE_BYTES
+                    || total_bytes.saturating_add(sz) > verso_vm::MAX_SYNC_TOTAL_BYTES
+                {
+                    return Err(RuntimeError::Sys(SysError::ConfinementFailed(format!(
+                        "workspace size exceeds microVM sync budget ({} bytes)",
+                        verso_vm::MAX_SYNC_TOTAL_BYTES
+                    ))));
+                }
                 let bytes = vfs.read_bytes(&rel)?;
                 if bytes.len() > verso_vm::MAX_VM_FILE_BYTES
                     || total_bytes.saturating_add(bytes.len()) > verso_vm::MAX_SYNC_TOTAL_BYTES
@@ -956,11 +1004,13 @@ impl Drop for BucketLeaseGuard<'_> {
             // 1. Immediately invalidate all NFSv3 handles for this lease (-> NFS3ERR_STALE)
             self.mux.unbind_lease(&bucket, &self.lease_name);
             // 2. Clean per-lease tmp using O_NOFOLLOW (never follows a symlink to host!)
+            //    If teardown still fails unexpectedly, release a disjoint `q{id}` bucket so
+            //    we NEVER collide with an active `s0..sN` Seatbelt bucket!
             if verso_vfs::safe_fs::safe_remove_tree_nofollow(&self.tmp_dir).is_ok() {
                 self.runtime.buckets.release(bucket);
             } else {
-                let fresh_id = self.runtime.next_id.fetch_add(1, Ordering::Relaxed);
-                self.runtime.buckets.release(format!("s{fresh_id}"));
+                let fresh = self.runtime.buckets.alloc_disjoint_quarantine_bucket();
+                self.runtime.buckets.release(fresh);
             }
         }
     }

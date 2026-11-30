@@ -41,10 +41,7 @@ struct AgentOutcome {
 
 /// Create a self-contained starter repository in a temporary directory.
 fn create_demo_repo() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!(
-        "verso-rust-example-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("verso-rust-example-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("modules"))?;
 
@@ -113,7 +110,9 @@ fn llm_propose_pricing_fix(candidate_idx: usize) -> (&'static str, &'static str)
     }
 }
 
-fn collect_modified_files(sb: &Sandbox) -> Result<Vec<(String, Vec<u8>)>, Box<dyn std::error::Error>> {
+type ModifiedFile = (String, Vec<u8>);
+
+fn collect_modified_files(sb: &Sandbox) -> Result<Vec<ModifiedFile>, Box<dyn std::error::Error>> {
     let mut out = Vec::new();
     for change in sb.diff() {
         if matches!(change.kind, ChangeKind::Created | ChangeKind::Modified) {
@@ -281,7 +280,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if merged_files.contains_key("pricing.sh") {
                 continue;
             }
-            println!("  Selected bugfix winner: {} ({})", outcome.agent_id, outcome.note);
+            println!(
+                "  Selected bugfix winner: {} ({})",
+                outcome.agent_id, outcome.note
+            );
         } else {
             refactor_passed += 1;
         }
@@ -316,7 +318,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         verify.stdout_str(),
         verify.stderr_str()
     );
-    println!("Integration sandbox verified: {}", verify.stdout_str().trim());
+    println!(
+        "Integration sandbox verified: {}",
+        verify.stdout_str().trim()
+    );
 
     // 8. Host directory is STILL completely untouched before commit_to_host()!
     let host_before = fs::read_to_string(repo_dir.join("pricing.sh"))?;

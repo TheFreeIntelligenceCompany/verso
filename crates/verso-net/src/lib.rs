@@ -96,9 +96,42 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
     if (segs[0] & 0xffc0) == 0xfe80 {
         return true;
     }
+    // Deprecated site-local fec0::/10 (RFC 3879)
+    if (segs[0] & 0xffc0) == 0xfec0 {
+        return true;
+    }
+    // Discard-Only 100::/64 (RFC 6666)
+    if segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 {
+        return true;
+    }
+    // Documentation 2001:db8::/32, Benchmarking 2001:2::/48, ORCHID 2001:10::/28 & 2001:20::/28
+    if segs[0] == 0x2001
+        && (segs[1] == 0x0db8
+            || (segs[1] == 0x0002 && segs[2] == 0)
+            || (segs[1] & 0xfff0) == 0x0010
+            || (segs[1] & 0xfff0) == 0x0020)
+    {
+        return true;
+    }
     // IPv4-mapped ::ffff:0:0/96 -> recursively validate embedded IPv4!
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_forbidden_v4(v4);
+    }
+    // IPv4-translated SIIT ::ffff:0:0:0/96 (RFC 2765) -> validate embedded IPv4!
+    if segs[0] == 0
+        && segs[1] == 0
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0xffff
+        && segs[5] == 0
+    {
+        let embedded = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_forbidden_v4(embedded);
     }
     // Deprecated IPv4-compatible ::/96 (::a.b.c.d) -> validate embedded IPv4!
     if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0
@@ -125,15 +158,19 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
     if segs[0] == 0x2001 && segs[1] == 0x0000 {
         return true;
     }
-    // NAT64 well-known prefix 64:ff9b::/96 or local-use 64:ff9b:1::/48
+    // Local-use NAT64 64:ff9b:1::/48 (RFC 8215) is non-globally-routable -> block unconditionally!
+    // Well-known NAT64 64:ff9b::/96 -> validate embedded IPv4; block all other 64:ff9b::/32.
     if segs[0] == 0x0064 && segs[1] == 0xff9b {
-        let embedded = Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            (segs[6] & 0xff) as u8,
-            (segs[7] >> 8) as u8,
-            (segs[7] & 0xff) as u8,
-        );
-        return is_forbidden_v4(embedded);
+        if segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0 {
+            let embedded = Ipv4Addr::new(
+                (segs[6] >> 8) as u8,
+                (segs[6] & 0xff) as u8,
+                (segs[7] >> 8) as u8,
+                (segs[7] & 0xff) as u8,
+            );
+            return is_forbidden_v4(embedded);
+        }
+        return true;
     }
     false
 }
@@ -207,11 +244,28 @@ pub struct MessageBus {
 }
 
 impl MessageBus {
-    pub fn publish(&self, channel: &str, from: String, body: String) -> Result<BusMessage, &'static str> {
+    fn msg_mem_bytes(msg: &BusMessage) -> usize {
+        msg.body
+            .len()
+            .saturating_add(msg.from.len())
+            .saturating_add(msg.channel.len())
+            .saturating_add(std::mem::size_of::<BusMessage>())
+    }
+
+    pub fn publish(
+        &self,
+        channel: &str,
+        from: String,
+        body: String,
+    ) -> Result<BusMessage, &'static str> {
         let body_len = body.len();
         if body_len > MAX_BUS_BODY_BYTES {
             return Err("bus message exceeds maximum size");
         }
+        let msg_bytes = body_len
+            .saturating_add(from.len())
+            .saturating_add(channel.len())
+            .saturating_add(std::mem::size_of::<BusMessage>());
         let mut st_guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let st = &mut *st_guard;
         // If at channel cap, evict the stalest idle channel (lowest latest seq) so
@@ -228,12 +282,12 @@ impl MessageBus {
             };
             if let Some(evicted_q) = st.channels.remove(&evict_key) {
                 for m in evicted_q {
-                    st.total_bytes = st.total_bytes.saturating_sub(m.body.len());
+                    st.total_bytes = st.total_bytes.saturating_sub(Self::msg_mem_bytes(&m));
                 }
             }
         }
         // Evict oldest messages across channels if global memory cap would be exceeded
-        while st.total_bytes.saturating_add(body_len) > MAX_BUS_TOTAL_BYTES {
+        while st.total_bytes.saturating_add(msg_bytes) > MAX_BUS_TOTAL_BYTES {
             let oldest_ch = st
                 .channels
                 .iter()
@@ -247,7 +301,7 @@ impl MessageBus {
             if let Some(q) = st.channels.get_mut(&ch_key)
                 && let Some(evicted) = q.pop_front()
             {
-                st.total_bytes = st.total_bytes.saturating_sub(evicted.body.len());
+                st.total_bytes = st.total_bytes.saturating_sub(Self::msg_mem_bytes(&evicted));
                 empty = q.is_empty();
             }
             if empty {
@@ -271,9 +325,9 @@ impl MessageBus {
         if q.len() >= MAX_BUS_MSGS_PER_CHANNEL
             && let Some(old) = q.pop_front()
         {
-            st.total_bytes = st.total_bytes.saturating_sub(old.body.len());
+            st.total_bytes = st.total_bytes.saturating_sub(Self::msg_mem_bytes(&old));
         }
-        st.total_bytes = st.total_bytes.saturating_add(body_len);
+        st.total_bytes = st.total_bytes.saturating_add(Self::msg_mem_bytes(&msg));
         q.push_back(msg.clone());
         self.cvar.notify_all();
         Ok(msg)
@@ -442,7 +496,13 @@ impl EgressBroker {
                 if let Ok(mut stream) = incoming {
                     if conns_bg.fetch_add(1, Ordering::AcqRel) >= MAX_BROKER_CONNS {
                         conns_bg.fetch_sub(1, Ordering::AcqRel);
-                        let _ = send_error(&mut stream, 503, "Service Unavailable", "broker connection limit reached");
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+                        let _ = send_error(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            "broker connection limit reached",
+                        );
                         continue;
                     }
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(35)));
@@ -483,7 +543,13 @@ impl EgressBroker {
                     if let Ok(mut stream) = incoming {
                         if conns_u.fetch_add(1, Ordering::AcqRel) >= MAX_BROKER_CONNS {
                             conns_u.fetch_sub(1, Ordering::AcqRel);
-                            let _ = send_error(&mut stream, 503, "Service Unavailable", "broker connection limit reached");
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+                            let _ = send_error(
+                                &mut stream,
+                                503,
+                                "Service Unavailable",
+                                "broker connection limit reached",
+                            );
                             continue;
                         }
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(35)));
@@ -551,14 +617,15 @@ impl EgressBroker {
         }
     }
 
-    /// Register a sandbox policy in O(1) with a 128-bit OS-random bearer token.
-    pub fn register(self: &Arc<Self>, policy: NetworkPolicy) -> EgressLease {
+    /// Register a sandbox policy in O(1) with a 128-bit CSPRNG bearer token.
+    pub fn register(self: &Arc<Self>, mut policy: NetworkPolicy) -> EgressLease {
         let seq = self.token_seq.fetch_add(1, Ordering::Relaxed);
-        let token = generate_random_token(seq);
-        self.policies
-            .write()
-            .unwrap()
-            .insert(token.clone(), policy);
+        let token = generate_random_token();
+        if policy.bus_sender_id.is_none() {
+            // Non-secret sender ID so MessageBus never leaks any prefix of the bearer token!
+            policy.bus_sender_id = Some(format!("sb-anon-{seq}"));
+        }
+        self.policies.write().unwrap().insert(token.clone(), policy);
         EgressLease {
             broker: Arc::clone(self),
             token,
@@ -622,20 +689,46 @@ impl EgressProxy {
         let bus = Arc::new(MessageBus::default());
 
         let stop_bg = Arc::clone(&stop);
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let conns_bg = Arc::clone(&active_conns);
         let handle = thread::spawn(move || {
             for incoming in listener.incoming() {
                 if stop_bg.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Ok(stream) = incoming {
+                if let Ok(mut stream) = incoming {
+                    if conns_bg.fetch_add(1, Ordering::AcqRel) >= MAX_BROKER_CONNS {
+                        conns_bg.fetch_sub(1, Ordering::AcqRel);
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+                        let _ = send_error(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            "proxy connection limit reached",
+                        );
+                        continue;
+                    }
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                     let pol = Arc::clone(&policy);
                     let tbl = Arc::clone(&empty);
                     let b = Arc::clone(&bus);
-                    thread::spawn(move || {
-                        let _ = handle_broker_client(stream, &tbl, &b, Some(&pol));
-                    });
+                    let c = Arc::clone(&conns_bg);
+                    if thread::Builder::new()
+                        .spawn(move || {
+                            struct ConnGuard(Arc<AtomicUsize>);
+                            impl Drop for ConnGuard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            }
+                            let _guard = ConnGuard(c);
+                            let _ = handle_broker_client(stream, &tbl, &b, Some(&pol));
+                        })
+                        .is_err()
+                    {
+                        conns_bg.fetch_sub(1, Ordering::AcqRel);
+                    }
                 }
             }
         });
@@ -666,19 +759,14 @@ impl Drop for EgressProxy {
     }
 }
 
-fn generate_random_token(seq: u64) -> String {
+/// Generate a cryptographically secure 128-bit bearer token using the OS CSPRNG
+/// via `rustls`'s `ring` provider (fail-closed across macOS, Linux, and Windows).
+fn generate_random_token() -> String {
     let mut rand_bytes = [0u8; 16];
-    let got_os_rand = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut rand_bytes))
-        .is_ok();
-    if !got_os_rand {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        rand_bytes[..8].copy_from_slice(&seq.to_le_bytes());
-        rand_bytes[8..].copy_from_slice(&(nanos as u64).to_le_bytes());
-    }
+    rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut rand_bytes)
+        .expect("OS CSPRNG unavailable for bearer token generation");
     let mut hex = String::with_capacity(36);
     hex.push_str("vrs_");
     for b in &rand_bytes {
@@ -757,7 +845,7 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
         }
     }
     let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
@@ -795,21 +883,104 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, max_len: usize) -> io::Result<O
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
-/// Reject path-traversal attempts (`/v1/../admin`, `/v1/%2e%2e/admin`, `/v1/..#`, backslashes)
-/// before matching `allowed_path_prefixes`.
+/// RFC 9110 §5.6.2 `tchar` check for HTTP methods and header field names.
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Reject bare `\r`, `\n`, `\0`, DEL (`0x7F`), and other C0 CTLs (except HTAB) in header values.
+fn is_safe_header_value(s: &str) -> bool {
+    !s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
+/// Format an upstream `Host` header value, re-bracketing IPv6 literals per RFC 9110.
+fn format_host_header(host: &str, port: u16, default_port: u16) -> String {
+    let bare = host.trim_matches(|c| c == '[' || c == ']');
+    let h = if bare.contains(':') {
+        format!("[{bare}]")
+    } else {
+        bare.to_string()
+    };
+    if port == default_port {
+        h
+    } else {
+        format!("{h}:{port}")
+    }
+}
+
+/// Strip trailing CRLF or LF and reject any embedded bare `\r` or `\0` inside the line.
+fn strip_line_eol_strict(line: &str) -> Option<&str> {
+    let stripped = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line);
+    if stripped.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return None;
+    }
+    Some(stripped)
+}
+
+/// Reject path-traversal, path-parameter (`..;`), double-encoding (`%25`), NUL (`%00`),
+/// fragment (`#`), empty/double-slash (`//`), and dot-prefixed segments before matching
+/// `allowed_path_prefixes`.
 fn is_safe_canonical_path(path: &str) -> bool {
-    if !path.starts_with('/') || path.contains('\\') || path.contains('\0') {
+    if !path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('#')
+        || path.contains(';')
+        || path.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+    {
         return false;
     }
     let lower = path.to_ascii_lowercase();
-    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%25")
+        || lower.contains("%00")
+        || lower.contains("//")
+    {
         return false;
     }
-    let path_only = lower
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(&lower);
-    !path_only.split('/').any(|seg| seg == ".." || seg == ".")
+    let path_only = lower.split('?').next().unwrap_or(&lower);
+    !path_only
+        .split('/')
+        .any(|seg| seg == ".." || seg == "." || seg.starts_with(".."))
+}
+
+/// Segment-boundary-safe prefix check (`/v1` matches `/v1`, `/v1/...`, `/v1?...`, NOT `/v1admin`).
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    if prefix.ends_with('/') {
+        path.starts_with(prefix)
+    } else {
+        path == prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'))
+    }
 }
 
 /// Only substitute secret placeholders inside designated credential headers (anti-reflection!).
@@ -827,20 +998,35 @@ fn handle_broker_client<S: BrokerStream>(
     bus: &MessageBus,
     fixed_policy: Option<&NetworkPolicy>,
 ) -> io::Result<()> {
+    let header_deadline = Instant::now() + Duration::from_secs(15);
     let mut reader = BufReader::new(client.try_clone_stream()?);
     let request_line = match read_line_bounded(&mut reader, 8192) {
         Ok(Some(l)) => l,
         Ok(None) => return Ok(()),
         Err(_) => return send_error(&mut client, 414, "URI Too Long", "request line too long"),
     };
-
-    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    let Some(req_clean) = strip_line_eol_strict(&request_line) else {
+        return send_error(
+            &mut client,
+            400,
+            "Bad Request",
+            "invalid control bytes in request line",
+        );
+    };
+    let parts: Vec<&str> = req_clean.split(' ').collect();
     if parts.len() != 3 {
         return send_error(&mut client, 400, "Bad Request", "malformed request line");
     }
     let method = parts[0];
     let target = parts[1];
     let version = parts[2];
+    if !is_http_token(method)
+        || target.is_empty()
+        || target.bytes().any(|b| b <= 0x20 || b >= 0x7f || b == b'#')
+        || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+    {
+        return send_error(&mut client, 400, "Bad Request", "invalid HTTP request line");
+    }
 
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut total_hdr_bytes = request_line.len();
@@ -848,15 +1034,28 @@ fn handle_broker_client<S: BrokerStream>(
     let mut headers_complete = false;
 
     loop {
+        if Instant::now() >= header_deadline {
+            return send_error(&mut client, 408, "Request Timeout", "header read timeout");
+        }
         let remaining = MAX_HEADER_BYTES.saturating_sub(total_hdr_bytes);
         if remaining == 0 {
-            return send_error(&mut client, 431, "Request Header Fields Too Large", "headers too large");
+            return send_error(
+                &mut client,
+                431,
+                "Request Header Fields Too Large",
+                "headers too large",
+            );
         }
         let line = match read_line_bounded(&mut reader, remaining) {
             Ok(Some(l)) => l,
             Ok(None) => break,
             Err(_) => {
-                return send_error(&mut client, 431, "Request Header Fields Too Large", "headers too large");
+                return send_error(
+                    &mut client,
+                    431,
+                    "Request Header Fields Too Large",
+                    "headers too large",
+                );
             }
         };
         if line == "\r\n" || line == "\n" {
@@ -864,18 +1063,52 @@ fn handle_broker_client<S: BrokerStream>(
             break;
         }
         total_hdr_bytes += line.len();
-        let Some((k, v)) = line.trim_end_matches(&['\r', '\n'][..]).split_once(':') else {
+        let Some(clean_line) = strip_line_eol_strict(&line) else {
+            return send_error(
+                &mut client,
+                400,
+                "Bad Request",
+                "invalid control bytes in header",
+            );
+        };
+        // RFC 9112 §5.1: reject obs-fold (leading whitespace) and whitespace before ':'
+        if clean_line.starts_with([' ', '\t']) {
+            return send_error(
+                &mut client,
+                400,
+                "Bad Request",
+                "obs-fold headers are forbidden",
+            );
+        }
+        let Some((k, v)) = clean_line.split_once(':') else {
             return send_error(&mut client, 400, "Bad Request", "malformed header");
         };
-        let key = k.trim().to_string();
-        let val = v.trim().to_string();
+        if !is_http_token(k) {
+            return send_error(&mut client, 400, "Bad Request", "invalid header name");
+        }
+        let val = v.trim_matches(|c| c == ' ' || c == '\t');
+        if !is_safe_header_value(val) {
+            return send_error(&mut client, 400, "Bad Request", "invalid header value");
+        }
+        let key = k.to_string();
+        let val = val.to_string();
         if key.eq_ignore_ascii_case("content-length") {
             // RFC 9110 §8.6: Content-Length = 1*DIGIT (reject signed "+2", spaces, etc.)
             if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                return send_error(&mut client, 400, "Bad Request", "invalid Content-Length header");
+                return send_error(
+                    &mut client,
+                    400,
+                    "Bad Request",
+                    "invalid Content-Length header",
+                );
             }
             let Ok(parsed) = val.parse::<usize>() else {
-                return send_error(&mut client, 400, "Bad Request", "invalid Content-Length header");
+                return send_error(
+                    &mut client,
+                    400,
+                    "Bad Request",
+                    "invalid Content-Length header",
+                );
             };
             content_lengths.push(parsed);
         }
@@ -888,7 +1121,12 @@ fn handle_broker_client<S: BrokerStream>(
 
     // Reject duplicate conflicting Content-Length headers, unsupported Transfer-Encoding, and CL+TE smuggling
     if content_lengths.len() > 1 && content_lengths.iter().any(|&v| v != content_lengths[0]) {
-        return send_error(&mut client, 400, "Bad Request", "conflicting Content-Length headers");
+        return send_error(
+            &mut client,
+            400,
+            "Bad Request",
+            "conflicting Content-Length headers",
+        );
     }
     let te_values: Vec<&str> = headers
         .iter()
@@ -948,23 +1186,46 @@ fn handle_broker_client<S: BrokerStream>(
                 &mut client,
                 403,
                 "Forbidden",
-                &format!("bus channel '{}' not authorized for this sandbox", bus_route.channel),
+                &format!(
+                    "bus channel '{}' not authorized for this sandbox",
+                    bus_route.channel
+                ),
             );
         }
 
         if method.eq_ignore_ascii_case("POST") {
-            let body = match read_request_body(&mut reader, &content_lengths, is_chunked) {
-                Ok(b) if b.len() <= MAX_BUS_BODY_BYTES => b,
-                Ok(_) | Err(413) => {
-                    return send_error(&mut client, 413, "Payload Too Large", "bus message too large");
+            let body = match read_request_body(
+                &mut reader,
+                &content_lengths,
+                is_chunked,
+                MAX_BUS_BODY_BYTES,
+            ) {
+                Ok(b) => b,
+                Err(413) => {
+                    return send_error(
+                        &mut client,
+                        413,
+                        "Payload Too Large",
+                        "bus message too large",
+                    );
                 }
-                Err(code) => return send_error(&mut client, code, "Bad Request", "invalid bus body"),
+                Err(code) => {
+                    return send_error(&mut client, code, "Bad Request", "invalid bus body");
+                }
             };
+            let body_str = String::from_utf8_lossy(&body).into_owned();
+            if body_str.len() > MAX_BUS_BODY_BYTES {
+                return send_error(
+                    &mut client,
+                    413,
+                    "Payload Too Large",
+                    "bus message too large",
+                );
+            }
             let sender = policy
                 .bus_sender_id
                 .clone()
-                .unwrap_or_else(|| bus_route.token.chars().take(12).collect());
-            let body_str = String::from_utf8_lossy(&body).into_owned();
+                .unwrap_or_else(|| "sb-anonymous".to_string());
             let msg = match bus.publish(&bus_route.channel, sender, body_str) {
                 Ok(m) => m,
                 Err(reason) => return send_error(&mut client, 429, "Too Many Requests", reason),
@@ -988,7 +1249,12 @@ fn handle_broker_client<S: BrokerStream>(
             client.flush()?;
             return Ok(());
         } else {
-            return send_error(&mut client, 405, "Method Not Allowed", "use GET or POST on bus channel");
+            return send_error(
+                &mut client,
+                405,
+                "Method Not Allowed",
+                "use GET or POST on bus channel",
+            );
         }
     }
 
@@ -1031,28 +1297,33 @@ fn handle_broker_client<S: BrokerStream>(
                 Err(reason) => return send_error(&mut client, 403, "Forbidden", &reason),
             };
 
-        let body = match read_request_body(&mut reader, &content_lengths, is_chunked) {
-            Ok(b) => b,
-            Err(413) => {
-                return send_error(&mut client, 413, "Payload Too Large", "request body too large");
-            }
-            Err(code) => {
-                return send_error(&mut client, code, "Bad Request", "invalid or oversized request body");
-            }
-        };
-
-        let server_name =
-            match rustls::pki_types::ServerName::try_from(tls_route.host.clone()) {
-                Ok(s) => s,
-                Err(_) => {
+        let body =
+            match read_request_body(&mut reader, &content_lengths, is_chunked, MAX_BODY_BYTES) {
+                Ok(b) => b,
+                Err(413) => {
                     return send_error(
                         &mut client,
-                        400,
+                        413,
+                        "Payload Too Large",
+                        "request body too large",
+                    );
+                }
+                Err(code) => {
+                    return send_error(
+                        &mut client,
+                        code,
                         "Bad Request",
-                        "invalid TLS SNI hostname",
+                        "invalid or oversized request body",
                     );
                 }
             };
+
+        let server_name = match rustls::pki_types::ServerName::try_from(tls_route.host.clone()) {
+            Ok(s) => s,
+            Err(_) => {
+                return send_error(&mut client, 400, "Bad Request", "invalid TLS SNI hostname");
+            }
+        };
 
         let tcp = match TcpStream::connect_timeout(&pinned_addr, Duration::from_secs(10)) {
             Ok(s) => s,
@@ -1067,22 +1338,23 @@ fn handle_broker_client<S: BrokerStream>(
         };
         let mut tls_stream = rustls::StreamOwned::new(tls_conn, tcp);
 
-        let host_hdr_val = if tls_route.port == 443 {
-            tls_route.host.clone()
-        } else {
-            format!("{}:{}", tls_route.host, tls_route.port)
-        };
+        let host_hdr_val = format_host_header(&tls_route.host, tls_route.port, 443);
         let mut out = format!("{method} {} {version}\r\n", tls_route.path);
         out.push_str(&format!("Host: {host_hdr_val}\r\n"));
         let safe_path = is_safe_canonical_path(&tls_route.path);
+        let hop_headers = collect_connection_hop_headers(&headers);
 
         for (k, v) in &headers {
             if k.eq_ignore_ascii_case("host")
                 || k.eq_ignore_ascii_case("connection")
+                || k.eq_ignore_ascii_case("keep-alive")
+                || k.eq_ignore_ascii_case("upgrade")
+                || k.eq_ignore_ascii_case("te")
                 || k.eq_ignore_ascii_case("proxy-connection")
                 || k.eq_ignore_ascii_case("proxy-authorization")
                 || k.eq_ignore_ascii_case("transfer-encoding")
                 || k.eq_ignore_ascii_case("content-length")
+                || hop_headers.iter().any(|h| k.eq_ignore_ascii_case(h))
             {
                 continue;
             }
@@ -1103,12 +1375,22 @@ fn handle_broker_client<S: BrokerStream>(
         out.push_str("Connection: close\r\n\r\n");
 
         if let Err(e) = tls_stream.write_all(out.as_bytes()) {
-            return send_error(&mut client, 502, "Bad Gateway", &format!("TLS write failed: {e}"));
+            return send_error(
+                &mut client,
+                502,
+                "Bad Gateway",
+                &format!("TLS write failed: {e}"),
+            );
         }
-        if !body.is_empty() {
-            if let Err(e) = tls_stream.write_all(&body) {
-                return send_error(&mut client, 502, "Bad Gateway", &format!("TLS body failed: {e}"));
-            }
+        if !body.is_empty()
+            && let Err(e) = tls_stream.write_all(&body)
+        {
+            return send_error(
+                &mut client,
+                502,
+                "Bad Gateway",
+                &format!("TLS body failed: {e}"),
+            );
         }
         let _ = tls_stream.flush();
 
@@ -1190,15 +1472,22 @@ fn handle_broker_client<S: BrokerStream>(
         client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
         client.flush()?;
 
-        let mut c_read = client.try_clone_stream()?;
+        // Flush any pipelined bytes already buffered in `BufReader` before starting raw tunnel!
+        let buffered = reader.buffer().to_vec();
         let mut u_write = upstream.try_clone()?;
-        let t1 = thread::spawn(move || {
+        if !buffered.is_empty() && u_write.write_all(&buffered).is_err() {
+            return Ok(());
+        }
+        let mut c_read = reader.into_inner();
+        let t1 = thread::Builder::new().spawn(move || {
             let _ = io::copy(&mut c_read, &mut u_write);
             let _ = u_write.shutdown(std::net::Shutdown::Write);
         });
         let _ = io::copy(&mut upstream, &mut client);
         client.shutdown_write();
-        let _ = t1.join();
+        if let Ok(h) = t1 {
+            let _ = h.join();
+        }
         return Ok(());
     }
 
@@ -1249,10 +1538,23 @@ fn handle_broker_client<S: BrokerStream>(
         Err(reason) => return send_error(&mut client, 403, "Forbidden", &reason),
     };
 
-    let body = match read_request_body(&mut reader, &content_lengths, is_chunked) {
+    let body = match read_request_body(&mut reader, &content_lengths, is_chunked, MAX_BODY_BYTES) {
         Ok(b) => b,
+        Err(413) => {
+            return send_error(
+                &mut client,
+                413,
+                "Payload Too Large",
+                "request body too large",
+            );
+        }
         Err(code) => {
-            return send_error(&mut client, code, "Bad Request", "invalid or oversized request body");
+            return send_error(
+                &mut client,
+                code,
+                "Bad Request",
+                "invalid or oversized request body",
+            );
         }
     };
 
@@ -1268,20 +1570,22 @@ fn handle_broker_client<S: BrokerStream>(
     // Plaintext injection is permitted ONLY for explicit local loopback test targets (`allow_private_ips`).
     let allow_plain_http_secret = policy.allow_private_ips && pinned_addr.ip().is_loopback();
 
-    let canonical_host = if port == 80 {
-        host.clone()
-    } else {
-        format!("{host}:{port}")
-    };
+    let canonical_host = format_host_header(&host, port, 80);
     let mut out = format!("{method} {path} {version}\r\nHost: {canonical_host}\r\n");
     let safe_path = is_safe_canonical_path(&path);
+    let hop_headers = collect_connection_hop_headers(&headers);
     for (k, v) in &headers {
-        // Never leak internal proxy credentials or conflicting raw Host headers upstream!
+        // Strip hop-by-hop, proxy auth, framing, and duplicate Host headers before forwarding!
         if k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("connection")
+            || k.eq_ignore_ascii_case("keep-alive")
+            || k.eq_ignore_ascii_case("upgrade")
+            || k.eq_ignore_ascii_case("te")
             || k.eq_ignore_ascii_case("proxy-connection")
             || k.eq_ignore_ascii_case("proxy-authorization")
-            || (is_chunked && k.eq_ignore_ascii_case("transfer-encoding"))
-            || (is_chunked && k.eq_ignore_ascii_case("content-length"))
+            || k.eq_ignore_ascii_case("transfer-encoding")
+            || k.eq_ignore_ascii_case("content-length")
+            || hop_headers.iter().any(|h| k.eq_ignore_ascii_case(h))
         {
             continue;
         }
@@ -1292,7 +1596,7 @@ fn handle_broker_client<S: BrokerStream>(
         };
         out.push_str(&format!("{k}: {val}\r\n"));
     }
-    if is_chunked {
+    if !body.is_empty() || !content_lengths.is_empty() || is_chunked {
         out.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     out.push_str("Connection: close\r\n\r\n");
@@ -1307,6 +1611,31 @@ fn handle_broker_client<S: BrokerStream>(
     Ok(())
 }
 
+fn collect_connection_hop_headers(headers: &[(String, String)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("connection") {
+            for part in v.split(',') {
+                let name = part.trim();
+                if !name.is_empty() {
+                    out.push(name.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn split_authority_and_path(rest: &str) -> (&str, String) {
+    let split_idx = rest.find(['/', '?', '#']);
+    match split_idx {
+        Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], rest[idx..].to_string()),
+        Some(idx) if rest.as_bytes()[idx] == b'?' => (&rest[..idx], format!("/{}", &rest[idx..])),
+        Some(idx) => (&rest[..idx], "/".to_string()),
+        None => (rest, "/".to_string()),
+    }
+}
+
 struct BusRoute {
     token: String,
     channel: String,
@@ -1317,15 +1646,14 @@ struct BusRoute {
 fn parse_bus_target(target: &str) -> Option<Result<BusRoute, &'static str>> {
     let raw_path = if target.starts_with(BUS_GATEWAY_PREFIX) {
         target
-    } else if let Some(rest) = target.strip_prefix("http://") {
+    } else {
+        let rest = target.strip_prefix("http://")?;
         let idx = rest.find('/')?;
         let p = &rest[idx..];
         if !p.starts_with(BUS_GATEWAY_PREFIX) {
             return None;
         }
         p
-    } else {
-        return None;
     };
 
     let Some(after) = raw_path.strip_prefix(BUS_GATEWAY_PREFIX) else {
@@ -1363,12 +1691,16 @@ fn parse_bus_target(target: &str) -> Option<Result<BusRoute, &'static str>> {
                 if k == "after" {
                     after_seq = match v.parse::<u64>() {
                         Ok(n) => n,
-                        Err(_) => return Some(Err("invalid 'after' query parameter (expected u64)")),
+                        Err(_) => {
+                            return Some(Err("invalid 'after' query parameter (expected u64)"));
+                        }
                     };
                 } else if k == "wait_ms" {
                     wait_ms = match v.parse::<u64>() {
                         Ok(n) => n,
-                        Err(_) => return Some(Err("invalid 'wait_ms' query parameter (expected u64)")),
+                        Err(_) => {
+                            return Some(Err("invalid 'wait_ms' query parameter (expected u64)"));
+                        }
                     };
                 }
             }
@@ -1392,15 +1724,14 @@ struct TlsGatewayRoute {
 fn parse_tls_gateway_target(target: &str) -> Option<Result<TlsGatewayRoute, &'static str>> {
     let raw_path = if target.starts_with(TLS_GATEWAY_PREFIX) {
         target
-    } else if let Some(rest) = target.strip_prefix("http://") {
+    } else {
+        let rest = target.strip_prefix("http://")?;
         let idx = rest.find('/')?;
         let p = &rest[idx..];
         if !p.starts_with(TLS_GATEWAY_PREFIX) {
             return None;
         }
         p
-    } else {
-        return None;
     };
 
     let Some(after) = raw_path.strip_prefix(TLS_GATEWAY_PREFIX) else {
@@ -1415,13 +1746,7 @@ fn parse_tls_gateway_target(target: &str) -> Option<Result<TlsGatewayRoute, &'st
     if rest.is_empty() || rest.starts_with('/') {
         return Some(Err("missing upstream host in TLS gateway URL"));
     }
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
-        None => match rest.find('?') {
-            Some(qidx) => (&rest[..qidx], format!("/{}", &rest[qidx..])),
-            None => (rest, "/".to_string()),
-        },
-    };
+    let (authority, path) = split_authority_and_path(rest);
     let (host, port) = match split_host_port(authority, 443) {
         Ok(hp) => hp,
         Err(msg) => return Some(Err(msg)),
@@ -1453,6 +1778,14 @@ fn apply_secret_rules(
     }
     if is_secret_header_allowed(header_name) {
         for rule in &policy.secret_rules {
+            if rule.placeholder.is_empty()
+                || rule
+                    .real_value
+                    .bytes()
+                    .any(|b| b == b'\r' || b == b'\n' || b == 0)
+            {
+                continue;
+            }
             let host_ok = rule.allowed_hosts.iter().any(|h| domain_matches(h, host));
             let method_ok = rule.allowed_methods.is_empty()
                 || rule
@@ -1464,7 +1797,7 @@ fn apply_secret_rules(
                     && rule
                         .allowed_path_prefixes
                         .iter()
-                        .any(|p| path.starts_with(p)));
+                        .any(|p| path_matches_prefix(path, p)));
             if host_ok && method_ok && path_ok && val.contains(&rule.placeholder) {
                 val = val.replace(&rule.placeholder, &rule.real_value);
             }
@@ -1473,19 +1806,53 @@ fn apply_secret_rules(
     val
 }
 
+fn read_exact_incremental<R: Read>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    mut remaining: usize,
+    deadline: Instant,
+) -> Result<(), u16> {
+    let mut chunk = [0u8; 64 * 1024];
+    while remaining > 0 {
+        if Instant::now() >= deadline {
+            return Err(408);
+        }
+        let take = remaining.min(chunk.len());
+        reader.read_exact(&mut chunk[..take]).map_err(|_| 400u16)?;
+        out.extend_from_slice(&chunk[..take]);
+        remaining -= take;
+    }
+    Ok(())
+}
+
 fn read_request_body<R: BufRead>(
     reader: &mut R,
     content_lengths: &[usize],
     is_chunked: bool,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, u16> {
+    let body_deadline = Instant::now() + Duration::from_secs(60);
     if is_chunked {
+        const MAX_CHUNKS: usize = 65_536;
+        const MAX_TRAILER_LINES: usize = 64;
+        const MAX_TRAILER_BYTES: usize = 8 * 1024;
         let mut out = Vec::new();
+        let mut chunks = 0usize;
         loop {
+            if Instant::now() >= body_deadline {
+                return Err(408);
+            }
+            chunks += 1;
+            if chunks > MAX_CHUNKS {
+                return Err(400);
+            }
             let line = match read_line_bounded(reader, 1024) {
                 Ok(Some(l)) => l,
                 _ => return Err(400),
             };
-            let raw_no_eol = line.trim_end_matches(&['\r', '\n'][..]);
+            let Some(raw_no_eol) = strip_line_eol_strict(&line) else {
+                return Err(400);
+            };
             let size_part = raw_no_eol.split(';').next().unwrap_or("");
             // RFC 9112 §7.1: chunk-size = 1*HEXDIG (forbid leading whitespace or non-hex!)
             if size_part.is_empty()
@@ -1496,22 +1863,32 @@ fn read_request_body<R: BufRead>(
             }
             let chunk_len = usize::from_str_radix(size_part.trim_end(), 16).map_err(|_| 400u16)?;
             if chunk_len == 0 {
-                // Consume trailing headers up to the mandatory terminating blank line
+                // Consume bounded trailing headers up to the mandatory terminating blank line
+                let mut t_lines = 0usize;
+                let mut t_bytes = 0usize;
                 loop {
+                    if Instant::now() >= body_deadline {
+                        return Err(408);
+                    }
                     match read_line_bounded(reader, 1024) {
                         Ok(Some(l)) if l == "\r\n" || l == "\n" => break,
-                        Ok(Some(_)) => continue,
+                        Ok(Some(l)) => {
+                            t_lines += 1;
+                            t_bytes = t_bytes.saturating_add(l.len());
+                            if t_lines > MAX_TRAILER_LINES || t_bytes > MAX_TRAILER_BYTES {
+                                return Err(431);
+                            }
+                        }
                         _ => return Err(400),
                     }
                 }
                 break;
             }
-            if out.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
+            if out.len().saturating_add(chunk_len) > max_bytes {
                 return Err(413);
             }
-            let start = out.len();
-            out.resize(start + chunk_len, 0);
-            reader.read_exact(&mut out[start..]).map_err(|_| 400u16)?;
+            // Read incrementally (never pre-allocate huge unreceived chunk buffers!)
+            read_exact_incremental(reader, &mut out, chunk_len, body_deadline)?;
             // Assert mandatory CRLF after chunk payload
             let mut crlf = [0u8; 2];
             reader.read_exact(&mut crlf).map_err(|_| 400u16)?;
@@ -1523,13 +1900,13 @@ fn read_request_body<R: BufRead>(
     }
 
     let content_len = content_lengths.first().copied().unwrap_or(0);
-    if content_len > MAX_BODY_BYTES {
+    if content_len > max_bytes {
         return Err(413);
     }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body).map_err(|_| 400u16)?;
-    }
+    // Read incrementally in bounded 64 KiB chunks so sending `Content-Length: 16777216`
+    // and stalling CANNOT allocate 16 MiB per connection!
+    let mut body = Vec::with_capacity(content_len.min(64 * 1024));
+    read_exact_incremental(reader, &mut body, content_len, body_deadline)?;
     Ok(body)
 }
 
@@ -1583,13 +1960,17 @@ fn parse_http_url(
     target: &str,
     headers: &[(String, String)],
 ) -> Result<(String, u16, String), &'static str> {
-    if let Some(rest) = target.strip_prefix("http://") {
-        let (authority, path) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], rest[idx..].to_string()),
-            None => (rest, "/".to_string()),
-        };
+    if target.len() >= 7 && target[..7].eq_ignore_ascii_case("http://") {
+        let rest = &target[7..];
+        let (authority, path) = split_authority_and_path(rest);
         let (host, port) = split_host_port(authority, 80)?;
         return Ok((host, port, path));
+    }
+    if target.contains("://") {
+        return Err("only http:// scheme is supported for plain HTTP proxy requests");
+    }
+    if !target.starts_with('/') {
+        return Err("origin-form request target must start with '/'");
     }
     let host_hdr = headers
         .iter()
@@ -1654,7 +2035,10 @@ mod tests {
             s.write_all(b"GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n").unwrap();
             let mut resp = String::new();
             let _ = s.read_to_string(&mut resp);
-            assert!(resp.starts_with("HTTP/1.1 403"), "SSRF must be blocked: {resp}");
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "SSRF must be blocked: {resp}"
+            );
         }
 
         // 2. Scoped secret injection (only POST /v1/ gets real key; GET /other does NOT!)
@@ -1679,7 +2063,10 @@ mod tests {
             s.write_all(req.as_bytes()).unwrap();
             let mut resp = String::new();
             let _ = s.read_to_string(&mut resp);
-            assert!(resp.contains("NO_SECRET"), "secret leaked on wrong path: {resp}");
+            assert!(
+                resp.contains("NO_SECRET"),
+                "secret leaked on wrong path: {resp}"
+            );
         }
 
         // Exact matching POST /v1/chat -> real secret injected!
@@ -1711,7 +2098,10 @@ mod tests {
             s.write_all(b"GET /__verso_tls__/vrs_wrong_token/api.openai.com/v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
             let mut resp = String::new();
             let _ = s.read_to_string(&mut resp);
-            assert!(resp.starts_with("HTTP/1.1 407"), "bad token must be rejected: {resp}");
+            assert!(
+                resp.starts_with("HTTP/1.1 407"),
+                "bad token must be rejected: {resp}"
+            );
         }
 
         // 2. Unlisted domain -> 403
@@ -1724,7 +2114,10 @@ mod tests {
             s.write_all(req.as_bytes()).unwrap();
             let mut resp = String::new();
             let _ = s.read_to_string(&mut resp);
-            assert!(resp.starts_with("HTTP/1.1 403"), "unlisted host must be blocked: {resp}");
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "unlisted host must be blocked: {resp}"
+            );
         }
 
         // 3. Anti-SSRF to metadata IP -> 403 even if listed in allowed_domains!
@@ -1737,7 +2130,10 @@ mod tests {
             s.write_all(req.as_bytes()).unwrap();
             let mut resp = String::new();
             let _ = s.read_to_string(&mut resp);
-            assert!(resp.starts_with("HTTP/1.1 403"), "SSRF via TLS gateway must be blocked: {resp}");
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "SSRF via TLS gateway must be blocked: {resp}"
+            );
         }
 
         // 4. Absolute-form target via HTTP_PROXY still routes to TLS gateway
@@ -1772,35 +2168,72 @@ mod tests {
             s.shutdown(std::net::Shutdown::Write).unwrap();
             let mut resp = String::new();
             let _ = s.read_to_string(&mut resp);
-            assert!(resp.starts_with("HTTP/1.1 400"), "truncated headers must be 400: {resp}");
-            assert!(broker.bus().recv("room", 0, 0).is_empty(), "truncated POST must NOT publish");
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "truncated headers must be 400: {resp}"
+            );
+            assert!(
+                broker.bus().recv("room", 0, 0).is_empty(),
+                "truncated POST must NOT publish"
+            );
         }
 
         // 2. Out-of-range port & port 0 on TLS gateway must return 400!
         for bad in [
-            format!("GET /__verso_tls__/{}/api.openai.com:99999/v1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", lease.token()),
-            format!("GET /__verso_tls__/{}/api.openai.com:0/v1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", lease.token()),
-            format!("GET /__verso_tls__/{}/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", lease.token()),
-            format!("POST /__verso_bus__/{}/room HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: +2\r\n\r\nhi", lease.token()),
-            format!("POST /__verso_bus__/{}/room HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n", lease.token()),
+            format!(
+                "GET /__verso_tls__/{}/api.openai.com:99999/v1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                lease.token()
+            ),
+            format!(
+                "GET /__verso_tls__/{}/api.openai.com:0/v1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                lease.token()
+            ),
+            format!(
+                "GET /__verso_tls__/{}/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                lease.token()
+            ),
+            format!(
+                "POST /__verso_bus__/{}/room HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: +2\r\n\r\nhi",
+                lease.token()
+            ),
+            format!(
+                "POST /__verso_bus__/{}/room HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n",
+                lease.token()
+            ),
         ] {
             let mut s = TcpStream::connect(broker.addr()).unwrap();
             s.write_all(bad.as_bytes()).unwrap();
             let mut resp = String::new();
             let _ = s.read_to_string(&mut resp);
-            assert!(resp.starts_with("HTTP/1.1 400"), "expected 400 for {bad:?}, got: {resp}");
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "expected 400 for {bad:?}, got: {resp}"
+            );
         }
 
         // 3. Duplicate Host, mismatched Host port, multi-coding TE, and truncated chunk trailer -> 400
         fn b64_encode(input: &str) -> String {
-            const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            const T: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
             let mut out = String::new();
             for chunk in input.as_bytes().chunks(3) {
-                let (b0, b1, b2) = (chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0));
+                let (b0, b1, b2) = (
+                    chunk[0],
+                    *chunk.get(1).unwrap_or(&0),
+                    *chunk.get(2).unwrap_or(&0),
+                );
                 out.push(T[(b0 >> 2) as usize] as char);
                 out.push(T[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
-                out.push(if chunk.len() > 1 { T[(((b1 & 0xf) << 2) | (b2 >> 6)) as usize] as char } else { '=' });
-                out.push(if chunk.len() > 2 { T[(b2 & 0x3f) as usize] as char } else { '=' });
+                out.push(if chunk.len() > 1 {
+                    T[(((b1 & 0xf) << 2) | (b2 >> 6)) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    T[(b2 & 0x3f) as usize] as char
+                } else {
+                    '='
+                });
             }
             out
         }
@@ -1826,14 +2259,29 @@ mod tests {
             s.shutdown(std::net::Shutdown::Write).unwrap();
             let mut resp = String::new();
             let _ = s.read_to_string(&mut resp);
-            assert!(resp.starts_with("HTTP/1.1 400"), "expected 400 for {bad:?}, got: {resp}");
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "expected 400 for {bad:?}, got: {resp}"
+            );
         }
 
         // 4. TRACE never injects secrets, and IPv6 6to4 / Teredo / IPv4-compatible are blocked!
-        let rule_pol = SandboxPolicy::strict()
-            .inject_secret("API_KEY", "DUMMY", "REAL_SECRET", vec!["api.openai.com".into()]);
+        let rule_pol = SandboxPolicy::strict().inject_secret(
+            "API_KEY",
+            "DUMMY",
+            "REAL_SECRET",
+            vec!["api.openai.com".into()],
+        );
         assert_eq!(
-            apply_secret_rules(&rule_pol.network, "Authorization", "Bearer DUMMY", "api.openai.com", "TRACE", "/v1", true),
+            apply_secret_rules(
+                &rule_pol.network,
+                "Authorization",
+                "Bearer DUMMY",
+                "api.openai.com",
+                "TRACE",
+                "/v1",
+                true
+            ),
             "Bearer DUMMY"
         );
         assert!(is_forbidden_ip("2002:7f00:0001::1".parse().unwrap()));
@@ -1842,9 +2290,166 @@ mod tests {
 
         // 5. MessageBus enforces MAX_BUS_BODY_BYTES directly & evicts oldest channel past MAX_BUS_CHANNELS
         let bus = MessageBus::default();
-        assert!(bus.publish("c", "a".into(), "x".repeat(MAX_BUS_BODY_BYTES + 1)).is_err());
+        assert!(
+            bus.publish("c", "a".into(), "x".repeat(MAX_BUS_BODY_BYTES + 1))
+                .is_err()
+        );
         for i in 0..(MAX_BUS_CHANNELS + 5) {
-            assert!(bus.publish(&format!("ch-{i}"), "a".into(), "ok".into()).is_ok());
+            assert!(
+                bus.publish(&format!("ch-{i}"), "a".into(), "ok".into())
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_http_smuggling_ssrf_ipv6_secret_paths_and_bus_hardening() {
+        let broker = EgressBroker::start().unwrap();
+        let pol = SandboxPolicy::strict()
+            .allow_domain("api.openai.com")
+            .allow_bus_channel("room");
+        // Omit sender_id to verify bus NEVER leaks the auth token prefix as `from`!
+        let lease = broker.register(pol.network.clone());
+
+        // 1. Bare CR, obs-fold, whitespace before ':', invalid HTTP version, NUL byte -> 400
+        for bad in [
+            "GET http://api.openai.com/v1 HTTP/1.1\rHost: api.openai.com\r\n\r\n",
+            "GET http://api.openai.com/v1 HTTP/1.1\r\nHost: api.openai.com\r\n obs-fold: x\r\n\r\n",
+            "GET http://api.openai.com/v1 HTTP/1.1\r\nHost : api.openai.com\r\n\r\n",
+            "GET http://api.openai.com/v1 HTTP/2.0\r\nHost: api.openai.com\r\n\r\n",
+            "GET http://api.openai.com/v1 HTTP/1.1\r\nX-Null: a\x00b\r\n\r\n",
+            "GET http://api.openai.com/v1#frag HTTP/1.1\r\nHost: api.openai.com\r\n\r\n",
+        ] {
+            let mut s = TcpStream::connect(broker.addr()).unwrap();
+            s.write_all(bad.as_bytes()).unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "expected 400 for {bad:?}, got: {resp}"
+            );
+        }
+
+        // 2. Pre-allocation OOM check: MessageBus rejects >64 KiB Content-Length with 413 immediately!
+        {
+            let mut s = TcpStream::connect(broker.addr()).unwrap();
+            let req = format!(
+                "POST /__verso_bus__/{}/room HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 104857600\r\n\r\n",
+                lease.token()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(
+                resp.starts_with("HTTP/1.1 413"),
+                "expected 413 for huge bus CL, got: {resp}"
+            );
+        }
+
+        // 3. Chunked trailer flood (>64 trailer lines) rejected with 431
+        {
+            let mut s = TcpStream::connect(broker.addr()).unwrap();
+            let mut req = format!(
+                "POST /__verso_bus__/{}/room HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+                lease.token()
+            );
+            for i in 0..70 {
+                req.push_str(&format!("X-T{i}: v\r\n"));
+            }
+            req.push_str("\r\n");
+            s.write_all(req.as_bytes()).unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(
+                resp.starts_with("HTTP/1.1 431"),
+                "expected 431 for trailer flood, got: {resp}"
+            );
+        }
+
+        // 4. MessageBus anonymous sender MUST NOT expose token prefix in `from`
+        {
+            let mut s = TcpStream::connect(broker.addr()).unwrap();
+            let req = format!(
+                "POST /__verso_bus__/{}/room HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\nhello",
+                lease.token()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 200"), "got: {resp}");
+            let token_prefix = &lease.token()[..8];
+            assert!(
+                !resp.contains(token_prefix),
+                "bus response leaked auth token prefix '{token_prefix}': {resp}"
+            );
+            assert!(
+                resp.contains("sb-anon-"),
+                "expected sb-anon-* sender, got: {resp}"
+            );
+        }
+
+        // 5. Secret path bypasses (matrix params, double-encoding, segment boundary)
+        let scoped = SandboxPolicy::strict().inject_secret_scoped(
+            "API_KEY",
+            "DUMMY",
+            "REAL_SECRET",
+            vec!["api.openai.com".into()],
+            vec![],
+            vec!["/v1/chat".into()],
+        );
+        for bypass_path in [
+            "/v1/chat-admin",
+            "/v1/..;/admin",
+            "/v1/%252e%252e/admin",
+            "/v1/chat%00/evil",
+            "/v1/chat#frag",
+            "/v1//chat",
+        ] {
+            assert_eq!(
+                apply_secret_rules(
+                    &scoped.network,
+                    "Authorization",
+                    "Bearer DUMMY",
+                    "api.openai.com",
+                    "POST",
+                    bypass_path,
+                    true
+                ),
+                "Bearer DUMMY",
+                "secret rule MUST NOT fire on bypass path {bypass_path:?}"
+            );
+        }
+        assert_eq!(
+            apply_secret_rules(
+                &scoped.network,
+                "Authorization",
+                "Bearer DUMMY",
+                "api.openai.com",
+                "POST",
+                "/v1/chat/completions",
+                true
+            ),
+            "Bearer REAL_SECRET"
+        );
+
+        // 6. IPv6 SIIT, NAT64, site-local, discard, documentation, benchmarking, ORCHID blocked
+        for ip_str in [
+            "::ffff:0:127.0.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::1",
+            "fec0::1",
+            "100::1",
+            "2001:db8::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+        ] {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert!(is_forbidden_ip(ip), "anti-SSRF MUST block IPv6 {ip_str}");
         }
     }
 }

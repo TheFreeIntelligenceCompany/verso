@@ -386,6 +386,11 @@ where
             }
             match sub {
                 Some(updated) => {
+                    if children.len() == 1
+                        && matches!(updated.as_ref(), Node::Leaf { .. } | Node::Collision { .. })
+                    {
+                        return Some(updated);
+                    }
                     let mut new_children = children.clone();
                     new_children[idx] = updated;
                     Some(Arc::new(Node::Branch {
@@ -401,8 +406,13 @@ where
                     let mut new_children = Vec::with_capacity(children.len() - 1);
                     new_children.extend_from_slice(&children[..idx]);
                     new_children.extend_from_slice(&children[idx + 1..]);
-                    // Collapse single-leaf branch back into Leaf
-                    if new_children.len() == 1 && matches!(new_children[0].as_ref(), Node::Leaf { .. }) {
+                    // Collapse single-child branch back into Leaf or Collision
+                    if new_children.len() == 1
+                        && matches!(
+                            new_children[0].as_ref(),
+                            Node::Leaf { .. } | Node::Collision { .. }
+                        )
+                    {
                         return Some(new_children.pop().unwrap());
                     }
                     Some(Arc::new(Node::Branch {

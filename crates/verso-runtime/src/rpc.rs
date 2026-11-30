@@ -15,6 +15,8 @@ use std::time::Duration;
 use verso_policy::{FsBridgeMode, SandboxPolicy};
 
 const MAX_RPC_INFLIGHT_EXECS: usize = 256;
+const MAX_RPC_SANDBOXES: usize = 65_536;
+const MAX_RPC_TIMEOUT_MS: u64 = 3_600_000; // 1 hour upper bound
 
 struct RpcSandboxEntry {
     sb: Mutex<Sandbox>,
@@ -90,10 +92,12 @@ struct RpcResponse {
 }
 
 fn write_response<W: Write>(writer: &Mutex<W>, resp: &RpcResponse) {
-    if let Ok(mut w) = writer.lock() {
-        let _ = writeln!(w, "{}", serde_json::to_string(resp).unwrap());
-        let _ = w.flush();
-    }
+    let serialized = serde_json::to_string(resp).unwrap_or_else(|_| {
+        r#"{"id":null,"ok":false,"error":"failed to serialize RPC response"}"#.to_string()
+    });
+    let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = writeln!(w, "{serialized}");
+    let _ = w.flush();
 }
 
 fn generate_rpc_placeholder(env_var: &str, idx: usize) -> String {
@@ -132,6 +136,9 @@ pub fn serve_jsonl_rpc<R: BufRead, W: Write + Send>(
         let mut raw_line = Vec::with_capacity(1024);
         loop {
             raw_line.clear();
+            if raw_line.capacity() > 64 * 1024 {
+                raw_line.shrink_to(64 * 1024);
+            }
             let n = {
                 use std::io::Read;
                 (&mut reader)
@@ -141,21 +148,21 @@ pub fn serve_jsonl_rpc<R: BufRead, W: Write + Send>(
             if n == 0 {
                 break;
             }
-            if raw_line.len() > MAX_RPC_LINE_BYTES && !raw_line.ends_with(b"\n") {
+            if raw_line.len() > MAX_RPC_LINE_BYTES {
                 // Drain remainder of the oversized line until '\n' or EOF without buffering it in RAM
-                let mut discard = [0u8; 8192];
-                loop {
-                    let avail = reader.fill_buf()?;
-                    if avail.is_empty() {
-                        break;
+                if !raw_line.ends_with(b"\n") {
+                    loop {
+                        let avail = reader.fill_buf()?;
+                        if avail.is_empty() {
+                            break;
+                        }
+                        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                            reader.consume(pos + 1);
+                            break;
+                        }
+                        let len = avail.len();
+                        reader.consume(len);
                     }
-                    if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-                        reader.consume(pos + 1);
-                        break;
-                    }
-                    let len = avail.len();
-                    reader.consume(len);
-                    let _ = &mut discard;
                 }
                 write_response(
                     &writer,
@@ -298,7 +305,10 @@ pub fn serve_jsonl_rpc<R: BufRead, W: Write + Send>(
                         }
                     }
                     let _g = InflightGuard(inflight_c);
-                    let outcome = run_exec_request(&entry_arc, req);
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_exec_request(&entry_arc, req)
+                    }))
+                    .unwrap_or_else(|_| Err("internal RPC execution panic".into()));
                     let resp = match outcome {
                         Ok(val) => RpcResponse {
                             id,
@@ -328,7 +338,10 @@ pub fn serve_jsonl_rpc<R: BufRead, W: Write + Send>(
                     .get(sid)
                     .cloned()
             {
-                matches!(entry.sb.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+                matches!(
+                    entry.sb.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                )
             } else {
                 false
             };
@@ -359,7 +372,10 @@ pub fn serve_jsonl_rpc<R: BufRead, W: Write + Send>(
                         }
                     }
                     let _g = InflightGuard(inflight_c);
-                    let outcome = handle_fast_request(rt_ref, sb_ref, req);
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handle_fast_request(rt_ref, sb_ref, req)
+                    }))
+                    .unwrap_or_else(|_| Err("internal RPC handler panic".into()));
                     let resp = match outcome {
                         Ok(val) => RpcResponse {
                             id,
@@ -423,14 +439,37 @@ fn run_exec_request(entry: &Arc<RpcSandboxEntry>, req: RpcRequest) -> Result<Val
     }))
 }
 
+fn with_live_sandbox<T>(
+    sandboxes: &Mutex<HashMap<String, Arc<RpcSandboxEntry>>>,
+    sid: &str,
+    f: impl FnOnce(&mut Sandbox) -> Result<T, String>,
+) -> Result<T, String> {
+    let entry = sandboxes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(sid)
+        .cloned()
+        .ok_or_else(|| "sandbox not found".to_string())?;
+    let mut sb = entry.sb.lock().unwrap_or_else(|e| e.into_inner());
+    if entry.destroyed.load(Ordering::Acquire) {
+        return Err("sandbox destroyed".into());
+    }
+    f(&mut sb)
+}
+
 fn handle_fast_request(
     runtime: &Arc<VersoRuntime>,
     sandboxes: &Mutex<HashMap<String, Arc<RpcSandboxEntry>>>,
     req: RpcRequest,
 ) -> Result<Value, String> {
     match req.op.as_str() {
-        "stats" => Ok(serde_json::to_value(runtime.stats()).unwrap()),
+        "stats" => serde_json::to_value(runtime.stats()).map_err(|e| e.to_string()),
         "create" => {
+            if sandboxes.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_RPC_SANDBOXES {
+                return Err(format!(
+                    "maximum live RPC sandboxes ({MAX_RPC_SANDBOXES}) reached"
+                ));
+            }
             let mut pol = SandboxPolicy::strict();
             if let Some(t) = req.tier {
                 pol.tier = t;
@@ -439,6 +478,11 @@ fn handle_fast_request(
                 pol.fs_mode = m;
             }
             if let Some(t) = req.timeout_ms {
+                if t == 0 || t > MAX_RPC_TIMEOUT_MS {
+                    return Err(format!(
+                        "timeout_ms must be between 1 and {MAX_RPC_TIMEOUT_MS}"
+                    ));
+                }
                 pol = pol.with_timeout(Duration::from_millis(t));
             }
             if let Some(priv_ips) = req.allow_private_ips {
@@ -446,8 +490,8 @@ fn handle_fast_request(
             }
             if let Some(domains) = req.allowed_domains {
                 for d in domains {
-                    validate_domain_pattern(&d)?;
-                    pol = pol.allow_domain(d);
+                    let clean = validate_domain_pattern(&d, true)?;
+                    pol = pol.allow_domain(clean);
                 }
             }
             if let Some(channels) = req.bus_channels {
@@ -457,10 +501,17 @@ fn handle_fast_request(
                 }
             }
             if let Some(sender) = req.sender_id {
-                pol = pol.with_bus_sender_id(sender);
+                let s = sender.trim();
+                if s.is_empty() || s.len() > 128 || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return Err("invalid sender_id (must be 1..=128 printable chars)".into());
+                }
+                pol = pol.with_bus_sender_id(s.to_string());
             }
             if let Some(ros) = req.read_only_paths {
                 for ro in ros {
+                    if ro.is_empty() || ro.contains('\0') {
+                        return Err("read_only_paths entries must be non-empty and NUL-free".into());
+                    }
                     pol = pol.allow_read_only(ro);
                 }
             }
@@ -468,6 +519,9 @@ fn handle_fast_request(
                 for (k, v) in env_map {
                     if k.is_empty() || k.contains('=') || k.contains('\0') {
                         return Err(format!("invalid env var name '{k}'"));
+                    }
+                    if v.contains('\0') {
+                        return Err(format!("env var '{k}' value must not contain NUL bytes"));
                     }
                     pol = pol.with_env(k, v);
                 }
@@ -480,12 +534,17 @@ fn handle_fast_request(
                     {
                         return Err(format!("invalid secret env_var '{}'", sec.env_var));
                     }
-                    validate_domain_pattern(&sec.host)?;
+                    let clean_host = validate_domain_pattern(&sec.host, false)?;
                     if let Some(ref pp) = sec.path_prefix
-                        && (!pp.starts_with('/') || pp.contains("..") || pp.contains('\0'))
+                        && (!pp.starts_with('/')
+                            || pp.contains("..")
+                            || pp.contains('\\')
+                            || pp.contains('?')
+                            || pp.contains('#')
+                            || pp.bytes().any(|b| b <= 0x20 || b >= 0x7f))
                     {
                         return Err(format!(
-                            "invalid secret path_prefix '{pp}' (must start with '/' and not contain '..')"
+                            "invalid secret path_prefix '{pp}' (must start with '/' and contain no '..', '\\', '?', '#', or control/whitespace chars)"
                         ));
                     }
                     let real = match sec.value {
@@ -501,8 +560,11 @@ fn handle_fast_request(
                         })?,
                     };
                     if real.is_empty() {
+                        return Err(format!("host secret env var '{}' is empty", sec.env_var));
+                    }
+                    if real.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
                         return Err(format!(
-                            "host secret env var '{}' is empty",
+                            "secret '{}' value must not contain CR/LF/NUL characters",
                             sec.env_var
                         ));
                     }
@@ -512,7 +574,7 @@ fn handle_fast_request(
                         sec.env_var,
                         placeholder,
                         real,
-                        vec![sec.host],
+                        vec![clean_host],
                         Vec::new(),
                         paths,
                     );
@@ -535,19 +597,14 @@ fn handle_fast_request(
             Ok(json!({ "sandbox_id": sid, "virtual_mount": mount }))
         }
         "fork" => {
+            if sandboxes.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_RPC_SANDBOXES {
+                return Err(format!(
+                    "maximum live RPC sandboxes ({MAX_RPC_SANDBOXES}) reached"
+                ));
+            }
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
-            let src_arc = sandboxes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&sid)
-                .cloned()
-                .ok_or("sandbox not found")?;
-            let child = src_arc
-                .sb
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .fork()
-                .map_err(|e| e.to_string())?;
+            let child =
+                with_live_sandbox(sandboxes, &sid, |sb| sb.fork().map_err(|e| e.to_string()))?;
             let cid = child.id().to_string();
             sandboxes.lock().unwrap_or_else(|e| e.into_inner()).insert(
                 cid.clone(),
@@ -572,36 +629,19 @@ fn handle_fast_request(
         "read" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
             let path = req.path.ok_or("missing path")?;
-            let sb_arc = sandboxes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&sid)
-                .cloned()
-                .ok_or("sandbox not found")?;
-            let content = sb_arc
-                .sb
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .read_file(&path)
-                .map_err(|e| e.to_string())?;
+            let content = with_live_sandbox(sandboxes, &sid, |sb| {
+                sb.read_file(&path).map_err(|e| e.to_string())
+            })?;
             Ok(json!({ "content": content }))
         }
         "write" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
             let path = req.path.ok_or("missing path")?;
             let content = req.content.ok_or("missing content")?;
-            let sb_arc = sandboxes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&sid)
-                .cloned()
-                .ok_or("sandbox not found")?;
-            sb_arc
-                .sb
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .write_file(&path, content.as_bytes())
-                .map_err(|e| e.to_string())?;
+            with_live_sandbox(sandboxes, &sid, |sb| {
+                sb.write_file(&path, content.as_bytes())
+                    .map_err(|e| e.to_string())
+            })?;
             Ok(json!({ "written": true }))
         }
         "edit" => {
@@ -609,124 +649,61 @@ fn handle_fast_request(
             let path = req.path.ok_or("missing path")?;
             let old_text = req.old_text.ok_or("missing old_text")?;
             let new_text = req.new_text.ok_or("missing new_text")?;
-            let sb_arc = sandboxes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&sid)
-                .cloned()
-                .ok_or("sandbox not found")?;
-            sb_arc
-                .sb
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .edit_file(&path, &old_text, &new_text)
-                .map_err(|e| e.to_string())?;
+            with_live_sandbox(sandboxes, &sid, |sb| {
+                sb.edit_file(&path, &old_text, &new_text)
+                    .map_err(|e| e.to_string())
+            })?;
             Ok(json!({ "edited": true }))
         }
         "ls" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
             let path = req.path.unwrap_or_default();
-            let sb_arc = sandboxes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&sid)
-                .cloned()
-                .ok_or("sandbox not found")?;
-            let entries = sb_arc
-                .sb
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .list_dir(&path)
-                .map_err(|e| e.to_string())?;
-            Ok(serde_json::to_value(entries).unwrap())
+            let entries = with_live_sandbox(sandboxes, &sid, |sb| {
+                sb.list_dir(&path).map_err(|e| e.to_string())
+            })?;
+            serde_json::to_value(entries).map_err(|e| e.to_string())
         }
         "grep" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
             let pattern = req.pattern.ok_or("missing pattern")?;
-            let sb_arc = sandboxes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&sid)
-                .cloned()
-                .ok_or("sandbox not found")?;
-            let hits = sb_arc
-                .sb
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .grep(&pattern, req.path.as_deref(), 200)
-                .map_err(|e| e.to_string())?;
-            Ok(serde_json::to_value(hits).unwrap())
+            let hits = with_live_sandbox(sandboxes, &sid, |sb| {
+                sb.grep(&pattern, req.path.as_deref(), 200)
+                    .map_err(|e| e.to_string())
+            })?;
+            serde_json::to_value(hits).map_err(|e| e.to_string())
         }
         "find" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
             let pattern = req.pattern.ok_or("missing pattern")?;
-            let sb_arc = sandboxes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&sid)
-                .cloned()
-                .ok_or("sandbox not found")?;
-            let files = sb_arc
-                .sb
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .find_glob(&pattern, 500)
-                .map_err(|e| e.to_string())?;
-            Ok(serde_json::to_value(files).unwrap())
+            let files = with_live_sandbox(sandboxes, &sid, |sb| {
+                sb.find_glob(&pattern, 500).map_err(|e| e.to_string())
+            })?;
+            serde_json::to_value(files).map_err(|e| e.to_string())
         }
         "snapshot" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
             let name = req.snapshot.ok_or("missing snapshot")?;
-            let sb_arc = sandboxes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&sid)
-                .cloned()
-                .ok_or("sandbox not found")?;
-            let snap = sb_arc
-                .sb
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .snapshot(name);
+            let snap = with_live_sandbox(sandboxes, &sid, |sb| Ok(sb.snapshot(name)))?;
             Ok(json!({ "snapshot": snap.id, "created_at_secs": snap.created_at_secs }))
         }
         "restore" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
             let name = req.snapshot.ok_or("missing snapshot")?;
-            let sb_arc = sandboxes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&sid)
-                .cloned()
-                .ok_or("sandbox not found")?;
-            sb_arc
-                .sb
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .restore(&name)
-                .map_err(|e| e.to_string())?;
+            with_live_sandbox(sandboxes, &sid, |sb| {
+                sb.restore(&name).map_err(|e| e.to_string())
+            })?;
             Ok(json!({ "restored": true }))
         }
         "diff" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
-            let sb_arc = sandboxes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&sid)
-                .cloned()
-                .ok_or("sandbox not found")?;
-            let diff = sb_arc
-                .sb
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .diff();
-            Ok(serde_json::to_value(diff).unwrap())
+            let diff = with_live_sandbox(sandboxes, &sid, |sb| Ok(sb.diff()))?;
+            serde_json::to_value(diff).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown op '{other}'")),
     }
 }
 
-fn validate_domain_pattern(raw: &str) -> Result<(), String> {
+fn validate_domain_pattern(raw: &str, allow_star: bool) -> Result<String, String> {
     let d = raw.trim();
     if d.is_empty() {
         return Err("domain must not be empty".into());
@@ -736,12 +713,15 @@ fn validate_domain_pattern(raw: &str) -> Result<(), String> {
             "invalid domain '{raw}': pass a bare hostname (e.g. 'api.openai.com'), not a URL"
         ));
     }
-    if d.contains('/') || d.contains('\0') || d.chars().any(char::is_whitespace) {
+    if !allow_star && d == "*" {
+        return Err("bare '*' wildcard is forbidden for secret allowed hosts".into());
+    }
+    if !verso_policy::is_valid_domain_pattern(d) {
         return Err(format!(
-            "invalid domain '{raw}': must be a bare hostname without paths or whitespace"
+            "invalid domain pattern '{raw}': must be a valid hostname, '*.domain', or IP literal"
         ));
     }
-    Ok(())
+    Ok(d.to_string())
 }
 
 fn validate_bus_channel(raw: &str) -> Result<(), String> {

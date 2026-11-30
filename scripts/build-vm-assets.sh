@@ -49,7 +49,7 @@ docker run --rm --platform "$DOCKER_PLATFORM" \
   -e "VERSO_ARCH=$ARCH" \
   rust:1.89-alpine3.21 \
   sh -euxc '
-    apk add --no-cache musl-dev linux-virt cpio gzip busybox-static curl ca-certificates findutils
+    apk add --no-cache musl-dev linux-virt cpio gzip zstd xz busybox-static curl ca-certificates findutils
 
     # Copy workspace sources into container scratch so host repo stays untouched
     mkdir -p /build/src
@@ -63,15 +63,22 @@ docker run --rm --platform "$DOCKER_PLATFORM" \
     GUEST_BIN="/build/src/target/$TARGET/release/verso-guest-init"
     strip "$GUEST_BIN" || true
 
-    # Extract uncompressed Linux kernel (Apple Virtualization.framework requires raw uncompressed arm64 Image!)
+    # Extract uncompressed Linux kernel:
+    # - aarch64 Apple Virtualization.framework requires raw uncompressed arm64 Image.
+    # - x86_64 Firecracker requires an uncompressed ELF vmlinux (NOT a compressed bzImage!).
     if [ -f /boot/vmlinuz-virt ]; then
       if [ "$VERSO_ARCH" = "aarch64" ]; then
-        # Handle Linux EFI zboot ("MZ\0\0zimg" with payload offset@8, size@12, gzip/zstd@24) or raw gzip
+        # Handle Linux EFI zboot ("MZ\0\0zimg" with payload offset@8, size@12, comp_type@24) or raw gzip
         MAGIC4="$(od -An -j4 -N4 -tc /boot/vmlinuz-virt | tr -d " \n")"
         if [ "$MAGIC4" = "zimg" ]; then
           OFF="$(od -An -j8 -N4 -tu4 /boot/vmlinuz-virt | tr -d " \n")"
           SZ="$(od -An -j12 -N4 -tu4 /boot/vmlinuz-virt | tr -d " \n")"
-          dd if=/boot/vmlinuz-virt bs=1 skip="$OFF" count="$SZ" 2>/dev/null | gzip -dc > /out/Image
+          COMP="$(dd if=/boot/vmlinuz-virt bs=1 skip=24 count=8 2>/dev/null | tr -d "\0")"
+          case "$COMP" in
+            gzip*) dd if=/boot/vmlinuz-virt bs=1 skip="$OFF" count="$SZ" 2>/dev/null | gzip -dc > /out/Image ;;
+            zstd*) dd if=/boot/vmlinuz-virt bs=1 skip="$OFF" count="$SZ" 2>/dev/null | zstd -dc > /out/Image ;;
+            *)     echo "ERROR: unsupported zboot compression type: $COMP" >&2; exit 1 ;;
+          esac
         elif od -An -N2 -tx1 /boot/vmlinuz-virt | grep -q "1f 8b"; then
           gzip -dc /boot/vmlinuz-virt > /out/Image
         else
@@ -79,7 +86,32 @@ docker run --rm --platform "$DOCKER_PLATFORM" \
         fi
         KERNEL_FILE="/out/Image"
       else
-        cp /boot/vmlinuz-virt /out/vmlinux
+        # Extract uncompressed ELF vmlinux from x86_64 bzImage (scans embedded gzip/xz/zstd payloads)
+        if [ "$(od -An -N4 -tx1 /boot/vmlinuz-virt | tr -d " \n")" = "7f454c46" ]; then
+          cp /boot/vmlinuz-virt /out/vmlinux
+        else
+          EXTRACTED=0
+          for spec in "1f8b08:gzip -dc" "fd377a585a00:xz -dc" "28b52ffd:zstd -dc"; do
+            SIG="${spec%%:*}"
+            CMD="${spec#*:}"
+            for pos in $(od -An -tx1 -v /boot/vmlinuz-virt | tr -d " \n" | grep -bo "$SIG" | cut -d: -f1); do
+              if [ $((pos % 2)) -eq 0 ]; then
+                BYTE_OFF=$((pos / 2))
+                if dd if=/boot/vmlinuz-virt bs=1 skip="$BYTE_OFF" 2>/dev/null | $CMD > /tmp/vmlinux.cand 2>/dev/null; then
+                  if [ "$(od -An -N4 -tx1 /tmp/vmlinux.cand 2>/dev/null | tr -d " \n")" = "7f454c46" ]; then
+                    mv /tmp/vmlinux.cand /out/vmlinux
+                    EXTRACTED=1
+                    break 2
+                  fi
+                fi
+              fi
+            done
+          done
+          if [ "$EXTRACTED" -ne 1 ]; then
+            echo "ERROR: could not extract uncompressed ELF vmlinux from /boot/vmlinuz-virt" >&2
+            exit 1
+          fi
+        fi
         KERNEL_FILE="/out/vmlinux"
       fi
     else
@@ -119,8 +151,9 @@ docker run --rm --platform "$DOCKER_PLATFORM" \
         if [ -n "$found" ]; then
           dst="$ROOT/lib/modules/vsock/${IDX}-${modname}.ko"
           case "$found" in
-            *.ko.gz) gzip -dc "$found" > "$dst" ;;
-            *.ko)    cp "$found" "$dst" ;;
+            *.ko.gz)  gzip -dc "$found" > "$dst" ;;
+            *.ko.zst) zstd -dc "$found" > "$dst" ;;
+            *.ko)     cp "$found" "$dst" ;;
           esac
           IDX=$((IDX + 1))
         fi

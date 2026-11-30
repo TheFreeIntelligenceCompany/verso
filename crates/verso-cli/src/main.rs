@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,15 +23,21 @@ fn write_global_help<W: Write>(mut out: W) -> io::Result<()> {
         out,
         r#"verso {VERSION} - High-density Rust OS sandbox engine for AI coding agents
 
+STATUS:
+  Pre-1.0, unaudited software. macOS (Seatbelt + NFSv3) and Linux (Landlock + Seccomp + namespaces)
+  enforce OS kernel confinement; Windows currently enforces Job Object resource/process-tree limits
+  only (not a full filesystem/network security boundary). Optional Tier-2 MicroVM requires building
+  with `-p verso-cli --features microvm`.
+
 USAGE:
   verso <COMMAND> [OPTIONS]
 
 COMMANDS:
-  info                      Inspect host OS backend, governor cap, NFSv3 VFS, and warm pool
-  profiles                  List built-in toolchain/egress profiles resolved for this machine
   run [OPTIONS] -- <CMD>    Execute a command inside a kernel-confined CoW sandbox
   rpc [OPTIONS]             Start the concurrent duplex JSONL RPC server on stdin/stdout
-  vm <status|init>          Inspect or initialize optional Tier-2 MicroVM hypervisor assets
+  info [-j|--json]          Inspect host OS backend, governor cap, NFSv3 VFS, and warm pool
+  profiles [NAME] [-j]      List built-in toolchain/egress profiles resolved for this machine
+  vm [status|init]          Inspect (default) or initialize optional Tier-2 MicroVM assets
   bench [OPTIONS]           Run whole-host benchmarks, 100k-file torture test, or scale proofs
   help [COMMAND]            Show general help or detailed help for a specific subcommand
   version                   Print verso version
@@ -42,10 +49,10 @@ GLOBAL OPTIONS:
 QUICK EXAMPLES:
   verso info
   verso profiles
-  verso run --dir . --diff -- /bin/sh -c 'git status --short && echo hi > note.txt'
-  verso run --dir . --profile rust -- cargo test --offline
-  verso run --dir . --profile rust,typo --secret MORPH_API_KEY@api.morphllm.com/v1 --diff -- typo -p "fix tests"
-  verso rpc --max-concurrent 8
+  verso run -d . -D -- /bin/sh -c 'git status --short && echo hi > note.txt'
+  verso run -d . -p rust -- cargo test --offline
+  verso run -d . -p rust,typo -s MORPH_API_KEY@api.morphllm.com/v1/ -D -- typo -p "fix tests"
+  verso rpc -c 8
 
 Run `verso help <COMMAND>` or `verso <COMMAND> --help` for full details on any subcommand."#
     )
@@ -59,22 +66,28 @@ fn write_run_help<W: Write>(mut out: W) -> io::Result<()> {
 USAGE:
   verso run [OPTIONS] -- <COMMAND> [ARGS...]
 
-OPTIONS:
-  --dir <PATH>              Layer sandbox CoW filesystem over host directory (never mutates host
-                            unless --commit is passed and exit code is 0)
+WORKSPACE & ISOLATION:
+  -d, --dir <PATH>          Layer sandbox CoW filesystem over host directory (never mutates host
+                            unless -c/--commit is passed and exit code is 0)
   --tier <TIER>             Isolation tier (default: native):
                               native        OS kernel confinement (Seatbelt / Landlock+Seccomp / Job)
-                              microvm       Hardware-virtualized Linux microVM (requires --features microvm;
-                                            Apple Virtualization.framework on macOS, Firecracker on Linux)
+                              microvm       Hardware-virtualized Linux microVM (requires building with
+                                            `-p verso-cli --features microvm`)
   --mode <MODE>             Filesystem bridge mode (default: hybrid):
                               hybrid        In-memory HAMT VFS + macOS mux NFSv3 / Linux CoW
                               virtual-mount Dedicated per-sandbox loopback NFSv3 (macOS only)
                               cow           Eager native CoW workspace (APFS clonefile / FICLONE)
-                              virtual       Pure in-memory VFS (falls back to transient CoW on exec)
-  --profile <NAME>          Apply built-in toolchain/egress preset (repeatable or comma-separated):
+                              virtual       Pure in-memory VFS (disallows exec; fast VFS-only mode)
+  -p, --profile <NAME>      Apply built-in toolchain/egress preset (repeatable or comma-separated):
                             rust | node | python | go | dev | llm | typo
                             Run `verso profiles` to inspect exact paths/domains on this machine.
-  --secret <SPEC>           Zero-exposure host-side secret injection (repeatable; implicitly
+  --allow-ro <PATH>         Grant read-only access to an extra host path (repeatable; on Linux
+                            Landlock avoid passing $HOME directly; unsupported on --tier microvm)
+
+NETWORK & SECRETS:
+  --allow-domain <HOST>     Allow outbound domain via zero-trust egress broker (repeatable;
+                            supports exact match, *.example.com, or *)
+  -s, --secret <SPEC>       Zero-exposure host-side secret injection (repeatable; implicitly
                             allows DOMAIN in egress policy):
                               ENV_VAR@DOMAIN[/PATH]      reads real secret from host $ENV_VAR
                               ENV_VAR=VAL@DOMAIN[/PATH]  uses explicit value VAL
@@ -84,25 +97,29 @@ OPTIONS:
                             (Authorization, X-Api-Key, Api-Key, X-Goog-Api-Key, X-Auth-Token)
                             when host and optional canonical /PATH prefix match (use trailing
                             `/` like `/v1/` to avoid matching `/v1other`).
-  --allow-ro <PATH>         Grant read-only access to an extra host path (repeatable; on Linux
-                            Landlock avoid passing $HOME directly)
-  --allow-domain <HOST>     Allow outbound domain via zero-trust egress broker (repeatable;
-                            supports exact match, *.example.com, or *)
   --allow-private-ips       Allow egress broker to reach loopback/RFC1918 IPs (e.g. Ollama);
                             blocked by default for anti-SSRF protection
-  --env <KEY=VAL>           Set an explicit environment variable inside the sandbox (repeatable)
-  --env-pass <KEY>          Forward an existing host environment variable by name (repeatable)
-  --timeout <MS>            Wall-clock command timeout in milliseconds (default: 30000; exit 124)
-  --memory <MIB>            Memory limit in MiB (default: 512; 0 = unlimited; RLIMIT_DATA on
+
+ENVIRONMENT & LIMITS:
+  -e, --env <KEY=VAL>       Set an explicit environment variable inside the sandbox (repeatable)
+  -E, --env-pass <KEY>      Forward an existing host environment variable by name (repeatable)
+  -t, --timeout <DUR>       Wall-clock command timeout: ms integer or suffix (`500ms`, `30s`, `2m`)
+                            (default: 30s; exit 124 on timeout)
+  -m, --memory <MIB>        Memory limit in MiB (default: 512; 0 = unlimited; RLIMIT_DATA on
                             Linux, Job limit on Windows; not enforced via rlimit on macOS)
   --max-pids <N>            Process limit (default: 64; enforced via Windows Job ACTIVE_PROCESS;
                             Unix uses timeout + host watchdog + killpg)
+
+OUTPUT & COMMIT:
+  -D, --diff                Print changed file paths, kinds (Created/Modified/Deleted), and byte
+                            sizes to stderr after execution
+  -c, --commit              Atomically & symlink-safely commit overlay changes back to --dir on
+                            exit code 0 (requires --dir; rejects symlinks & deferred-exec paths)
   --strip-ansi              Strip ANSI/CSI/OSC (incl. OSC 52) and C0 control bytes (incl. NUL)
                             from stdout/stderr before printing
-  --diff                    Print changed file paths, kinds (Created/Modified/Deleted), and byte
-                            sizes to stderr after execution
-  --commit                  Atomically & symlink-safely commit overlay changes back to --dir on
-                            exit code 0 (requires --dir; rejects symlinks & deferred-exec paths)
+  -j, --json                Emit structured JSON result (exit_code, stdout, stderr, diff, committed)
+                            to stdout instead of raw child output
+  -v, --verbose             Print sandbox tier, mode, duration, and exit status summary to stderr
   -h, --help                Print this help message
 
 OUTPUT LIMITS:
@@ -122,11 +139,11 @@ EXIT CODES:
   1                         CLI argument or runtime initialization error
 
 EXAMPLES:
-  verso run --dir . --diff -- /bin/sh -c 'git status --short && echo ok > note.txt'
-  verso run --dir . --profile rust -- cargo test --offline
-  verso run --dir . --profile node --memory 1024 -- node --test
+  verso run -d . -D -- /bin/sh -c 'git status --short && echo ok > note.txt'
+  verso run -d . -p rust -- cargo test --offline
+  verso run -d . -p node -m 1024 -t 60s -- node --test
   verso run --allow-domain api.github.com -- curl -sS https://api.github.com/zen
-  verso run --dir . --profile rust,typo --secret MORPH_API_KEY@api.morphllm.com/v1 --diff -- typo -p "fix tests""#
+  verso run -d . -p rust,typo -s MORPH_API_KEY@api.morphllm.com/v1/ -D -- typo -p "fix tests""#
     )
 }
 
@@ -139,9 +156,9 @@ USAGE:
   verso rpc [OPTIONS]
 
 OPTIONS:
-  --warm-pool <N>           Number of pristine pre-confined workers (default: (cpus-2).clamp(2, 8);
+  -w, --warm-pool <N>       Number of pristine pre-confined workers (default: (cpus-2).clamp(2, 8);
                             0 disables warm pool; unused on macOS when mux-vfs is active)
-  --max-concurrent <N>      HostGovernor cap on simultaneous OS executions
+  -c, --max-concurrent <N>  HostGovernor cap on simultaneous OS executions
                             (default: (cpus-2).clamp(2, 16))
   -h, --help                Print this help message
 
@@ -160,10 +177,11 @@ PROTOCOL OVERVIEW:
 OPERATIONS (15) & RESULT SHAPES:
   stats      -> RuntimeStats object (active_sandboxes, total_execs, unique_blobs, ...)
   create     -> {{"sandbox_id": "sb-1", "virtual_mount": null|"<path>"}}
-                Optional request fields (omit `base_dir` for empty VFS; default `fs_mode`:
-                `"hybrid_cow"`, default `timeout_ms`: `30000`):
-                  base_dir (string), fs_mode ("hybrid_cow"|"virtual_mount"|"virtual_only"|"eager_cow"),
-                  timeout_ms (u64), allowed_domains ([string]), allow_private_ips (bool),
+                Optional request fields (omit `base_dir` for empty VFS; default `tier`:
+                `"native_kernel"`, default `fs_mode`: `"hybrid_cow"`, default `timeout_ms`: `30000`):
+                  base_dir (string), tier ("native_kernel"|"micro_vm"),
+                  fs_mode ("hybrid_cow"|"virtual_mount"|"virtual_only"|"eager_cow"),
+                  timeout_ms (u64, 1..=3600000), allowed_domains ([string]), allow_private_ips (bool),
                   bus_channels ([string]), sender_id (string),
                   read_only_paths ([string], host paths exposed read-only inside sandbox),
                   env ({{"K": "V"}}), secrets ([{{"env_var","host","path_prefix"?,"value"?}}])
@@ -214,7 +232,7 @@ USAGE:
 OPTIONS:
   --sandboxes <N>           Simultaneous live sandboxes in standard suite (default: 1000)
   --execs <N>               Parallel governed executions in standard suite (default: 100)
-  --dir <PATH>              Real git repository for CoW + `git status` benchmark (or base repo
+  -d, --dir <PATH>          Real git repository for CoW + `git status` benchmark (or base repo
                             for --prove-scale)
   --torture-100k            Generate 100,000 files, pin in O(1), fork 1,000 branches, and run
                             confined `/bin/cat` across all 1,000 branches with zero repo walks
@@ -233,7 +251,7 @@ NOTE:
   default `--sandboxes`/`--execs` suite. Both flags may be combined in a single invocation.
 
 EXAMPLES:
-  verso bench --sandboxes 1000 --execs 100 --dir /path/to/repo --torture-100k
+  verso bench --sandboxes 1000 --execs 100 -d /path/to/repo --torture-100k
   verso bench --prove-scale 100000 --payload-bytes 4096
   verso bench --prove-scale 1000 --payload-bytes 256 --concurrent-procs 8
   verso bench --prove-scale 500000"#
@@ -246,11 +264,15 @@ fn write_info_help<W: Write>(mut out: W) -> io::Result<()> {
         r#"verso info - Inspect host OS kernel backend and runtime capabilities
 
 USAGE:
-  verso info
+  verso info [OPTIONS]
+
+OPTIONS:
+  -j, --json                Print machine-readable JSON instead of human-readable text
+  -h, --help                Print this help message
 
 Prints OS/arch, logical CPUs, active IsolationBackend (`macos-seatbelt-precompiled`,
 `linux-landlock-seccomp-ns`, or `windows-job-sandbox`), HostGovernor concurrency cap,
-macOS multiplexed NFSv3 status, and Pristine WarmWorkerPool slot count."#
+macOS multiplexed NFSv3 status, Pristine WarmWorkerPool slot count, and MicroVM tier status."#
     )
 }
 
@@ -260,11 +282,15 @@ fn write_profiles_help<W: Write>(mut out: W) -> io::Result<()> {
         r#"verso profiles - Inspect built-in composable toolchain and egress profiles
 
 USAGE:
-  verso profiles
+  verso profiles [NAME] [OPTIONS]
+
+OPTIONS:
+  -j, --json                Print machine-readable JSON instead of human-readable text
+  -h, --help                Print this help message
 
 Probes the current machine and displays exact read-only host paths and allowed egress
 domains resolved for each built-in profile:
-  rust      $RUSTUP_HOME / ~/.rustup + $CARGO_HOME / ~/.cargo
+  rust      $RUSTUP_HOME / ~/.rustup + $CARGO_HOME/{{bin,registry,git,config.toml}} (excludes credentials)
   node      ~/.nvm, ~/.fnm, ~/.volta, ~/.nodenv + `node` binary directory
   python    ~/.pyenv, ~/.local/share/uv + `python3` binary directory
   go        /usr/local/go, /opt/homebrew/opt/go/libexec + `go` binary directory
@@ -272,7 +298,7 @@ domains resolved for each built-in profile:
   llm       Outbound HTTPS allowlist for OpenAI, Anthropic, Gemini, Morph, OpenRouter
   typo      Directory containing $TYPO_BIN or `typo` on host PATH
 
-Compose profiles in `verso run` with `--profile rust,typo` or repeatable `--profile` flags."#
+Compose profiles in `verso run` with `-p rust,typo` or `--profile rust,typo`."#
     )
 }
 
@@ -282,13 +308,14 @@ fn write_vm_help<W: Write>(mut out: W) -> io::Result<()> {
         r#"verso vm - Inspect or initialize optional Tier-2 MicroVM hypervisor assets
 
 USAGE:
-  verso vm status [--json]   Check hypervisor readiness, helper/Firecracker paths, and guest SHA-256 assets
-  verso vm init              Compile macOS helper (`verso-vm-macos`) or print asset setup instructions
+  verso vm [status] [-j|--json]  Check hypervisor readiness, launcher paths, and guest SHA-256 assets (default)
+  verso vm init                  Compile macOS helper (`verso-vm-macos`) or print asset setup instructions
 
 NOTES:
-  The MicroVM tier is an optional zero-bloat Cargo feature (`--features microvm`, off by default).
+  The MicroVM tier is an optional zero-bloat Cargo feature (off by default):
+    cargo build --release -p verso-cli --features microvm
   Guest assets (Linux kernel + minimal static musl `verso-guest-init` initramfs) are stored outside
-  Git in `~/.cache/verso/vm/<arch>/` (build locally with `scripts/build-vm-assets.sh`).
+  Git in `~/.cache/verso/vm/<arch>/` (build locally with `./scripts/build-vm-assets.sh`).
   Override paths or pin SHA-256 digests with:
     VERSO_VM_KERNEL / VERSO_VM_KERNEL_SHA256
     VERSO_VM_INITRD / VERSO_VM_INITRD_SHA256
@@ -316,7 +343,10 @@ fn cmd_help(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Some("info") => write_info_help(stdout)?,
         Some("profiles") => write_profiles_help(stdout)?,
         Some("version") => {
-            writeln!(io::stdout(), "verso version - Print the installed verso version")?;
+            writeln!(
+                io::stdout(),
+                "verso version - Print the installed verso version"
+            )?;
         }
         Some("help") => {
             writeln!(
@@ -335,10 +365,13 @@ fn cmd_help(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn cmd_version(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    for arg in args {
+    if let Some(arg) = args.first() {
         match arg.as_str() {
             "-h" | "--help" => {
-                writeln!(io::stdout(), "verso version - Print the installed verso version")?;
+                writeln!(
+                    io::stdout(),
+                    "verso version - Print the installed verso version"
+                )?;
                 return Ok(());
             }
             other => {
@@ -353,16 +386,46 @@ fn cmd_version(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn expand_equals_args(raw: &[String], stop_at_double_dash: bool) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut passthrough = false;
+    for arg in raw {
+        if passthrough {
+            out.push(arg.clone());
+            continue;
+        }
+        if stop_at_double_dash && arg == "--" {
+            passthrough = true;
+            out.push(arg.clone());
+            continue;
+        }
+        if arg.starts_with("--")
+            && let Some((flag, val)) = arg.split_once('=')
+        {
+            out.push(flag.to_string());
+            out.push(val.to_string());
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
+fn is_short_flag(s: &str) -> bool {
+    s.len() == 2 && s.starts_with('-') && s.as_bytes()[1].is_ascii_alphabetic()
+}
+
 fn next_arg<'a>(
     args: &'a [String],
     idx: usize,
     flag: &str,
     subcmd: &str,
 ) -> Result<&'a str, Box<dyn std::error::Error>> {
-    let val = args.get(idx + 1).map(String::as_str).ok_or_else(|| {
-        format!("option '{flag}' requires a value (run `verso {subcmd} --help`)")
-    })?;
-    if val.starts_with("--") {
+    let val = args
+        .get(idx + 1)
+        .map(String::as_str)
+        .ok_or_else(|| format!("option '{flag}' requires a value (run `verso {subcmd} --help`)"))?;
+    if val.starts_with("--") || is_short_flag(val) {
         return Err(format!(
             "option '{flag}' requires a value, got flag '{val}' (run `verso {subcmd} --help`)"
         )
@@ -371,7 +434,52 @@ fn next_arg<'a>(
     Ok(val)
 }
 
-fn parse_uint_arg<T: std::str::FromStr>(
+fn parse_duration_ms_arg(
+    args: &[String],
+    idx: usize,
+    flag: &str,
+    subcmd: &str,
+    min_ms: u64,
+    max_ms: u64,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let raw = args.get(idx + 1).map(String::as_str).ok_or_else(|| {
+        format!("option '{flag}' requires a duration or ms value (run `verso {subcmd} --help`)")
+    })?;
+    let is_negative_number = raw
+        .strip_prefix('-')
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()));
+    if raw.starts_with('-') && !is_negative_number {
+        return Err(format!(
+            "option '{flag}' requires a duration or ms value, got flag '{raw}' (run `verso {subcmd} --help`)"
+        )
+        .into());
+    }
+    let parsed_ms: Option<u64> = if let Some(s) = raw.strip_suffix("ms") {
+        s.parse::<u64>().ok()
+    } else if let Some(s) = raw.strip_suffix('s') {
+        s.parse::<u64>().ok().and_then(|v| v.checked_mul(1_000))
+    } else if let Some(s) = raw.strip_suffix('m') {
+        s.parse::<u64>().ok().and_then(|v| v.checked_mul(60_000))
+    } else if let Some(s) = raw.strip_suffix('h') {
+        s.parse::<u64>().ok().and_then(|v| v.checked_mul(3_600_000))
+    } else {
+        raw.parse::<u64>().ok()
+    };
+    let ms = parsed_ms.ok_or_else(|| {
+        format!(
+            "invalid value '{raw}' for '{flag}' (expected ms integer or suffix like 500ms, 30s, 2m; run `verso {subcmd} --help`)"
+        )
+    })?;
+    if ms < min_ms || ms > max_ms {
+        return Err(format!(
+            "value '{raw}' for '{flag}' out of range (expected {min_ms}..={max_ms} ms; run `verso {subcmd} --help`)"
+        )
+        .into());
+    }
+    Ok(ms)
+}
+
+fn parse_uint_arg<T>(
     args: &[String],
     idx: usize,
     flag: &str,
@@ -380,7 +488,7 @@ fn parse_uint_arg<T: std::str::FromStr>(
     max: usize,
 ) -> Result<T, Box<dyn std::error::Error>>
 where
-    T: Copy + TryInto<usize>,
+    T: std::str::FromStr + Copy + TryInto<usize>,
 {
     let raw = args.get(idx + 1).map(String::as_str).ok_or_else(|| {
         format!("option '{flag}' requires a numeric value (run `verso {subcmd} --help`)")
@@ -400,9 +508,7 @@ where
         )
     })?;
     let as_usize = val.try_into().map_err(|_| {
-        format!(
-            "value '{raw}' for '{flag}' exceeds maximum {max} (run `verso {subcmd} --help`)"
-        )
+        format!("value '{raw}' for '{flag}' exceeds maximum {max} (run `verso {subcmd} --help`)")
     })?;
     if as_usize < min || as_usize > max {
         return Err(format!(
@@ -426,6 +532,11 @@ fn validate_cli_domain(raw: &str, flag: &str) -> Result<String, String> {
     if d.contains('/') || d.contains('\0') || d.chars().any(char::is_whitespace) {
         return Err(format!(
             "invalid {flag} '{raw}': must be a bare hostname without paths or whitespace"
+        ));
+    }
+    if !verso_policy::is_valid_domain_pattern(d) {
+        return Err(format!(
+            "invalid {flag} '{raw}': expected a valid hostname, IP literal, '*.example.com', or '*'"
         ));
     }
     Ok(d.to_string())
@@ -526,8 +637,20 @@ fn parse_secret_spec(raw: &str) -> Result<SecretSpec, String> {
         None => (right.to_string(), None),
     };
     let host = validate_cli_domain(&host, "--secret")?;
+    if host == "*" {
+        return Err(format!(
+            "invalid --secret '{safe}': bare wildcard '*' host is forbidden for secrets (specify an explicit domain)"
+        ));
+    }
+    if real_value.contains('\r') || real_value.contains('\n') || real_value.contains('\0') {
+        return Err(format!(
+            "invalid --secret '{safe}': secret value must not contain CR, LF, or NUL bytes"
+        ));
+    }
     if env_var.contains('\0') || env_var.chars().any(char::is_whitespace) {
-        return Err(format!("invalid env var name '{env_var}' in --secret '{safe}'"));
+        return Err(format!(
+            "invalid env var name '{env_var}' in --secret '{safe}'"
+        ));
     }
 
     Ok(SecretSpec {
@@ -538,25 +661,34 @@ fn parse_secret_spec(raw: &str) -> Result<SecretSpec, String> {
     })
 }
 
-fn generate_placeholder(env_var: &str, idx: usize) -> String {
-    let mut rnd = [0u8; 8];
-    let got = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut rnd))
-        .is_ok();
-    if !got {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0)
-            ^ (idx as u64);
-        rnd = nanos.to_le_bytes();
+fn generate_placeholder(env_var: &str, idx: usize) -> Result<String, String> {
+    let mut rnd = [0u8; 12];
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::getentropy(rnd.as_mut_ptr() as *mut libc::c_void, rnd.len()) };
+        if rc != 0 {
+            return Err(format!(
+                "failed to generate CSPRNG secret placeholder: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let _ = idx;
     }
-    let mut hex = String::with_capacity(16);
+    #[cfg(not(unix))]
+    {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let a = RandomState::new().build_hasher().finish();
+        let b = RandomState::new().build_hasher().finish() ^ (idx as u64);
+        rnd[0..8].copy_from_slice(&a.to_le_bytes());
+        rnd[8..12].copy_from_slice(&b.to_le_bytes()[0..4]);
+    }
+    let mut hex = String::with_capacity(24);
     for b in &rnd {
         use std::fmt::Write;
         let _ = write!(&mut hex, "{b:02x}");
     }
-    format!("VERSO_SECRET_{env_var}_{hex}")
+    Ok(format!("VERSO_SECRET_{env_var}_{hex}"))
 }
 
 fn find_on_host_path(bin: &str) -> Option<PathBuf> {
@@ -610,7 +742,9 @@ fn apply_profile(
             if let Some(r) = rustup
                 && r.exists()
             {
-                policy.env.insert("RUSTUP_HOME".into(), r.display().to_string());
+                policy
+                    .env
+                    .insert("RUSTUP_HOME".into(), r.display().to_string());
                 push_ro(policy, r);
             }
             if let Some(c) = cargo
@@ -628,7 +762,9 @@ fn apply_profile(
                         push_ro(policy, p);
                     }
                 }
-                policy.env.insert("CARGO_HOME".into(), c.display().to_string());
+                policy
+                    .env
+                    .insert("CARGO_HOME".into(), c.display().to_string());
             }
         }
         "node" => {
@@ -723,27 +859,86 @@ fn apply_profile(
     Ok(())
 }
 
-fn cmd_profiles(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    for arg in args {
+fn cmd_profiles(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let args = expand_equals_args(raw_args, false);
+    let mut as_json = false;
+    let mut filter: Option<String> = None;
+    for arg in &args {
         match arg.as_str() {
             "-h" | "--help" => {
                 write_profiles_help(io::stdout())?;
                 return Ok(());
             }
-            other => {
-                return Err(
-                    format!("unknown profiles option '{other}' (run `verso profiles --help`)").into(),
-                );
+            "-j" | "--json" => {
+                as_json = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown profiles option '{other}' (run `verso profiles --help`)"
+                )
+                .into());
+            }
+            name => {
+                if filter.is_some() {
+                    return Err(format!(
+                        "unexpected extra profile argument '{name}' (usage: `verso profiles [NAME] [-j|--json]`)"
+                    )
+                    .into());
+                }
+                filter = Some(name.to_string());
             }
         }
     }
-    println!("Built-in Verso profiles (composable via --profile rust,llm):");
-    for name in ["rust", "node", "python", "go", "dev", "llm", "typo"] {
+
+    const ALL_PROFILES: &[&str] = &["rust", "node", "python", "go", "dev", "llm", "typo"];
+    let selected: Vec<&str> = match filter.as_deref() {
+        Some(name) => {
+            if !ALL_PROFILES.contains(&name) {
+                return Err(format!(
+                    "unknown profile '{name}' (expected: {})",
+                    ALL_PROFILES.join(", ")
+                )
+                .into());
+            }
+            vec![ALL_PROFILES.iter().copied().find(|&p| p == name).unwrap()]
+        }
+        None => ALL_PROFILES.to_vec(),
+    };
+
+    if as_json {
+        let mut entries = Vec::new();
+        for name in selected {
+            let mut pol = SandboxPolicy::strict();
+            let mut paths = Vec::new();
+            match apply_profile(name, &mut pol, &mut paths) {
+                Ok(()) => entries.push(serde_json::json!({
+                    "name": name,
+                    "available": true,
+                    "read_only_paths": pol.fs.read_only_paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                    "allowed_domains": pol.network.allowed_domains,
+                })),
+                Err(e) => entries.push(serde_json::json!({
+                    "name": name,
+                    "available": false,
+                    "error": e,
+                })),
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+        return Ok(());
+    }
+
+    println!("Built-in Verso profiles (composable via `-p rust,llm`):");
+    for name in &selected {
         let mut pol = SandboxPolicy::strict();
         let mut paths = Vec::new();
         match apply_profile(name, &mut pol, &mut paths) {
             Ok(()) => {
-                println!("  {name:<8} ro_paths={} domains={}", pol.fs.read_only_paths.len(), pol.network.allowed_domains.len());
+                println!(
+                    "  {name:<8} ro_paths={} domains={}",
+                    pol.fs.read_only_paths.len(),
+                    pol.network.allowed_domains.len()
+                );
                 for p in &pol.fs.read_only_paths {
                     println!("             ro: {}", p.display());
                 }
@@ -756,27 +951,77 @@ fn cmd_profiles(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    println!(
+        "\nNext: verso run -d . -p {} -- /bin/sh -c 'echo ok'",
+        selected[0]
+    );
     Ok(())
 }
 
-fn cmd_info(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    for arg in args {
+fn cmd_info(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let args = expand_equals_args(raw_args, false);
+    let mut as_json = false;
+    for arg in &args {
         match arg.as_str() {
             "-h" | "--help" => {
                 write_info_help(io::stdout())?;
                 return Ok(());
             }
+            "-j" | "--json" => {
+                as_json = true;
+            }
             other => {
-                return Err(format!("unknown info option '{other}' (run `verso info --help`)").into());
+                return Err(
+                    format!("unknown info option '{other}' (run `verso info --help`)").into(),
+                );
             }
         }
     }
     let rt = VersoRuntime::new(RuntimeConfig::default())?;
-    let cpus = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    println!("Verso v{}", env!("CARGO_PKG_VERSION"));
-    println!("  OS / Arch:           {} / {}", std::env::consts::OS, std::env::consts::ARCH);
+    let cpus = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+
+    #[cfg(feature = "microvm")]
+    let (vm_compiled, vm_engine, vm_ready) = {
+        let st = verso_vm::inspect_vm_status();
+        (true, Some(st.engine), st.ready)
+    };
+    #[cfg(not(feature = "microvm"))]
+    let (vm_compiled, vm_engine, vm_ready): (bool, Option<String>, bool) = (false, None, false);
+
+    if as_json {
+        let payload = serde_json::json!({
+            "version": VERSION,
+            "status": "pre-1.0-unaudited",
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "logical_cpus": cpus,
+            "kernel_backend": rt.backend_name(),
+            "governor_max_concurrent": rt.governor().max_concurrent(),
+            "multiplexed_vfs": rt.has_multiplexed_vfs(),
+            "warm_pool_active": rt.has_warm_pool(),
+            "warm_pool_slots": rt.warm_pool_size(),
+            "microvm_compiled": vm_compiled,
+            "microvm_engine": vm_engine,
+            "microvm_ready": vm_ready,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    println!("Verso v{} (pre-1.0, unaudited)", VERSION);
+    println!(
+        "  OS / Arch:           {} / {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
     println!("  Logical CPUs:        {cpus}");
     println!("  Kernel Backend:      {}", rt.backend_name());
+    #[cfg(windows)]
+    println!(
+        "  Windows Caveat:      Job Object resource/process-tree limits only (not full OS confinement yet)"
+    );
     println!("  Governor Max Execs:  {}", rt.governor().max_concurrent());
     println!(
         "  Multiplexed VFS:     {}",
@@ -788,33 +1033,57 @@ fn cmd_info(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     );
     println!(
         "  Pristine Warm Pool:  {} ({} slots)",
-        if rt.has_warm_pool() { "active" } else { "not needed (direct precompiled fast-path)" },
+        if rt.has_warm_pool() {
+            "active"
+        } else {
+            "not needed (direct precompiled fast-path)"
+        },
         rt.warm_pool_size()
     );
-    #[cfg(feature = "microvm")]
-    {
-        let st = verso_vm::inspect_vm_status();
+    if vm_compiled {
         println!(
-            "  MicroVM Tier:        enabled ({}; ready={})",
-            st.engine, st.ready
+            "  MicroVM Tier:        enabled ({}; ready={vm_ready})",
+            vm_engine.as_deref().unwrap_or("unknown")
+        );
+    } else {
+        println!(
+            "  MicroVM Tier:        not compiled in (optional: cargo build --release -p verso-cli --features microvm)"
         );
     }
-    #[cfg(not(feature = "microvm"))]
-    {
-        println!("  MicroVM Tier:        not compiled in (optional: rebuild with --features microvm)");
-    }
+    println!("\nNext: verso run -d . -D -- /bin/sh -c 'git status --short'");
     Ok(())
 }
 
-fn cmd_vm(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let sub = args.first().map(String::as_str).unwrap_or("--help");
+fn cmd_vm(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let args = expand_equals_args(raw_args, false);
+    // Default bare `verso vm` and `verso vm -j|--json` to `status`!
+    let (sub, rest): (&str, &[String]) = match args.first().map(String::as_str) {
+        None => ("status", &[]),
+        Some("-j") | Some("--json") => ("status", &args[..]),
+        Some(first) => (first, &args[1..]),
+    };
     match sub {
         "-h" | "--help" => {
             write_vm_help(io::stdout())?;
             Ok(())
         }
         "status" => {
-            let as_json = args.get(1).is_some_and(|a| a == "--json");
+            let mut as_json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "-h" | "--help" => {
+                        write_vm_help(io::stdout())?;
+                        return Ok(());
+                    }
+                    "-j" | "--json" => as_json = true,
+                    other => {
+                        return Err(format!(
+                            "unknown `verso vm status` option '{other}' (run `verso vm --help`)"
+                        )
+                        .into());
+                    }
+                }
+            }
             #[cfg(feature = "microvm")]
             {
                 let st = verso_vm::inspect_vm_status();
@@ -823,7 +1092,14 @@ fn cmd_vm(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     println!("Verso MicroVM Status ({} / {}):", st.os, st.arch);
                     println!("  Engine:      {}", st.engine);
-                    println!("  Hypervisor:  {}", if st.hypervisor_available { "available" } else { "unavailable" });
+                    println!(
+                        "  Hypervisor:  {}",
+                        if st.hypervisor_available {
+                            "available"
+                        } else {
+                            "unavailable"
+                        }
+                    );
                     println!("  Cache dir:   {}", st.cache_dir.display());
                     println!(
                         "  Launcher:    {}",
@@ -857,27 +1133,50 @@ fn cmd_vm(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     for note in &st.notes {
                         println!("  Note:        {note}");
                     }
+                    if st.ready {
+                        println!(
+                            "\nNext: verso run --tier microvm -d . -D -- /bin/sh -c 'uname -a'"
+                        );
+                    } else {
+                        println!("\nNext: verso vm init && ./scripts/build-vm-assets.sh");
+                    }
                 }
                 Ok(())
             }
             #[cfg(not(feature = "microvm"))]
             {
                 if as_json {
-                    println!(r#"{{"compiled":false,"ready":false,"hint":"rebuild with --features microvm"}}"#);
+                    println!(
+                        r#"{{"compiled":false,"ready":false,"hint":"cargo build --release -p verso-cli --features microvm"}}"#
+                    );
                 } else {
                     println!("Verso MicroVM tier is not compiled into this binary.");
-                    println!("  Rebuild with: cargo build --release --features microvm");
+                    println!("  Next: cargo build --release -p verso-cli --features microvm");
                 }
                 Ok(())
             }
         }
         "init" => {
+            if let Some(arg) = rest.first() {
+                match arg.as_str() {
+                    "-h" | "--help" => {
+                        write_vm_help(io::stdout())?;
+                        return Ok(());
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown `verso vm init` option '{other}' (run `verso vm --help`)"
+                        )
+                        .into());
+                    }
+                }
+            }
             #[cfg(not(feature = "microvm"))]
             {
-                return Err(
-                    "MicroVM tier is not compiled into this binary (rebuild with --features microvm)"
+                Err(
+                    "MicroVM tier is not compiled into this binary (rebuild with `cargo build --release -p verso-cli --features microvm`)"
                         .into(),
-                );
+                )
             }
             #[cfg(feature = "microvm")]
             {
@@ -898,7 +1197,7 @@ fn cmd_vm(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         println!("Built & signed macOS helper: {}", dest.display());
                     } else {
                         println!(
-                            "macOS helper source not found at {}; run `scripts/build-vm-assets.sh` from the verso repo.",
+                            "macOS helper source not found at {}; run `./scripts/build-vm-assets.sh` from the verso repo.",
                             swift_src.display()
                         );
                     }
@@ -911,11 +1210,14 @@ fn cmd_vm(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 Ok(())
             }
         }
-        other => Err(format!("unknown `verso vm` subcommand '{other}' (expected: status, init)").into()),
+        other => {
+            Err(format!("unknown `verso vm` subcommand '{other}' (expected: status, init)").into())
+        }
     }
 }
 
-fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_run(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let args = expand_equals_args(raw_args, true);
     let mut dir: Option<PathBuf> = None;
     let mut tier = IsolationTier::NativeKernel;
     let mut mode = FsBridgeMode::HybridCow;
@@ -931,6 +1233,8 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut strip_ansi = false;
     let mut show_diff = false;
     let mut commit = false;
+    let mut as_json = false;
+    let mut verbose = false;
     let mut cmd_start: Option<usize> = None;
 
     let mut i = 0;
@@ -944,12 +1248,13 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 cmd_start = Some(i + 1);
                 break;
             }
-            "--dir" => {
-                dir = Some(PathBuf::from(next_arg(args, i, "--dir", "run")?));
+            "-d" | "--dir" => {
+                let flag = args[i].as_str();
+                dir = Some(PathBuf::from(next_arg(&args, i, flag, "run")?));
                 i += 2;
             }
             "--tier" => {
-                let raw = next_arg(args, i, "--tier", "run")?;
+                let raw = next_arg(&args, i, "--tier", "run")?;
                 tier = match raw {
                     "native" | "native_kernel" => IsolationTier::NativeKernel,
                     "microvm" | "micro_vm" => IsolationTier::MicroVm,
@@ -963,7 +1268,7 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 i += 2;
             }
             "--mode" => {
-                let raw = next_arg(args, i, "--mode", "run")?;
+                let raw = next_arg(&args, i, "--mode", "run")?;
                 mode = match raw {
                     "hybrid" => FsBridgeMode::HybridCow,
                     "virtual-mount" => FsBridgeMode::VirtualMount,
@@ -978,8 +1283,9 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 i += 2;
             }
-            "--profile" => {
-                let raw = next_arg(args, i, "--profile", "run")?;
+            "-p" | "--profile" => {
+                let flag = args[i].as_str();
+                let raw = next_arg(&args, i, flag, "run")?;
                 let mut added = 0usize;
                 for p in raw.split(',') {
                     let trimmed = p.trim();
@@ -996,16 +1302,20 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 i += 2;
             }
-            "--secret" => {
-                secrets.push(parse_secret_spec(next_arg(args, i, "--secret", "run")?)?);
+            "-s" | "--secret" => {
+                let flag = args[i].as_str();
+                secrets.push(parse_secret_spec(next_arg(&args, i, flag, "run")?)?);
                 i += 2;
             }
             "--allow-ro" => {
-                allow_ro.push(PathBuf::from(next_arg(args, i, "--allow-ro", "run")?));
+                allow_ro.push(PathBuf::from(next_arg(&args, i, "--allow-ro", "run")?));
                 i += 2;
             }
             "--allow-domain" => {
-                let d = validate_cli_domain(next_arg(args, i, "--allow-domain", "run")?, "--allow-domain")?;
+                let d = validate_cli_domain(
+                    next_arg(&args, i, "--allow-domain", "run")?,
+                    "--allow-domain",
+                )?;
                 allow_domains.push(d);
                 i += 2;
             }
@@ -1013,47 +1323,61 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 allow_private_ips = true;
                 i += 1;
             }
-            "--env" => {
-                let kv = next_arg(args, i, "--env", "run")?;
+            "-e" | "--env" => {
+                let flag = args[i].as_str();
+                let kv = next_arg(&args, i, flag, "run")?;
                 let (k, v) = kv
                     .split_once('=')
-                    .ok_or_else(|| format!("--env expects KEY=VAL, got '{kv}'"))?;
+                    .ok_or_else(|| format!("{flag} expects KEY=VAL, got '{kv}'"))?;
                 if k.is_empty() || k.contains('\0') {
-                    return Err(format!("--env expects non-empty KEY in KEY=VAL, got '{kv}'").into());
+                    return Err(
+                        format!("{flag} expects non-empty KEY in KEY=VAL, got '{kv}'").into(),
+                    );
                 }
                 extra_env.push((k.to_string(), v.to_string()));
                 i += 2;
             }
-            "--env-pass" => {
-                let k = next_arg(args, i, "--env-pass", "run")?;
+            "-E" | "--env-pass" => {
+                let flag = args[i].as_str();
+                let k = next_arg(&args, i, flag, "run")?;
                 let v = std::env::var(k).map_err(|_| {
-                    format!("--env-pass '{k}': host environment variable '{k}' is not set")
+                    format!("{flag} '{k}': host environment variable '{k}' is not set")
                 })?;
                 extra_env.push((k.to_string(), v));
                 i += 2;
             }
-            "--timeout" => {
-                timeout_ms = parse_uint_arg(args, i, "--timeout", "run", 1, 86_400_000)?;
+            "-t" | "--timeout" => {
+                let flag = args[i].as_str();
+                timeout_ms = parse_duration_ms_arg(&args, i, flag, "run", 1, 86_400_000)?;
                 i += 2;
             }
-            "--memory" => {
-                max_memory_mib = Some(parse_uint_arg(args, i, "--memory", "run", 0, 1_048_576)?);
+            "-m" | "--memory" => {
+                let flag = args[i].as_str();
+                max_memory_mib = Some(parse_uint_arg(&args, i, flag, "run", 0, 1_048_576)?);
                 i += 2;
             }
             "--max-pids" => {
-                max_pids = Some(parse_uint_arg(args, i, "--max-pids", "run", 1, 65_536)?);
+                max_pids = Some(parse_uint_arg(&args, i, "--max-pids", "run", 1, 65_536)?);
                 i += 2;
             }
             "--strip-ansi" => {
                 strip_ansi = true;
                 i += 1;
             }
-            "--diff" => {
+            "-D" | "--diff" => {
                 show_diff = true;
                 i += 1;
             }
-            "--commit" => {
+            "-c" | "--commit" => {
                 commit = true;
+                i += 1;
+            }
+            "-j" | "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "-v" | "--verbose" => {
+                verbose = true;
                 i += 1;
             }
             other if other.starts_with('-') => {
@@ -1079,11 +1403,15 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let program = &args[start];
     let prog_args = args[start + 1..].to_vec();
 
-    let mut cfg = RuntimeConfig::default();
-    cfg.warm_pool_size = 0;
-    cfg.enable_multiplexed_vfs =
-        tier == IsolationTier::NativeKernel && mode == FsBridgeMode::HybridCow;
-    let rt = VersoRuntime::new(cfg)?;
+    // Validate directory & full SandboxPolicy BEFORE booting VersoRuntime (avoids
+    // wasting an NFSv3 mount / scratch directory on invalid CLI arguments!).
+    if let Some(ref d) = dir {
+        let meta =
+            fs::metadata(d).map_err(|e| format!("failed to open --dir '{}': {e}", d.display()))?;
+        if !meta.is_dir() {
+            return Err(format!("--dir '{}' is not a directory", d.display()).into());
+        }
+    }
 
     let mut policy = SandboxPolicy::strict()
         .with_tier(tier)
@@ -1100,11 +1428,18 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut extra_path_dirs: Vec<String> = Vec::new();
     for p in &profiles {
+        let prev_ro_len = policy.fs.read_only_paths.len();
         apply_profile(p, &mut policy, &mut extra_path_dirs)?;
+        if tier == IsolationTier::MicroVm && policy.fs.read_only_paths.len() > prev_ro_len {
+            return Err(format!(
+                "--profile '{p}' mounts host toolchain directories, which is not supported on IsolationTier::MicroVm (use `--profile llm` or omit host-path profiles)"
+            )
+            .into());
+        }
     }
 
     for (idx, sec) in secrets.into_iter().enumerate() {
-        let placeholder = generate_placeholder(&sec.env_var, idx);
+        let placeholder = generate_placeholder(&sec.env_var, idx)?;
         let paths = sec.path_prefix.into_iter().collect();
         policy = policy.inject_secret_scoped(
             sec.env_var,
@@ -1142,6 +1477,16 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         policy = policy.with_env(k, v);
     }
 
+    policy.validate()?;
+
+    let cfg = RuntimeConfig {
+        warm_pool_size: 0,
+        enable_multiplexed_vfs: tier == IsolationTier::NativeKernel
+            && mode == FsBridgeMode::HybridCow,
+        ..RuntimeConfig::default()
+    };
+    let rt = VersoRuntime::new(cfg)?;
+
     #[cfg(unix)]
     install_run_signal_handlers();
 
@@ -1155,30 +1500,80 @@ fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let out = sb
         .exec(program, &prog_args, None)
         .map_err(|e| format!("failed to execute '{program}': {e}"))?;
-    io::stdout().write_all(&out.stdout)?;
-    io::stderr().write_all(&out.stderr)?;
 
-    if show_diff {
-        let changes = sb.diff();
-        eprintln!("\n[verso diff: {} changes]", changes.len());
-        for c in &changes {
-            let display_path = if strip_ansi {
-                String::from_utf8_lossy(&verso_policy::strip_ansi_escapes(c.path.as_bytes()))
-                    .into_owned()
-            } else {
-                c.path.clone()
-            };
-            eprintln!("  {:?} {} ({} bytes)", c.kind, display_path, c.size);
+    let changes = if show_diff || as_json {
+        Some(sb.diff())
+    } else {
+        None
+    };
+
+    let mut committed_count: Option<usize> = None;
+    if commit {
+        if out.success() && !verso_sys::process::is_interrupted() {
+            if let Some(ref target) = dir {
+                let n = sb.commit_to_host(target)?;
+                committed_count = Some(n);
+                if !as_json {
+                    eprintln!("[verso committed {n} changes to {}]", target.display());
+                }
+            }
+        } else if !as_json {
+            eprintln!(
+                "[verso skipped --commit: command exited with code {}]",
+                out.exit_code
+            );
         }
     }
 
-    if commit
-        && out.success()
-        && !verso_sys::process::is_interrupted()
-        && let Some(ref target) = dir
-    {
-        let n = sb.commit_to_host(target)?;
-        eprintln!("[verso committed {n} changes to {}]", target.display());
+    if as_json {
+        let diff_json: Vec<serde_json::Value> = changes
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "path": c.path,
+                    "kind": format!("{:?}", c.kind),
+                    "size": c.size,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "exit_code": out.exit_code,
+            "timed_out": out.timed_out,
+            "duration_ms": (out.duration_us as f64) / 1000.0,
+            "truncated": out.truncated,
+            "stdout": String::from_utf8_lossy(&out.stdout),
+            "stderr": String::from_utf8_lossy(&out.stderr),
+            "diff": diff_json,
+            "committed": committed_count,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        io::stdout().write_all(&out.stdout)?;
+        io::stderr().write_all(&out.stderr)?;
+        if show_diff && let Some(ref ch) = changes {
+            eprintln!("\n[verso diff: {} changes]", ch.len());
+            for c in ch {
+                let display_path = if strip_ansi {
+                    String::from_utf8_lossy(&verso_policy::strip_ansi_escapes(c.path.as_bytes()))
+                        .into_owned()
+                } else {
+                    c.path.clone()
+                };
+                eprintln!("  {:?} {} ({} bytes)", c.kind, display_path, c.size);
+            }
+        }
+    }
+
+    if verbose {
+        eprintln!(
+            "[verso] tier={tier:?} mode={mode:?} exit={} duration={:.2}ms timed_out={} truncated={}",
+            out.exit_code,
+            (out.duration_us as f64) / 1000.0,
+            out.timed_out,
+            out.truncated
+        );
     }
 
     let exit_code = out.exit_code;
@@ -1206,7 +1601,8 @@ fn install_run_signal_handlers() {
     }
 }
 
-fn cmd_rpc(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_rpc(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let args = expand_equals_args(raw_args, false);
     let mut cfg = RuntimeConfig::default();
     let mut i = 0;
     while i < args.len() {
@@ -1215,17 +1611,20 @@ fn cmd_rpc(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 write_rpc_help(io::stdout())?;
                 return Ok(());
             }
-            "--warm-pool" => {
-                cfg.warm_pool_size = parse_uint_arg(args, i, "--warm-pool", "rpc", 0, 256)?;
+            "-w" | "--warm-pool" => {
+                let flag = args[i].as_str();
+                cfg.warm_pool_size = parse_uint_arg(&args, i, flag, "rpc", 0, 256)?;
                 i += 2;
             }
-            "--max-concurrent" => {
-                cfg.max_concurrent_execs =
-                    Some(parse_uint_arg(args, i, "--max-concurrent", "rpc", 1, 4_096)?);
+            "-c" | "--max-concurrent" => {
+                let flag = args[i].as_str();
+                cfg.max_concurrent_execs = Some(parse_uint_arg(&args, i, flag, "rpc", 1, 4_096)?);
                 i += 2;
             }
             other => {
-                return Err(format!("unknown rpc option '{other}' (run `verso rpc --help`)").into());
+                return Err(
+                    format!("unknown rpc option '{other}' (run `verso rpc --help`)").into(),
+                );
             }
         }
     }
@@ -1239,6 +1638,8 @@ fn cmd_rpc(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 /// Measure LIVE whole-process-tree RSS (current engine + all parked workers/children) in MiB
 /// via `ps -o rss=` — honest whole-host accounting rather than `RUSAGE_SELF` alone!
 fn whole_tree_rss_mib(extra_pids: &[u32]) -> f64 {
+    #[cfg(not(unix))]
+    let _ = extra_pids;
     #[cfg(unix)]
     {
         let mut pids = vec![std::process::id()];
@@ -1271,7 +1672,8 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_bench(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let args = expand_equals_args(raw_args, false);
     let mut num_sandboxes: usize = 1_000;
     let mut num_execs: usize = 100;
     let mut base_dir: Option<PathBuf> = None;
@@ -1289,15 +1691,16 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--sandboxes" => {
-                num_sandboxes = parse_uint_arg(args, i, "--sandboxes", "bench", 1, 10_000_000)?;
+                num_sandboxes = parse_uint_arg(&args, i, "--sandboxes", "bench", 1, 10_000_000)?;
                 i += 2;
             }
             "--execs" => {
-                num_execs = parse_uint_arg(args, i, "--execs", "bench", 1, 1_000_000)?;
+                num_execs = parse_uint_arg(&args, i, "--execs", "bench", 1, 1_000_000)?;
                 i += 2;
             }
-            "--dir" => {
-                base_dir = Some(PathBuf::from(next_arg(args, i, "--dir", "bench")?));
+            "-d" | "--dir" => {
+                let flag = args[i].as_str();
+                base_dir = Some(PathBuf::from(next_arg(&args, i, flag, "bench")?));
                 i += 2;
             }
             "--torture-100k" => {
@@ -1305,12 +1708,19 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 i += 1;
             }
             "--prove-scale" => {
-                prove_scale = Some(parse_uint_arg(args, i, "--prove-scale", "bench", 1, 10_000_000)?);
+                prove_scale = Some(parse_uint_arg(
+                    &args,
+                    i,
+                    "--prove-scale",
+                    "bench",
+                    1,
+                    10_000_000,
+                )?);
                 i += 2;
             }
             "--payload-bytes" => {
                 payload_bytes =
-                    parse_uint_arg(args, i, "--payload-bytes", "bench", 1, 64 * 1024 * 1024)?;
+                    parse_uint_arg(&args, i, "--payload-bytes", "bench", 1, 64 * 1024 * 1024)?;
                 i += 2;
             }
             "--with-egress" => {
@@ -1318,7 +1728,14 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 i += 1;
             }
             "--concurrent-procs" => {
-                concurrent_procs = Some(parse_uint_arg(args, i, "--concurrent-procs", "bench", 1, 4_096)?);
+                concurrent_procs = Some(parse_uint_arg(
+                    &args,
+                    i,
+                    "--concurrent-procs",
+                    "bench",
+                    1,
+                    4_096,
+                )?);
                 i += 2;
             }
             other => {
@@ -1327,6 +1744,16 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+    }
+
+    if torture_100k && (prove_scale.is_some() || concurrent_procs.is_some()) {
+        return Err(
+            "--torture-100k cannot be combined with --prove-scale or --concurrent-procs (run `verso bench --help`)"
+                .into(),
+        );
+    }
+    if with_egress && prove_scale.is_none() {
+        return Err("--with-egress requires --prove-scale <N> (run `verso bench --help`)".into());
     }
 
     if let Some(n) = prove_scale {
@@ -1390,12 +1817,16 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         sandboxes.push(sb);
     }
     let fleet_ms = t_fleet.elapsed().as_secs_f64() * 1000.0;
-    fork_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    fork_us.sort_by(f64::total_cmp);
 
     let t_vfs = Instant::now();
     for (idx, sb) in sandboxes.iter().enumerate() {
         let _ = sb.read_file("branch.txt")?;
-        sb.edit_file("branch.txt", &format!("sandbox-{idx}"), &format!("edited-{idx}"))?;
+        sb.edit_file(
+            "branch.txt",
+            &format!("sandbox-{idx}"),
+            &format!("edited-{idx}"),
+        )?;
         let hits = sb.grep("edited-", Some("branch.txt"), 10)?;
         assert_eq!(hits.len(), 1);
         sb.restore("init")?;
@@ -1441,7 +1872,7 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         assert!(out.success(), "stderr={}", out.stderr_str());
         exec_ms.push(t.elapsed().as_secs_f64() * 1000.0);
     }
-    exec_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    exec_ms.sort_by(f64::total_cmp);
 
     // Start foreground host responsiveness probe (measures scheduler jitter on normal priority!)
     let stop_probe = Arc::new(AtomicBool::new(false));
@@ -1481,10 +1912,13 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     stop_probe.store(true, Ordering::Relaxed);
     let mut fg_jitters = probe_handle.join().unwrap();
-    fg_jitters.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    fg_jitters.sort_by(f64::total_cmp);
     let exec_stats = rt.stats();
 
-    println!("[2] Kernel-Confined Execution ({}) + Foreground Host Responsiveness", rt.backend_name());
+    println!(
+        "[2] Kernel-Confined Execution ({}) + Foreground Host Responsiveness",
+        rt.backend_name()
+    );
     println!(
         "    Hot `/bin/cat` Latency (30 runs): p50 {:.2} ms | p95 {:.2} ms | p99 {:.2} ms | min {:.2} ms",
         percentile(&exec_ms, 0.50),
@@ -1517,7 +1951,10 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let t_git = Instant::now();
         let git_out = sb_git.bash("git status --short")?;
         let git_ms = t_git.elapsed().as_secs_f64() * 1000.0;
-        println!("[3] Real `git status --short` Inside Confined Zero-Walk Sandbox ({})", repo.display());
+        println!(
+            "[3] Real `git status --short` Inside Confined Zero-Walk Sandbox ({})",
+            repo.display()
+        );
         println!(
             "    Exit: {} | Elapsed: {:.2} ms | Saw untracked probe: {}\n",
             git_out.exit_code,
@@ -1543,12 +1980,25 @@ fn cmd_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+struct TempPathGuard(PathBuf);
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if self.0.is_dir() {
+            let _ = fs::remove_dir_all(&self.0);
+        } else {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
 /// Pin a synthetic 100,000-file repository, fork 1,000 branches, write 1 divergent
 /// file per branch, and run a confined native `/bin/cat` reader in ALL 1,000 branches
 /// with ZERO repository walks on the warm path!
 fn run_100k_torture_test(rt: &Arc<VersoRuntime>) -> Result<(), Box<dyn std::error::Error>> {
     let repo_dir = std::env::temp_dir().join(format!("verso-100k-repo-{}", std::process::id()));
     let _ = fs::remove_dir_all(&repo_dir);
+    let _repo_guard = TempPathGuard(repo_dir.clone());
 
     println!("[4] 100,000-File Repository × 1,000-Branch Zero-Walk Torture Test");
     let t_gen = Instant::now();
@@ -1572,7 +2022,10 @@ fn run_100k_torture_test(rt: &Arc<VersoRuntime>) -> Result<(), Box<dyn std::erro
         h.join().unwrap();
     }
     let gen_ms = t_gen.elapsed().as_secs_f64() * 1000.0;
-    println!("    Generated 100,000-file base tree on disk in {:.1} ms", gen_ms);
+    println!(
+        "    Generated 100,000-file base tree on disk in {:.1} ms",
+        gen_ms
+    );
 
     // 1. Pin base tree in O(1) (ZERO files scanned!)
     let t_pin = Instant::now();
@@ -1629,7 +2082,7 @@ fn run_100k_torture_test(rt: &Arc<VersoRuntime>) -> Result<(), Box<dyn std::erro
     }
     let total_exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
     per_branch_ms.extend(per_branch_shared.lock().unwrap().iter().copied());
-    per_branch_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    per_branch_ms.sort_by(f64::total_cmp);
 
     let rss_after = whole_tree_rss_mib(&rt.parked_worker_pids());
     println!(
@@ -1841,6 +2294,16 @@ fn run_prove_scale(
         step += 1;
     }
 
+    // Create a real host-side canary file outside the sandbox so confinement checks
+    // actively verify blocked host reads on BOTH macOS and Linux (not just `/etc/shadow`!).
+    let canary_dir = std::env::temp_dir().join(format!("verso-canary-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&canary_dir);
+    fs::create_dir_all(&canary_dir)?;
+    let canary_file = canary_dir.join("secret.txt");
+    fs::write(&canary_file, b"HOST_CANARY_SECRET\n")?;
+    let _canary_guard = TempPathGuard(canary_dir);
+    let canary_path_str = canary_file.display().to_string();
+
     let mut exec_lats = Vec::with_capacity(sample_indices.len());
     let mut confinement_checks_passed = 0usize;
     let t_verify = Instant::now();
@@ -1848,11 +2311,13 @@ fn run_prove_scale(
         let expected_header = format!("sandbox={idx} nonce={:016x}", deterministic_nonce(idx));
         let expected_len = make_unique_payload(idx, payload_bytes).len();
         let t0 = Instant::now();
-        // On every 20th sample, also actively test host-escape confinement (/etc/shadow write/read)!
+        // On every 20th sample, also actively test host-escape confinement against the real canary file!
         let out = if pos % 20 == 0 {
-            sandboxes[idx].bash(
-                "head -n 1 identity.txt && wc -c < identity.txt && (! cat /etc/shadow >/dev/null 2>&1) && echo CONFINED_OK",
-            )?
+            let script = format!(
+                "head -n 1 identity.txt && wc -c < identity.txt && (! cat '{}' >/dev/null 2>&1) && echo CONFINED_OK",
+                canary_path_str.replace('\'', "'\\''")
+            );
+            sandboxes[idx].bash(&script)?
         } else {
             sandboxes[idx].bash("head -n 1 identity.txt && wc -c < identity.txt")?
         };
@@ -1884,7 +2349,7 @@ fn run_prove_scale(
         exec_lats.push(dt);
     }
     let verify_ms = t_verify.elapsed().as_secs_f64() * 1000.0;
-    exec_lats.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    exec_lats.sort_by(f64::total_cmp);
 
     println!(
         "[2] Real Confined OS Executions Across {} Distinct Sandboxes (0..{}, ALL {} STILL LIVE!)",
@@ -1924,9 +2389,11 @@ fn run_prove_scale(
 /// exact same wall-clock instant (proving genuine parallel OS-process concurrency,
 /// NOT just parked idle state!).
 fn run_concurrent_procs_proof(m: usize) -> Result<(), Box<dyn std::error::Error>> {
-    let mut cfg = RuntimeConfig::default();
-    cfg.max_concurrent_execs = Some(m);
-    cfg.warm_pool_size = m.min(16);
+    let cfg = RuntimeConfig {
+        max_concurrent_execs: Some(m),
+        warm_pool_size: m.min(16),
+        ..RuntimeConfig::default()
+    };
     let rt = VersoRuntime::new(cfg)?;
     let rss_before = whole_tree_rss_mib(&rt.parked_worker_pids());
 
@@ -1959,8 +2426,14 @@ fn run_concurrent_procs_proof(m: usize) -> Result<(), Box<dyn std::error::Error>
                 assert!(out.success(), "proc {i} failed: {}", out.stderr_str());
                 let stdout = out.stdout_str();
                 let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
-                assert_eq!(lines.first().copied(), Some(format!("live-proc-{i}").as_str()));
-                lines.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0)
+                assert_eq!(
+                    lines.first().copied(),
+                    Some(format!("live-proc-{i}").as_str())
+                );
+                lines
+                    .get(1)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0)
             })
         })
         .collect();
@@ -1975,7 +2448,7 @@ fn run_concurrent_procs_proof(m: usize) -> Result<(), Box<dyn std::error::Error>
     let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
     stop_probe.store(true, Ordering::Relaxed);
     let mut jitters = probe_handle.join().unwrap();
-    jitters.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    jitters.sort_by(f64::total_cmp);
     let stats = rt.stats();
     let rss_after = whole_tree_rss_mib(&rt.parked_worker_pids());
 

@@ -23,13 +23,26 @@ pub fn is_interrupted() -> bool {
     INTERRUPTED.load(Ordering::Acquire)
 }
 
-fn read_bounded<R: Read>(mut reader: R, max_bytes: usize, shared: Arc<Mutex<(Vec<u8>, bool)>>) {
+fn read_bounded<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+    shared: Arc<Mutex<(Vec<u8>, bool)>>,
+    detached: Arc<AtomicBool>,
+) {
     let mut buf = [0u8; 8192];
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                if detached.load(Ordering::Acquire) {
+                    // Caller already timed out waiting for an escaped grandchild holding
+                    // this pipe open; drain without retaining or allocating memory.
+                    continue;
+                }
                 if let Ok(mut guard) = shared.lock() {
+                    if detached.load(Ordering::Acquire) {
+                        continue;
+                    }
                     let (ref mut out, ref mut truncated) = *guard;
                     if out.len() < max_bytes {
                         let remaining = max_bytes - out.len();
@@ -55,11 +68,13 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize, shared: Arc<Mutex<(Vec
 fn join_with_timeout(
     handle: thread::JoinHandle<()>,
     shared: Arc<Mutex<(Vec<u8>, bool)>>,
+    detached: Arc<AtomicBool>,
     grace: Duration,
 ) -> (Vec<u8>, bool) {
     let deadline = Instant::now() + grace;
     while !handle.is_finished() {
         if Instant::now() >= deadline {
+            detached.store(true, Ordering::Release);
             let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
             let out = std::mem::take(&mut guard.0);
             return (out, true);
@@ -98,22 +113,30 @@ pub fn wait_with_limits(
 ) -> SysResult<ExecOutput> {
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_cap = max_output_bytes / 2;
-    let stderr_cap = max_output_bytes - stdout_cap;
+    let stdout_cap = if max_output_bytes == 1 {
+        1
+    } else {
+        max_output_bytes / 2
+    };
+    let stderr_cap = max_output_bytes.saturating_sub(stdout_cap);
 
     let out_buf = Arc::new(Mutex::new((Vec::new(), false)));
     let err_buf = Arc::new(Mutex::new((Vec::new(), false)));
+    let out_detached = Arc::new(AtomicBool::new(false));
+    let err_detached = Arc::new(AtomicBool::new(false));
     let out_shared = Arc::clone(&out_buf);
     let err_shared = Arc::clone(&err_buf);
+    let out_det = Arc::clone(&out_detached);
+    let err_det = Arc::clone(&err_detached);
 
     let out_handle = thread::spawn(move || {
         if let Some(r) = stdout_pipe {
-            read_bounded(r, stdout_cap, out_shared);
+            read_bounded(r, stdout_cap, out_shared, out_det);
         }
     });
     let err_handle = thread::spawn(move || {
         if let Some(r) = stderr_pipe {
-            read_bounded(r, stderr_cap, err_shared);
+            read_bounded(r, stderr_cap, err_shared, err_det);
         }
     });
 
@@ -144,7 +167,15 @@ pub fn wait_with_limits(
                     thread::sleep(Duration::from_millis(3));
                 }
             }
-            Err(e) => return Err(SysError::Io(e)),
+            Err(e) => {
+                kill_process_tree(&mut child);
+                let _ = child.wait();
+                let _ =
+                    join_with_timeout(out_handle, out_buf, out_detached, Duration::from_millis(50));
+                let _ =
+                    join_with_timeout(err_handle, err_buf, err_detached, Duration::from_millis(50));
+                return Err(SysError::Io(e));
+            }
         }
     };
 
@@ -158,8 +189,18 @@ pub fn wait_with_limits(
         }
     }
 
-    let (raw_stdout, out_trunc) = join_with_timeout(out_handle, out_buf, Duration::from_millis(150));
-    let (raw_stderr, err_trunc) = join_with_timeout(err_handle, err_buf, Duration::from_millis(150));
+    let (raw_stdout, out_trunc) = join_with_timeout(
+        out_handle,
+        out_buf,
+        out_detached,
+        Duration::from_millis(150),
+    );
+    let (raw_stderr, err_trunc) = join_with_timeout(
+        err_handle,
+        err_buf,
+        err_detached,
+        Duration::from_millis(150),
+    );
 
     let stdout = if strip_ansi {
         strip_ansi_escapes(&raw_stdout)

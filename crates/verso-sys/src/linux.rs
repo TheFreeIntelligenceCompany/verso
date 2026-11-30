@@ -127,10 +127,20 @@ fn blocked_syscalls() -> Option<&'static [u32]> {
             libc::SYS_add_key as u32,
             libc::SYS_request_key as u32,
             libc::SYS_keyctl as u32,
+            libc::SYS_process_vm_readv as u32,
+            libc::SYS_process_vm_writev as u32,
+            libc::SYS_kcmp as u32,
             425, // io_uring_setup
             426, // io_uring_enter
             427, // io_uring_register
+            428, // open_tree
+            429, // move_mount
+            430, // fsopen
+            431, // fsconfig
+            432, // fsmount
+            433, // fspick
             438, // pidfd_getfd
+            442, // mount_setattr
         ])
     }
     #[cfg(target_arch = "aarch64")]
@@ -157,10 +167,20 @@ fn blocked_syscalls() -> Option<&'static [u32]> {
             libc::SYS_add_key as u32,
             libc::SYS_request_key as u32,
             libc::SYS_keyctl as u32,
+            libc::SYS_process_vm_readv as u32,
+            libc::SYS_process_vm_writev as u32,
+            libc::SYS_kcmp as u32,
             425, // io_uring_setup
             426, // io_uring_enter
             427, // io_uring_register
+            428, // open_tree
+            429, // move_mount
+            430, // fsopen
+            431, // fsconfig
+            432, // fsmount
+            433, // fspick
             438, // pidfd_getfd
+            442, // mount_setattr
         ])
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -170,6 +190,7 @@ fn blocked_syscalls() -> Option<&'static [u32]> {
 }
 
 const LANDLOCK_RULE_NET_PORT: u32 = 2; // ABI v4
+const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0; // ABI v4
 const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1; // ABI v4
 
 const RO_FILE_FS: u64 = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE;
@@ -302,6 +323,7 @@ struct PrecomputedLandlockPath {
     cpath: CString,
     is_dir: bool,
     is_rw: bool,
+    nofollow: bool,
 }
 
 struct PrecomputedLinuxPlan {
@@ -316,21 +338,64 @@ struct PrecomputedLinuxPlan {
     max_fd: i32,
 }
 
+fn canonical_best_effort(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && let Ok(cp) = fs::canonicalize(parent)
+        {
+            return cp.join(name);
+        }
+        path.to_path_buf()
+    })
+}
+
+fn check_not_overlapping_deny_paths(allowed: &Path, deny_paths: &[PathBuf]) -> std::io::Result<()> {
+    let canon_allowed = canonical_best_effort(allowed);
+    for deny in deny_paths {
+        let canon_deny = canonical_best_effort(deny);
+        // Landlock is purely allowlist-based and cannot carve out negative subtrees:
+        // fail closed if an allowed path equals or contains any denied sensitive path!
+        if canon_deny.starts_with(&canon_allowed) || canon_allowed.starts_with(&canon_deny) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "Linux Landlock cannot enforce deny_path '{}' beneath/overlapping allowed path '{}' (fail-closed)",
+                    deny.display(),
+                    allowed.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn push_precomputed_path(
     out: &mut Vec<PrecomputedLandlockPath>,
     path: &Path,
     is_rw: bool,
+    nofollow: bool,
 ) -> std::io::Result<()> {
-    let meta = match fs::metadata(path) {
+    let meta = match if nofollow {
+        fs::symlink_metadata(path)
+    } else {
+        fs::metadata(path)
+    } {
         Ok(m) => m,
         Err(_) => return Ok(()),
     };
+    if nofollow && meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing symlink in Landlock allowlist: {}", path.display()),
+        ));
+    }
     let cpath = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))?;
     out.push(PrecomputedLandlockPath {
         cpath,
         is_dir: meta.is_dir(),
         is_rw,
+        nofollow,
     });
     Ok(())
 }
@@ -352,6 +417,16 @@ fn precompute_linux_plan(
     let uid_map = format!("{uid} {uid} 1\n").into_bytes();
     let gid_map = format!("{gid} {gid} 1\n").into_bytes();
 
+    // Fail closed if any user-requested allowed path overlaps a configured deny_path.
+    for ro in &policy.fs.read_only_paths {
+        check_not_overlapping_deny_paths(ro, &policy.fs.deny_paths)?;
+    }
+    check_not_overlapping_deny_paths(workspace_root, &policy.fs.deny_paths)?;
+    check_not_overlapping_deny_paths(tmp_dir, &policy.fs.deny_paths)?;
+    for rw in policy.fs.read_write_paths.iter().chain(extra_rw.iter()) {
+        check_not_overlapping_deny_paths(rw, &policy.fs.deny_paths)?;
+    }
+
     let mut paths = Vec::new();
     if policy.fs.allow_system_toolchain {
         for p in [
@@ -366,20 +441,20 @@ fn precompute_linux_plan(
             "/dev/random",
             "/proc",
         ] {
-            push_precomputed_path(&mut paths, Path::new(p), false)?;
+            push_precomputed_path(&mut paths, Path::new(p), false, false)?;
         }
-        push_precomputed_path(&mut paths, Path::new("/dev/null"), true)?;
+        push_precomputed_path(&mut paths, Path::new("/dev/null"), true, false)?;
     }
     for ro in &policy.fs.read_only_paths {
-        push_precomputed_path(&mut paths, ro, false)?;
+        push_precomputed_path(&mut paths, ro, false, false)?;
     }
-    push_precomputed_path(&mut paths, workspace_root, true)?;
-    push_precomputed_path(&mut paths, tmp_dir, true)?;
+    push_precomputed_path(&mut paths, workspace_root, true, true)?;
+    push_precomputed_path(&mut paths, tmp_dir, true, true)?;
     for rw in policy.fs.read_write_paths.iter().chain(extra_rw.iter()) {
-        push_precomputed_path(&mut paths, rw, true)?;
+        push_precomputed_path(&mut paths, rw, true, false)?;
     }
     if let Some(ref sock) = policy.network.proxy_socket_path {
-        push_precomputed_path(&mut paths, sock, true)?;
+        push_precomputed_path(&mut paths, sock, true, true)?;
     }
 
     let seccomp_prog = build_seccomp_bpf()?;
@@ -408,7 +483,11 @@ fn write_proc_raw(path_nul: &[u8], data: &[u8]) -> std::io::Result<()> {
             return Err(std::io::Error::last_os_error());
         }
         let n = libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
-        let saved = std::io::Error::last_os_error();
+        let saved = if n < 0 {
+            std::io::Error::last_os_error()
+        } else {
+            std::io::Error::from_raw_os_error(libc::EIO)
+        };
         libc::close(fd);
         if n != data.len() as isize {
             return Err(saved);
@@ -435,7 +514,11 @@ fn add_landlock_precomputed(
         return Ok(());
     }
     unsafe {
-        let fd = libc::open(entry.cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+        let mut open_flags = libc::O_PATH | libc::O_CLOEXEC;
+        if entry.nofollow {
+            open_flags |= libc::O_NOFOLLOW;
+        }
+        let fd = libc::open(entry.cpath.as_ptr(), open_flags);
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -517,7 +600,7 @@ fn apply_precomputed_plan(plan: &PrecomputedLinuxPlan) -> std::io::Result<()> {
         let attr = LandlockRulesetAttr {
             handled_access_fs: handled_fs,
             handled_access_net: if need_tcp_proxy_port {
-                LANDLOCK_ACCESS_NET_CONNECT_TCP
+                LANDLOCK_ACCESS_NET_CONNECT_TCP | LANDLOCK_ACCESS_NET_BIND_TCP
             } else {
                 0
             },
@@ -553,9 +636,7 @@ fn apply_precomputed_plan(plan: &PrecomputedLinuxPlan) -> std::io::Result<()> {
             for entry in &plan.paths {
                 add_landlock_precomputed(ruleset_fd, entry, rw_access, handled_fs)?;
             }
-            if need_tcp_proxy_port
-                && let Some(port) = plan.proxy_port
-            {
+            if need_tcp_proxy_port && let Some(port) = plan.proxy_port {
                 let net_attr = LandlockNetPortAttr {
                     allowed_access: LANDLOCK_ACCESS_NET_CONNECT_TCP,
                     port: port as u64,
@@ -614,7 +695,7 @@ fn compute_max_fd_to_scan() -> i32 {
     }
     let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
     let rlim_cap = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0 {
-        (rlim.rlim_cur as i32).clamp(1024, 65_536)
+        rlim.rlim_cur.clamp(1024, 65_536) as i32
     } else {
         4096
     };
@@ -633,41 +714,54 @@ fn close_extra_fds(max_fd: i32) {
     }
 }
 
+fn setrlimit_clamped(resource: libc::__rlimit_resource_t, soft: u64, hard: u64) {
+    unsafe {
+        let mut cur: libc::rlimit = std::mem::zeroed();
+        let (eff_soft, eff_hard) = if libc::getrlimit(resource, &mut cur) == 0 {
+            let h = hard.min(cur.rlim_max);
+            (soft.min(h), h)
+        } else {
+            (soft, hard)
+        };
+        let lim = libc::rlimit {
+            rlim_cur: eff_soft,
+            rlim_max: eff_hard,
+        };
+        let _ = libc::setrlimit(resource, &lim);
+    }
+}
+
 pub fn apply_resource_limits(policy: &SandboxPolicy) {
     unsafe {
         if policy.limits.background_qos {
             let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
         }
-        let cpu = libc::rlimit {
-            rlim_cur: policy.limits.max_cpu_secs,
-            rlim_max: policy.limits.max_cpu_secs.saturating_add(5),
-        };
-        let _ = libc::setrlimit(libc::RLIMIT_CPU, &cpu);
+    }
+    setrlimit_clamped(
+        libc::RLIMIT_CPU,
+        policy.limits.max_cpu_secs,
+        policy.limits.max_cpu_secs.saturating_add(5),
+    );
+    setrlimit_clamped(
+        libc::RLIMIT_NOFILE,
+        policy.limits.max_open_files,
+        policy.limits.max_open_files,
+    );
+    setrlimit_clamped(libc::RLIMIT_CORE, 0, 0);
 
-        let nofile = libc::rlimit {
-            rlim_cur: policy.limits.max_open_files,
-            rlim_max: policy.limits.max_open_files,
-        };
-        let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &nofile);
+    // NOTE: Do NOT clamp per-UID `RLIMIT_NPROC` to a low `max_pids` value!
+    // On Linux, `RLIMIT_NPROC` counts ALL processes AND threads owned by the same
+    // real UID across the entire host (even across user namespaces), so setting 64
+    // breaks any multi-threaded host runtime or parallel sandbox burst with EAGAIN.
+    // Per-sandbox process trees are reaped via dedicated process groups (`killpg`)
+    // and bounded wall-clock timeouts (and cgroup v2 `pids.max` when delegated).
 
-        // NOTE: Do NOT clamp per-UID `RLIMIT_NPROC` to a low `max_pids` value!
-        // On Linux, `RLIMIT_NPROC` counts ALL processes AND threads owned by the same
-        // real UID across the entire host (even across user namespaces), so setting 64
-        // breaks any multi-threaded host runtime or parallel sandbox burst with EAGAIN.
-        // Per-sandbox process trees are reaped via dedicated process groups (`killpg`)
-        // and bounded wall-clock timeouts (and cgroup v2 `pids.max` when delegated).
-
-        // Use `RLIMIT_DATA` rather than tight `RLIMIT_AS` for default limits so runtimes
-        // that reserve multi-GiB `PROT_NONE` virtual address arenas (Node.js V8 pointer
-        // compression cage, Go runtime, rustc/LLVM) run cleanly inside Landlock+Seccomp!
-        let mem_bytes = policy.limits.max_memory_mib.saturating_mul(1024 * 1024);
-        if mem_bytes > 0 {
-            let data = libc::rlimit {
-                rlim_cur: mem_bytes,
-                rlim_max: mem_bytes,
-            };
-            let _ = libc::setrlimit(libc::RLIMIT_DATA, &data);
-        }
+    // Use `RLIMIT_DATA` rather than tight `RLIMIT_AS` for default limits so runtimes
+    // that reserve multi-GiB `PROT_NONE` virtual address arenas (Node.js V8 pointer
+    // compression cage, Go runtime, rustc/LLVM) run cleanly inside Landlock+Seccomp!
+    let mem_bytes = policy.limits.max_memory_mib.saturating_mul(1024 * 1024);
+    if mem_bytes > 0 {
+        setrlimit_clamped(libc::RLIMIT_DATA, mem_bytes, mem_bytes);
     }
 }
 
@@ -677,8 +771,12 @@ pub fn confine_current_process(
     policy: &SandboxPolicy,
     extra_rw_paths: &[PathBuf],
 ) -> SysResult<()> {
+    policy
+        .validate()
+        .map_err(|e| SysError::ConfinementFailed(e.to_string()))?;
     let plan = precompute_linux_plan(workspace_root, tmp_dir, policy, extra_rw_paths)
         .map_err(|e| SysError::ConfinementFailed(format!("linux confinement plan failed: {e}")))?;
+    close_extra_fds(plan.max_fd);
     apply_resource_limits(policy);
     apply_precomputed_plan(&plan)
         .map_err(|e| SysError::ConfinementFailed(format!("linux confinement failed: {e}")))?;
@@ -722,11 +820,11 @@ impl IsolationBackend for LinuxKernelBackend {
         fs::create_dir_all(&spec.workspace_root)?;
         fs::create_dir_all(&spec.tmp_dir)?;
 
-        let env = spec
-            .policy
-            .build_child_env(&spec.cwd, &spec.tmp_dir);
+        let env = spec.policy.build_child_env(&spec.cwd, &spec.tmp_dir);
         let plan = precompute_linux_plan(&spec.workspace_root, &spec.tmp_dir, &spec.policy, &[])
-            .map_err(|e| SysError::ConfinementFailed(format!("linux confinement plan failed: {e}")))?;
+            .map_err(|e| {
+                SysError::ConfinementFailed(format!("linux confinement plan failed: {e}"))
+            })?;
         let policy = spec.policy.clone();
 
         let mut cmd = Command::new(&spec.program);

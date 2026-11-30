@@ -70,9 +70,34 @@ pub fn default_cache_dir() -> PathBuf {
         return PathBuf::from(custom);
     }
     let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    home.join(".cache").join("verso").join("vm").join(guest_arch())
+        .unwrap_or_else(|| PathBuf::from(".verso-cache"));
+    home.join(".cache")
+        .join("verso")
+        .join("vm")
+        .join(guest_arch())
+}
+
+fn resolved_cache_dir() -> Result<PathBuf, String> {
+    if let Ok(custom) = std::env::var("VERSO_VM_CACHE_DIR")
+        && !custom.trim().is_empty()
+    {
+        return Ok(PathBuf::from(custom));
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            "cannot determine MicroVM asset cache directory: neither HOME nor VERSO_VM_CACHE_DIR is set (refusing world-writable /tmp fallback)"
+                .to_string()
+        })?;
+    Ok(home
+        .join(".cache")
+        .join("verso")
+        .join("vm")
+        .join(guest_arch()))
 }
 
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
@@ -128,16 +153,18 @@ pub fn discover_macos_helper() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let cached = default_cache_dir().join("verso-vm-macos");
-    if cached.is_file() {
-        return Some(cached);
-    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         let sibling = dir.join("verso-vm-macos");
         if sibling.is_file() {
             return Some(sibling);
+        }
+    }
+    if let Ok(cache) = resolved_cache_dir() {
+        let cached = cache.join("verso-vm-macos");
+        if cached.is_file() {
+            return Some(cached);
         }
     }
     find_in_path("verso-vm-macos")
@@ -152,9 +179,11 @@ pub fn discover_firecracker() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let cached = default_cache_dir().join("firecracker");
-    if cached.is_file() {
-        return Some(cached);
+    if let Ok(cache) = resolved_cache_dir() {
+        let cached = cache.join("firecracker");
+        if cached.is_file() {
+            return Some(cached);
+        }
     }
     find_in_path("firecracker")
 }
@@ -173,7 +202,7 @@ pub fn discover_firecracker_jailer() -> Option<PathBuf> {
 
 /// Resolve and SHA-256-verify all required guest assets & host launcher binary.
 pub fn resolve_and_verify_assets() -> Result<ResolvedVmAssets, String> {
-    let cache = default_cache_dir();
+    let cache = resolved_cache_dir()?;
 
     let kernel = std::env::var("VERSO_VM_KERNEL")
         .ok()
@@ -195,7 +224,10 @@ pub fn resolve_and_verify_assets() -> Result<ResolvedVmAssets, String> {
             )
         })?;
     if !kernel.is_file() {
-        return Err(format!("VERSO_VM_KERNEL '{}' does not exist", kernel.display()));
+        return Err(format!(
+            "VERSO_VM_KERNEL '{}' does not exist",
+            kernel.display()
+        ));
     }
 
     let initrd = std::env::var("VERSO_VM_INITRD")
@@ -233,31 +265,59 @@ pub fn resolve_and_verify_assets() -> Result<ResolvedVmAssets, String> {
         ));
     }
 
-    // Verify optional pinned SHA-256 digests from environment (independent of cache dir!)
+    // Verify optional pinned SHA-256 digests from environment (fail closed if pin set for absent asset!)
     if let Ok(expected) = std::env::var("VERSO_VM_KERNEL_SHA256")
         && !expected.trim().is_empty()
     {
         verify_expected_sha256("kernel", &kernel, &expected)?;
     }
-    if let (Ok(expected), Some(p)) = (std::env::var("VERSO_VM_INITRD_SHA256"), &initrd)
+    if let Ok(expected) = std::env::var("VERSO_VM_INITRD_SHA256")
         && !expected.trim().is_empty()
     {
+        let p = initrd.as_ref().ok_or_else(|| {
+            "VERSO_VM_INITRD_SHA256 is set, but no initrd asset was found".to_string()
+        })?;
         verify_expected_sha256("initrd", p, &expected)?;
     }
-    if let (Ok(expected), Some(p)) = (std::env::var("VERSO_VM_ROOTFS_SHA256"), &rootfs)
+    if let Ok(expected) = std::env::var("VERSO_VM_ROOTFS_SHA256")
         && !expected.trim().is_empty()
     {
+        let p = rootfs.as_ref().ok_or_else(|| {
+            "VERSO_VM_ROOTFS_SHA256 is set, but no rootfs asset was found".to_string()
+        })?;
         verify_expected_sha256("rootfs", p, &expected)?;
     }
 
-    // Also verify cached `manifest.json` when using cached files (catches disk corruption!)
+    // Verify cached `manifest.json` whenever ANY resolved asset lives in `cache` — fail closed
+    // on unreadable/corrupt JSON or architecture mismatch so tampering cannot silently skip checks.
+    let any_cached = kernel.starts_with(&cache)
+        || initrd.as_ref().is_some_and(|p| p.starts_with(&cache))
+        || rootfs.as_ref().is_some_and(|p| p.starts_with(&cache));
     let manifest_path = cache.join("manifest.json");
-    if manifest_path.is_file()
-        && kernel.starts_with(&cache)
-        && let Ok(text) = fs::read_to_string(&manifest_path)
-        && let Ok(m) = serde_json::from_str::<VmAssetManifest>(&text)
-    {
-        verify_expected_sha256("kernel", &kernel, &m.kernel_sha256)?;
+    if any_cached && manifest_path.exists() {
+        let text = fs::read_to_string(&manifest_path).map_err(|e| {
+            format!(
+                "failed to read MicroVM asset manifest '{}': {e}",
+                manifest_path.display()
+            )
+        })?;
+        let m: VmAssetManifest = serde_json::from_str(&text).map_err(|e| {
+            format!(
+                "corrupt MicroVM asset manifest '{}': {e}",
+                manifest_path.display()
+            )
+        })?;
+        if m.arch != guest_arch() {
+            return Err(format!(
+                "MicroVM asset manifest '{}' is for arch '{}', expected '{}'",
+                manifest_path.display(),
+                m.arch,
+                guest_arch()
+            ));
+        }
+        if kernel.starts_with(&cache) {
+            verify_expected_sha256("kernel", &kernel, &m.kernel_sha256)?;
+        }
         if let (Some(p), Some(exp)) = (&initrd, &m.initrd_sha256)
             && p.starts_with(&cache)
         {
@@ -275,9 +335,12 @@ pub fn resolve_and_verify_assets() -> Result<ResolvedVmAssets, String> {
     let firecracker_jailer = discover_firecracker_jailer();
 
     #[cfg(target_os = "macos")]
-    if let (Some(helper), Ok(expected)) = (&macos_helper, std::env::var("VERSO_VM_HELPER_SHA256"))
+    if let Ok(expected) = std::env::var("VERSO_VM_HELPER_SHA256")
         && !expected.trim().is_empty()
     {
+        let helper = macos_helper.as_ref().ok_or_else(|| {
+            "VERSO_VM_HELPER_SHA256 is set, but no verso-vm-macos helper was found".to_string()
+        })?;
         verify_expected_sha256("verso-vm-macos helper", helper, &expected)?;
     }
 
@@ -309,9 +372,16 @@ pub fn inspect_vm_status() -> VmStatus {
 
     #[cfg(target_os = "linux")]
     let (engine, hypervisor_available, helper_or_vmm_path) = {
-        let kvm = fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_ok();
+        let kvm = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .is_ok();
         if !kvm {
-            notes.push("/dev/kvm is not accessible (hardware virtualization required for Firecracker)".into());
+            notes.push(
+                "/dev/kvm is not accessible (hardware virtualization required for Firecracker)"
+                    .into(),
+            );
         }
         let fc = discover_firecracker();
         if fc.is_none() {
@@ -349,5 +419,59 @@ pub fn inspect_vm_status() -> VmStatus {
         helper_or_vmm_path,
         ready,
         notes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_manifest_and_arch_mismatch_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("verso-assets-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Image"), b"fake-kernel").unwrap();
+        fs::write(dir.join("initramfs.cpio.gz"), b"fake-initrd").unwrap();
+        fs::write(dir.join("manifest.json"), b"{not-valid-json").unwrap();
+
+        // Point VERSO_VM_CACHE_DIR to our temp dir
+        unsafe {
+            std::env::set_var("VERSO_VM_CACHE_DIR", &dir);
+            std::env::remove_var("VERSO_VM_KERNEL");
+            std::env::remove_var("VERSO_VM_INITRD");
+            std::env::remove_var("VERSO_VM_ROOTFS");
+        }
+        let err = resolve_and_verify_assets().unwrap_err();
+        assert!(
+            err.contains("corrupt MicroVM asset manifest"),
+            "corrupt manifest MUST fail closed, got: {err}"
+        );
+
+        // Wrong arch manifest must also fail closed!
+        let ksha = sha256_file(&dir.join("Image")).unwrap();
+        let isha = sha256_file(&dir.join("initramfs.cpio.gz")).unwrap();
+        let wrong_arch = if guest_arch() == "aarch64" {
+            "x86_64"
+        } else {
+            "aarch64"
+        };
+        let bad_manifest = serde_json::json!({
+            "arch": wrong_arch,
+            "kernel_sha256": ksha,
+            "initrd_sha256": isha,
+            "rootfs_sha256": null,
+        });
+        fs::write(dir.join("manifest.json"), bad_manifest.to_string()).unwrap();
+        let err2 = resolve_and_verify_assets().unwrap_err();
+        assert!(
+            err2.contains("is for arch"),
+            "wrong-arch manifest MUST fail closed, got: {err2}"
+        );
+
+        unsafe {
+            std::env::remove_var("VERSO_VM_CACHE_DIR");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
