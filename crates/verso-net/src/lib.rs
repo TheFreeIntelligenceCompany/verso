@@ -1646,15 +1646,14 @@ struct BusRoute {
 fn parse_bus_target(target: &str) -> Option<Result<BusRoute, &'static str>> {
     let raw_path = if target.starts_with(BUS_GATEWAY_PREFIX) {
         target
-    } else if let Some(rest) = target.strip_prefix("http://") {
+    } else {
+        let rest = target.strip_prefix("http://")?;
         let idx = rest.find('/')?;
         let p = &rest[idx..];
         if !p.starts_with(BUS_GATEWAY_PREFIX) {
             return None;
         }
         p
-    } else {
-        return None;
     };
 
     let Some(after) = raw_path.strip_prefix(BUS_GATEWAY_PREFIX) else {
@@ -1725,15 +1724,14 @@ struct TlsGatewayRoute {
 fn parse_tls_gateway_target(target: &str) -> Option<Result<TlsGatewayRoute, &'static str>> {
     let raw_path = if target.starts_with(TLS_GATEWAY_PREFIX) {
         target
-    } else if let Some(rest) = target.strip_prefix("http://") {
+    } else {
+        let rest = target.strip_prefix("http://")?;
         let idx = rest.find('/')?;
         let p = &rest[idx..];
         if !p.starts_with(TLS_GATEWAY_PREFIX) {
             return None;
         }
         p
-    } else {
-        return None;
     };
 
     let Some(after) = raw_path.strip_prefix(TLS_GATEWAY_PREFIX) else {

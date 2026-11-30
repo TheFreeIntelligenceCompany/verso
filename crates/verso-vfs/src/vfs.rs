@@ -443,11 +443,11 @@ impl VirtualFs {
     }
 
     fn path_starts_with_policy(path: &Path, prefix: &Path) -> bool {
-        if path.starts_with(prefix) {
-            return true;
-        }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
+            if path.starts_with(prefix) {
+                return true;
+            }
             let p_low = path.to_string_lossy().to_ascii_lowercase();
             let pre_low = prefix.to_string_lossy().to_ascii_lowercase();
             if p_low == pre_low {
@@ -457,8 +457,12 @@ impl VirtualFs {
             if let Some(rest) = p_low.strip_prefix(&pre_low) {
                 return rest.starts_with(sep) || rest.starts_with('/') || pre_low.ends_with(sep);
             }
+            false
         }
-        false
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            path.starts_with(prefix)
+        }
     }
 
     /// Returns `true` if `norm` resolves inside any host `deny_paths` entry (e.g. `~/.ssh`).

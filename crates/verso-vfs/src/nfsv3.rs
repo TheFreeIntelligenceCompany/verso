@@ -794,6 +794,7 @@ impl MultiplexedNfsMount {
         #[cfg(not(unix))]
         std::fs::create_dir_all(&mount_point)?;
         let router = RouterTable::multiplexed();
+        #[cfg(target_os = "macos")]
         let export_path = router
             .single_export_path
             .clone()

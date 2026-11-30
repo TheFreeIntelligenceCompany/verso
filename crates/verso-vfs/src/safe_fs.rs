@@ -9,7 +9,10 @@
 //! - Rejects any symlink, `..`, or absolute path along the path.
 
 use crate::vfs::{VfsError, VfsResult, normalize_vpath};
-use std::fs::{self, File};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
+#[cfg(unix)]
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -468,6 +471,17 @@ pub fn safe_read_file(root_dir: &Path, rel_path: &str) -> VfsResult<Vec<u8>> {
         if meta.file_type().is_symlink() {
             return Err(VfsError::SymlinkEscape(norm));
         }
+        if !meta.is_file() {
+            return Err(VfsError::InvalidPath(format!(
+                "refusing to read non-regular file: {norm}"
+            )));
+        }
+        if meta.len() > MAX_VFS_FILE_BYTES as u64 {
+            return Err(VfsError::InvalidPath(format!(
+                "file '{norm}' ({} bytes) exceeds maximum VFS file size ({MAX_VFS_FILE_BYTES} bytes)",
+                meta.len()
+            )));
+        }
         Ok(fs::read(&p)?)
     }
 }
@@ -728,9 +742,10 @@ pub fn safe_symlink(root_dir: &Path, rel_path: &str, target: &str) -> VfsResult<
     #[cfg(not(unix))]
     {
         let _ = (root_dir, target);
-        Err(VfsError::Unsupported(
-            "symlink creation requires unix".into(),
-        ))
+        Err(VfsError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlink creation requires unix",
+        )))
     }
 }
 
