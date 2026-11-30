@@ -910,7 +910,12 @@ fn close_extra_fds(max_fd: i32) {
     }
 }
 
-fn setrlimit_clamped(resource: libc::__rlimit_resource_t, soft: u64, hard: u64) {
+#[cfg(target_env = "gnu")]
+type RlimitResource = libc::__rlimit_resource_t;
+#[cfg(not(target_env = "gnu"))]
+type RlimitResource = libc::c_int;
+
+fn setrlimit_clamped(resource: RlimitResource, soft: u64, hard: u64) {
     unsafe {
         let mut cur: libc::rlimit = std::mem::zeroed();
         let (eff_soft, eff_hard) = if libc::getrlimit(resource, &mut cur) == 0 {
