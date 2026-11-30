@@ -355,9 +355,36 @@ impl Drop for StagingDirGuard {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn random_hex(num_bytes: usize) -> io::Result<String> {
     let mut rnd = vec![0u8; num_bytes];
-    let rc = unsafe { libc::getentropy(rnd.as_mut_ptr() as *mut libc::c_void, rnd.len()) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
+    #[cfg(target_os = "linux")]
+    {
+        let mut filled = 0usize;
+        while filled < rnd.len() {
+            let n = unsafe {
+                libc::getrandom(
+                    rnd[filled..].as_mut_ptr() as *mut libc::c_void,
+                    rnd.len() - filled,
+                    0,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(io::Error::other("getrandom returned 0 bytes"));
+            }
+            filled += n as usize;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let rc = unsafe { libc::getentropy(rnd.as_mut_ptr() as *mut libc::c_void, rnd.len()) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
     let mut hex = String::with_capacity(num_bytes * 2);
     for b in rnd {
