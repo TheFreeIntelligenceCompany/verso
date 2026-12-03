@@ -1351,9 +1351,9 @@ impl Sandbox {
         }
 
         // Path 2: Eager Native CoW workspace (`FsBridgeMode::EagerCow`)
-        if self.eager_ws.is_some() {
-            let any_running = self.has_running_sessions();
-            let ws = self.eager_ws.as_mut().unwrap();
+        let any_running_sessions = self.has_running_sessions();
+        if let Some(ref mut ws) = self.eager_ws {
+            let any_running = any_running_sessions;
             self.runtime.governor.record_cold_exec();
             {
                 // Preserve any disk changes written by active background sessions FIRST!

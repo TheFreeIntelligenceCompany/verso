@@ -301,9 +301,9 @@ impl ConfinedSession {
         #[cfg(not(unix))]
         {
             let _ = spec;
-            return Err(SysError::ConfinementFailed(
+            Err(SysError::ConfinementFailed(
                 "long-lived sessions are not yet supported on Windows (use bash/exec for AppContainer+JobObject confined execution)".into(),
-            ));
+            ))
         }
 
         #[cfg(unix)]
