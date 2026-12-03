@@ -1,6 +1,7 @@
 """Zero-dependency Python SDK for Verso OS sandboxes over `verso rpc`."""
 
 from .client import (
+    CheckpointInfo,
     DirEntry,
     ExecResult,
     FileChange,
@@ -8,6 +9,7 @@ from .client import (
     RuntimeStats,
     Sandbox,
     SecretSpec,
+    SessionInfo,
     SnapshotInfo,
     VersoClient,
     VersoError,
@@ -17,6 +19,7 @@ from .client import (
 )
 
 __all__ = [
+    "CheckpointInfo",
     "DirEntry",
     "ExecResult",
     "FileChange",
@@ -24,6 +27,7 @@ __all__ = [
     "RuntimeStats",
     "Sandbox",
     "SecretSpec",
+    "SessionInfo",
     "SnapshotInfo",
     "VersoClient",
     "VersoError",

@@ -103,18 +103,28 @@ NETWORK & SECRETS:
                             `/` like `/v1/` to avoid matching `/v1other`).
   --allow-private-ips       Allow egress broker to reach loopback/RFC1918 IPs (e.g. Ollama);
                             blocked by default for anti-SSRF protection
+  --allow-loopback-bind     Opt-in (macOS Seatbelt): allow binding localhost TCP ports for dev
+                            preview servers (still blocks 0.0.0.0 & internet; fails closed on Linux/microvm)
+  --allow-port <PORT>       Opt-in (macOS Seatbelt): allow binding ONLY this localhost TCP port
+                            (repeatable, 1..=65535; fails closed on Linux/microvm)
+  --allow-deferred-exec     Opt-in: permit writing deferred host-exec paths (e.g. .git/config,
+                            .vscode/*) inside the sandbox overlay (blocked by default)
 
 ENVIRONMENT & LIMITS:
   -e, --env <KEY=VAL>       Set an explicit environment variable inside the sandbox (repeatable)
   -E, --env-pass <KEY>      Forward an existing host environment variable by name (repeatable)
   -t, --timeout <DUR>       Wall-clock command timeout: ms integer or suffix (`500ms`, `30s`, `2m`)
-                            (default: 30s; exit 124 on timeout)
-  -m, --memory <MIB>        Memory limit in MiB (default: 512; 0 = unlimited; RLIMIT_DATA on
-                            Linux, Job limit on Windows; not enforced via rlimit on macOS)
-  --max-pids <N>            Process limit (default: 64; enforced via Windows Job ACTIVE_PROCESS;
-                            Unix uses timeout + host watchdog + killpg)
+                            (default: 30s; up to 24h; exit 124 on timeout)
+  --cpu-secs <N>            CPU time limit in seconds via RLIMIT_CPU (default: 60; 0 = unlimited)
+  -m, --memory <MIB>        Memory limit in MiB (default: 512; 0 = unlimited; enforced via
+                            RLIMIT_DATA/cgroup v2 on Linux, libproc footprint watchdog on macOS,
+                            and Job limit on Windows)
+  --max-pids <N>            Process limit (default: 64; enforced via Windows Job ACTIVE_PROCESS,
+                            Linux cgroup v2 pids.max, and macOS libproc process-tree watchdog)
+  --max-output <BYTES>      Retained stdout+stderr capture buffer cap (default: 2097152 = 2 MiB)
 
 OUTPUT & COMMIT:
+  --stream                  Stream stdout/stderr live while the command runs (ignored with --json)
   -D, --diff                Print changed file paths, kinds (Created/Modified/Deleted), and byte
                             sizes to stderr after execution
   -c, --commit              Atomically & symlink-safely commit overlay changes back to --dir on
@@ -182,23 +192,28 @@ PROTOCOL OVERVIEW:
   Request:  {{"id": 1, "op": "<op>", ...}}
   Response: {{"id": 1, "ok": true, "result": ...}}  |  {{"id": 1, "ok": false, "error": "..."}}
 
-OPERATIONS (17) & RESULT SHAPES:
+OPERATIONS (26) & RESULT SHAPES:
   stats      -> RuntimeStats object (active_sandboxes, total_execs, unique_blobs, ...)
   create     -> {{"sandbox_id": "sb-1", "virtual_mount": null|"<path>"}}
                 Optional request fields (omit `base_dir` for empty VFS; default `tier`:
                 `"native_kernel"`, default `fs_mode`: `"hybrid_cow"`, default `timeout_ms`: `30000`):
                   base_dir (string), tier ("native_kernel"|"micro_vm"),
                   fs_mode ("hybrid_cow"|"virtual_mount"|"virtual_only"|"eager_cow"),
-                  timeout_ms (u64, 1..=3600000), allowed_domains ([string]), allow_private_ips (bool),
+                  timeout_ms (u64, 1..=86400000), max_cpu_secs (u64, 0=unlimited),
+                  max_output_bytes (usize, 1..=67108864), max_memory_mib (u64), max_pids (u64),
+                  allow_deferred_exec_paths (bool), allow_pty (bool),
+                  allow_loopback_bind (bool), allowed_bind_ports ([u16]),
+                  allowed_domains ([string]), allow_private_ips (bool),
                   bus_channels ([string]), sender_id (string),
                   read_only_paths ([string], host paths exposed read-only inside sandbox),
                   env ({{"K": "V"}}), secrets ([{{"env_var","host","path_prefix"?,"value"?}}])
   fork       -> {{"sandbox_id": "sb-2"}}  (req: `sandbox_id`; O(1) CoW fork; child inherits
                 `bus_channels` and receives a fresh internal egress token & default sender_id)
-  destroy    -> {{"destroyed": bool}}     (req: `sandbox_id`; idempotent — returns `false` if
-                already destroyed/missing; revokes egress lease)
-  read       -> {{"content": "<utf8>"}}   (req: `sandbox_id`, `path`; lossy UTF-8 for binaries)
-  write      -> {{"written": true}}       (req: `sandbox_id`, `path`, `content`)
+  destroy    -> {{"destroyed": bool}}     (req: `sandbox_id`; idempotent — kills sessions & revokes lease)
+  read       -> {{"content": "<utf8|base64>", "encoding": "utf8"|"base64", ...}}
+                (req: `sandbox_id`, `path`, opt `encoding`: `"utf8"` | `"base64"`)
+  write      -> {{"written": true, "size": <usize>}}
+                (req: `sandbox_id`, `path`, `content`, opt `encoding`: `"utf8"` | `"base64"`)
   edit       -> {{"edited": true}}        (req: `sandbox_id`, `path`, `old_text`, `new_text`;
                 rejects empty `old_text`, non-UTF-8 binary files, or 0/>1 matches)
   delete     -> {{"deleted": true}}       (req: `sandbox_id`, `path`; removes file/dir in VFS)
@@ -210,9 +225,23 @@ OPERATIONS (17) & RESULT SHAPES:
   diff       -> [{{"path","kind","file_type","size"}}]  (req: `sandbox_id`)
   commit     -> {{"committed": <usize>}}                (req: `sandbox_id`, `target_dir`; requires
                 `--allow-commit` flag; symlink-safe atomic commit respecting deny paths)
-  bash       -> [Concurrent] {{"exit_code","timed_out","stdout","stderr","duration_us","truncated"}}
-                (req: `sandbox_id`, `command`)
-  exec       -> [Concurrent] same result shape as `bash` (req: `sandbox_id`, `program`, opt `args`)
+  checkpoint -> {{"checkpoint_dir","sandbox_id","saved_at_secs","schema_version"}}
+                (req: `sandbox_id`, `checkpoint_dir`; atomic SHA-256 disk checkpoint, never saves secrets)
+  resume     -> {{"sandbox_id": "sb-...", "virtual_mount": null|"<path>"}}
+                (req: `checkpoint_dir`, opt `base_dir`, opt `secrets`; verified restore across restarts)
+  bash       -> [Concurrent] {{"exit_code","timed_out","stdout","stderr","duration_us","truncated",...}}
+                (req: `sandbox_id`, `command`, opt `env`, `timeout_ms`, `max_cpu_secs`,
+                 `max_output_bytes`, `stdin`|`stdin_base64`, `stream`, `stream_encoding`)
+  exec       -> [Concurrent] same result/options as `bash` (req: `sandbox_id`, `program`, opt `args`)
+  spawn      -> {{"session_id": "sess-1", "pid": u32, "pty": bool}}
+                (req: `sandbox_id`, `command` | `program`+`args`, opt `env`, `max_duration_ms`,
+                 `max_cpu_secs`, `pty`, `rows`, `cols`, `stream`, `stream_encoding`)
+  stdin      -> {{"written": usize, "eof": bool}} (req: `sandbox_id`, `session_id`, opt `data`, `encoding`, `eof`)
+  resize     -> {{"resized": true, "rows": u16, "cols": u16}} (req: `sandbox_id`, `session_id`, `rows`, `cols`)
+  signal     -> {{"signaled": true, "signal": i32}} (req: `sandbox_id`, `session_id`, opt `signal`)
+  kill       -> {{"killed": bool}} (req: `sandbox_id`, `session_id`)
+  wait       -> [Concurrent] session snapshot (req: `sandbox_id`, `session_id`, opt `timeout_ms`)
+  ps         -> [session snapshot, ...] (req: `sandbox_id`)
 
 INTER-SANDBOX MESSAGE BUS:
   Pass `"bus_channels": ["swarm"]` (and optional `"sender_id": "coder"`) to `create`
@@ -1372,10 +1401,16 @@ fn cmd_run(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut allow_ro: Vec<PathBuf> = Vec::new();
     let mut allow_domains: Vec<String> = Vec::new();
     let mut allow_private_ips = false;
+    let mut allow_loopback_bind = false;
+    let mut allow_ports: Vec<u16> = Vec::new();
+    let mut allow_deferred_exec = false;
     let mut extra_env: Vec<(String, String)> = Vec::new();
     let mut timeout_ms: u64 = 30_000;
+    let mut max_cpu_secs: Option<u64> = None;
+    let mut max_output_bytes: Option<usize> = None;
     let mut max_memory_mib: Option<u64> = None;
     let mut max_pids: Option<u64> = None;
+    let mut stream_output = false;
     let mut strip_ansi = false;
     let mut show_diff = false;
     let mut commit = false;
@@ -1497,14 +1532,46 @@ fn cmd_run(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 timeout_ms = parse_duration_ms_arg(&args, i, flag, "run", 1, 86_400_000)?;
                 i += 2;
             }
+            "--cpu-secs" => {
+                max_cpu_secs = Some(parse_uint_arg(&args, i, "--cpu-secs", "run", 0, 86_400)?);
+                i += 2;
+            }
+            "--max-output" => {
+                max_output_bytes = Some(parse_uint_arg::<usize>(
+                    &args,
+                    i,
+                    "--max-output",
+                    "run",
+                    1,
+                    64 * 1024 * 1024,
+                )?);
+                i += 2;
+            }
             "-m" | "--memory" => {
                 let flag = args[i].as_str();
                 max_memory_mib = Some(parse_uint_arg(&args, i, flag, "run", 0, 1_048_576)?);
                 i += 2;
             }
             "--max-pids" => {
-                max_pids = Some(parse_uint_arg(&args, i, "--max-pids", "run", 1, 65_536)?);
+                max_pids = Some(parse_uint_arg(&args, i, "--max-pids", "run", 1, 4_096)?);
                 i += 2;
+            }
+            "--allow-loopback-bind" => {
+                allow_loopback_bind = true;
+                i += 1;
+            }
+            "--allow-port" => {
+                let port = parse_uint_arg::<u16>(&args, i, "--allow-port", "run", 1, 65_535)?;
+                allow_ports.push(port);
+                i += 2;
+            }
+            "--allow-deferred-exec" => {
+                allow_deferred_exec = true;
+                i += 1;
+            }
+            "--stream" => {
+                stream_output = true;
+                i += 1;
             }
             "--strip-ansi" => {
                 strip_ansi = true;
@@ -1564,7 +1631,18 @@ fn cmd_run(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .with_fs_mode(mode)
         .with_timeout(Duration::from_millis(timeout_ms))
         .with_strip_ansi(strip_ansi)
-        .allow_private_ips(allow_private_ips);
+        .allow_private_ips(allow_private_ips)
+        .allow_deferred_exec_paths(allow_deferred_exec)
+        .allow_loopback_bind(allow_loopback_bind);
+    for port in allow_ports {
+        policy = policy.allow_bind_port(port);
+    }
+    if let Some(cpu) = max_cpu_secs {
+        policy = policy.with_max_cpu_secs(cpu);
+    }
+    if let Some(max_out) = max_output_bytes {
+        policy = policy.with_max_output_bytes(max_out);
+    }
     if let Some(mem) = max_memory_mib {
         policy.limits.max_memory_mib = mem;
     }
@@ -1643,8 +1721,29 @@ fn cmd_run(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         None => rt.create_empty(policy)?,
     };
 
+    let live_stream = stream_output && !as_json;
+    let exec_opts = verso_runtime::ExecOptions {
+        on_output: if live_stream {
+            Some(verso_sys::StreamSink(Arc::new(|kind, bytes| match kind {
+                verso_sys::StreamKind::Stdout => {
+                    let mut out = io::stdout().lock();
+                    let _ = out.write_all(bytes);
+                    let _ = out.flush();
+                }
+                verso_sys::StreamKind::Stderr => {
+                    let mut err = io::stderr().lock();
+                    let _ = err.write_all(bytes);
+                    let _ = err.flush();
+                }
+            })))
+        } else {
+            None
+        },
+        ..verso_runtime::ExecOptions::default()
+    };
+
     let out = sb
-        .exec(program, &prog_args, None)
+        .exec_with_options(program, &prog_args, exec_opts)
         .map_err(|e| format!("failed to execute '{program}': {e}"))?;
 
     let changes = if show_diff || as_json {
@@ -1684,7 +1783,7 @@ fn cmd_run(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 })
             })
             .collect();
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "exit_code": out.exit_code,
             "timed_out": out.timed_out,
             "duration_ms": (out.duration_us as f64) / 1000.0,
@@ -1694,10 +1793,18 @@ fn cmd_run(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "diff": diff_json,
             "committed": committed_count,
         });
+        if let Some(ref lim) = out.limit_exceeded {
+            payload["limit_exceeded"] = serde_json::json!(lim);
+        }
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
-        io::stdout().write_all(&out.stdout)?;
-        io::stderr().write_all(&out.stderr)?;
+        if !live_stream {
+            io::stdout().write_all(&out.stdout)?;
+            io::stderr().write_all(&out.stderr)?;
+        }
+        if let Some(ref lim) = out.limit_exceeded {
+            eprintln!("[verso resource watchdog: {lim}]");
+        }
         if show_diff && let Some(ref ch) = changes {
             eprintln!("\n[verso diff: {} changes]", ch.len());
             for c in ch {

@@ -22,7 +22,18 @@ fn global_and_per_subcommand_help_write_to_stdout_and_exit_zero() {
         (&["help"], &["COMMANDS:", "version"]),
         (
             &["help", "run"],
-            &["verso run -", "--secret", "--mode", "VERSO_HTTPS_GATEWAY"],
+            &[
+                "verso run -",
+                "--secret",
+                "--mode",
+                "VERSO_HTTPS_GATEWAY",
+                "--cpu-secs",
+                "--max-output",
+                "--stream",
+                "--allow-deferred-exec",
+                "--allow-loopback-bind",
+                "--allow-port",
+            ],
         ),
         (
             &["run", "--help"],
@@ -32,7 +43,7 @@ fn global_and_per_subcommand_help_write_to_stdout_and_exit_zero() {
             &["help", "rpc"],
             &[
                 "verso rpc -",
-                "OPERATIONS (17) & RESULT SHAPES:",
+                "OPERATIONS (26) & RESULT SHAPES:",
                 "--allow-commit",
                 "--vm-warm-pool",
                 "bus_channels",
@@ -763,4 +774,103 @@ fn rpc_delete_commit_gating_and_mcp_stdio_round_trip() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_task_container_flags_stream_limits_and_validation() {
+    // 1. Streaming + unlimited CPU + custom max-output
+    let out = Command::new(verso_bin())
+        .args([
+            "run",
+            "--cpu-secs",
+            "0",
+            "--max-output",
+            "65536",
+            "--stream",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf 'STREAM_ONE\\n'; printf 'STREAM_TWO\\n'",
+        ])
+        .output()
+        .expect("spawn verso run --stream");
+    assert!(
+        out.status.success(),
+        "verso run --stream failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("STREAM_ONE") && stdout.contains("STREAM_TWO"),
+        "expected streamed output, got: {stdout}"
+    );
+
+    // 2. Opt-in --allow-deferred-exec allows writing .git/config when committing
+    let tmp = std::env::temp_dir().join(format!("verso-cli-deferred-exec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join(".git")).unwrap();
+    std::fs::write(tmp.join(".git/config"), "[core]\n").unwrap();
+
+    // Without --allow-deferred-exec, commit skips .git/config and leaves host file untouched!
+    let blocked = Command::new(verso_bin())
+        .args([
+            "run",
+            "-d",
+            tmp.to_str().unwrap(),
+            "--commit",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf '[user]\\nname=x\\n' >> .git/config",
+        ])
+        .output()
+        .expect("spawn verso blocked commit");
+    assert!(
+        !std::fs::read_to_string(tmp.join(".git/config"))
+            .unwrap()
+            .contains("name=x"),
+        "default commit must NOT write .git/config on host; stderr={}",
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+
+    // With --allow-deferred-exec, committing .git/config succeeds!
+    let allowed = Command::new(verso_bin())
+        .args([
+            "run",
+            "-d",
+            tmp.to_str().unwrap(),
+            "--commit",
+            "--allow-deferred-exec",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf '[user]\\nname=ok\\n' >> .git/config",
+        ])
+        .output()
+        .expect("spawn verso allowed commit");
+    assert!(
+        allowed.status.success(),
+        "--allow-deferred-exec commit failed: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(tmp.join(".git/config"))
+            .unwrap()
+            .contains("name=ok")
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 3. Adversarial flag validation: --max-output 0 and --allow-port 0 MUST fail cleanly
+    for bad_args in [
+        &["run", "--max-output", "0", "--", "/bin/true"][..],
+        &["run", "--allow-port", "0", "--", "/bin/true"][..],
+        &["run", "--allow-port", "99999", "--", "/bin/true"][..],
+    ] {
+        let bad = Command::new(verso_bin())
+            .args(bad_args)
+            .output()
+            .expect("spawn verso bad flag");
+        assert!(!bad.status.success(), "expected failure for {bad_args:?}");
+    }
 }

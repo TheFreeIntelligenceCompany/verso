@@ -90,13 +90,19 @@ verso run [OPTIONS] -- <COMMAND> [ARGS...]
 | `--allow-private-ips` | `false` | Permits `EgressBroker` to connect to loopback/RFC1918/private IPs (e.g., local Ollama or mock LLM servers). Blocked by default to prevent SSRF. |
 | `-e, --env <KEY=VAL>` | none | Repeatable explicit environment variable set inside the sandbox. |
 | `-E, --env-pass <KEY>` | none | Repeatable: forwards host environment variable `<KEY>` into the sandbox (errors if unset on host). |
-| `-t, --timeout <DUR>` | `30s` | Wall-clock timeout: ms integer (`30000`) or duration suffix (`500ms`, `30s`, `2m`, `1h`). Timed-out processes return exit code `124`. |
-| `-m, --memory <MIB>` | `512` | Memory limit in MiB (`RLIMIT_DATA` on Linux; `JOB_OBJECT_LIMIT_JOB_MEMORY` on Windows; not enforced via rlimit on macOS). |
-| `--max-pids <N>` | `64` | Process limit (`JOB_OBJECT_LIMIT_ACTIVE_PROCESS` on Windows; validated `> 0` on all platforms). |
+| `-t, --timeout <DUR>` | `30s` | Wall-clock timeout: ms integer (`30000`) or duration suffix (`500ms`, `30s`, `2m`, `1h`, up to `24h`). Timed-out processes return exit code `124`. |
+| `--cpu-secs <N>` | `60` | Per-command `RLIMIT_CPU` cap in seconds (`0` = unlimited). |
+| `--max-output <BYTES>` | `2097152` | Buffered stdout+stderr capture limit in bytes (`1..=67108864`, up to `64 MiB`). |
+| `-m, --memory <MIB>` | `512` | Memory limit in MiB (`0` = unlimited; enforced via macOS `<libproc.h>` physical footprint watchdog, Linux cgroup v2 / `RLIMIT_DATA`, and Windows `JOB_OBJECT_LIMIT_JOB_MEMORY`). Watchdog kills exit `137` with `limit_exceeded`. |
+| `--max-pids <N>` | `64` | Live process-tree limit (`1..=4096`; enforced via macOS `<libproc.h>` tree watchdog, Linux cgroup v2 `pids.max`, and Windows `JOB_OBJECT_LIMIT_ACTIVE_PROCESS`). Watchdog kills exit `137` with `limit_exceeded`. |
+| `--allow-deferred-exec` | `false` | Opt-in: permit writing/committing `.git/config`, `.git/hooks/*`, `.vscode/*`, `.envrc`, etc. (blocked by default). |
+| `--allow-loopback-bind` | `false` | Opt-in *(macOS Seatbelt)*: permit binding/accepting on `localhost:*` for dev/preview servers (fails closed on Linux to preserve `CLONE_NEWNET` air-gap and on `--tier microvm`). |
+| `--allow-port <PORT>` | none | Repeatable opt-in *(macOS Seatbelt)*: permit binding/accepting on `localhost:<PORT>` only (`1..=65535`; fails closed on Linux and `--tier microvm`). |
+| `--stream` | `false` | Stream child `stdout`/`stderr` live as chunks arrive instead of buffering until exit. |
 | `--strip-ansi` | `false` | Strips ANSI CSI, OSC (including OSC 52 clipboard hijack), DCS/APC/PM/SOS, UTF-8 C1 controls, DEL (`0x7F`), and C0 control bytes from stdout/stderr before printing. |
 | `-D, --diff` | `false` | Prints structured filesystem changes (`Created` / `Modified` / `Deleted`, path, size) to `stderr` after execution. |
-| `-c, --commit` | `false` | If exit code is `0` (and not timed out/interrupted) and `--dir <PATH>` was provided, commits overlay changes back to `<PATH>` via confused-deputy-proof `safe_fs` (rejects symlinks & deferred-exec paths). Prints a skip notice on non-zero exit. |
-| `-j, --json` | `false` | Emits structured JSON (`exit_code`, `timed_out`, `duration_ms`, `truncated`, `stdout`, `stderr`, `diff`, `committed`) to `stdout` instead of raw child output. |
+| `-c, --commit` | `false` | If exit code is `0` (and not timed out/interrupted) and `--dir <PATH>` was provided, commits overlay changes back to `<PATH>` via confused-deputy-proof `safe_fs` (rejects symlinks & deferred-exec paths unless `--allow-deferred-exec`). Prints a skip notice on non-zero exit. |
+| `-j, --json` | `false` | Emits structured JSON (`exit_code`, `timed_out`, `limit_exceeded`, `duration_ms`, `truncated`, `stdout`, `stderr`, `diff`, `committed`) to `stdout` instead of raw child output. |
 | `-v, --verbose` | `false` | Prints sandbox tier, mode, duration, exit code, and truncation summary to `stderr`. |
 
 > **CLI Note on Message Bus:** Inter-sandbox message bus channels (`$VERSO_BUS_URL`) are designed for multi-sandbox fleets orchestrated through `verso rpc` (`bus_channels` in `create`) or the Rust API (`SandboxPolicy::allow_bus_channel`). Single-shot `verso run` does not expose a `--bus-channel` flag.
@@ -113,7 +119,7 @@ Sandboxes start with a **clean-room environment** (`env_clear()`). Verso sets:
 | `HOME` | Sandbox workspace root path |
 | `TMPDIR`, `TEMP`, `TMP` | Sandbox private temp directory |
 | `LANG` | `C.UTF-8` |
-| `TERM` | `dumb` |
+| `TERM` | `dumb` (`xterm-256color` when `allow_pty` is enabled) |
 | `VERSO_SANDBOX` | `1` |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy` | *(When egress/secrets/bus enabled)* `http://verso:<token>@127.0.0.1:<port>` |
 | `VERSO_HTTPS_GATEWAY` | *(When egress/secrets/bus enabled)* `http://127.0.0.1:<port>/__verso_tls__/<token>` |

@@ -74,8 +74,8 @@ Implemented in `crates/verso-vm/src/protocol.rs` and `crates/verso-runtime/src/s
 1. **Guest-initiated `vsock` handshake:** Inside the VM, `verso-guest-init` mounts `/proc`, `/sys`, `/dev`, `/tmp`, and `/workspace` (tmpfs), brings up loopback `lo`, auto-loads `/lib/modules/vsock/*.ko` if `AF_VSOCK` is modular in the kernel, and connects to `AF_VSOCK(CID=2, port=5000)`.
 2. **Bounded binary framing:** Control headers use compact JSON frames, while file payloads stream as raw binary frames (eliminating JSON byte-array expansion). Strict host & guest caps defend against untrusted guest DoS:
    - `MAX_FRAME_BYTES`: `64 MiB + 64 KiB` (incremental `64 KiB` chunked reads)
-   - `MAX_SYNC_ENTRIES`: `8,192` files/directories per sync
-   - `MAX_SYNC_TOTAL_BYTES`: `64 MiB` total workspace payload per sync
+   - `MAX_SYNC_ENTRIES`: `8,192` files/directories per sync by default (configurable via `VERSO_VM_MAX_SYNC_ENTRIES`, clamped to hard ceiling `65,536`)
+   - `MAX_SYNC_TOTAL_BYTES`: `64 MiB` total workspace payload per sync by default (configurable via `VERSO_VM_MAX_SYNC_BYTES`, clamped to hard ceiling `512 MiB`)
    - `MAX_PATH_DEPTH`: `64` segments (rejects absolute paths, `..`, `.`, `\0`, and symlinks)
    - Mode masking: POSIX permissions masked to `0o777`
 3. **Deterministic guest teardown before diffing:** After running the command under `RLIMIT_DATA`, `RLIMIT_CPU`, `RLIMIT_NOFILE`, bounded stdout/stderr capture, and wall-clock timeout, PID 1 calls `terminate_all_guest_descendants()` (`kill(-1, SIGKILL)` + `waitpid` reap loop) so no detached background child can race workspace hashing.
@@ -108,13 +108,18 @@ RUSTFLAGS="-D warnings" cargo build --release -p verso-cli --features microvm
 ```
 
 ### 2. Build local guest assets into `~/.cache/verso/vm/<arch>/`
-The reproducible script [`scripts/build-vm-assets.sh`](../scripts/build-vm-assets.sh) builds:
+The reproducible script [`scripts/build-vm-assets.sh`](../scripts/build-vm-assets.sh) builds the minimal base guest assets:
 - On **macOS**: compiles & ad-hoc signs `verso-vm-macos` with `com.apple.security.virtualization` (via `swiftc` + `codesign`), plus uses Docker/Colima/Podman (or native Linux cross-toolchain) to build the uncompressed Linux 6.12 `Image` (automatically extracting Apple `VZLinuxBootLoader`-compatible uncompressed `ARMd` kernels from Alpine EFI `zimg` images) and `initramfs.cpio.gz` (Alpine 3.21 busybox + `curl` + `vsock` modules + static musl `verso-guest-init`).
 - On **Linux**: builds static musl `verso-guest-init`, `vmlinux`, and `initramfs.cpio.gz` (bring your own `firecracker` binary on `PATH` or `$VERSO_FIRECRACKER_BIN`).
+
+For full agent dev toolchains inside Tier 2 microVMs (`git`, `node`, `npm`, `python3`, `bash`, `ripgrep`, `curl`, and optionally Claude Code via `--with-claude-code`), run [`scripts/build-vm-dev-rootfs.sh`](../scripts/build-vm-dev-rootfs.sh) to build an ext4 rootfs image and point `VERSO_VM_ROOTFS` at it.
 
 ```sh
 ./scripts/build-vm-assets.sh
 ./target/release/verso vm status
+
+# Optional: build a dev-toolchain ext4 rootfs (git, node, python3, ripgrep, optional Claude Code)
+./scripts/build-vm-dev-rootfs.sh --out ~/.cache/verso/vm/dev-rootfs.ext4
 ```
 
 *(On macOS, you can also run `./target/release/verso vm init` to compile & sign just the `verso-vm-macos` helper if you already have a kernel/initrd.)*
@@ -145,6 +150,8 @@ Assets default to `~/.cache/verso/vm/<arch>/` (overridable with `VERSO_VM_CACHE_
 | `VERSO_VM_HELPER` / `VERSO_VM_HELPER_SHA256` | Override path to signed macOS `verso-vm-macos` helper + optional SHA-256 pin |
 | `VERSO_FIRECRACKER_BIN` | Override path to Linux `firecracker` binary (defaults to `PATH` lookup) |
 | `VERSO_FIRECRACKER_JAILER` | Optional path to Linux Firecracker `jailer` binary |
+| `VERSO_VM_MAX_SYNC_BYTES` | Override per-exec workspace `vsock` sync byte budget (default `64 MiB`, hard ceiling `512 MiB`) |
+| `VERSO_VM_MAX_SYNC_ENTRIES` | Override per-exec workspace `vsock` sync entry cap (default `8,192`, hard ceiling `65,536`) |
 
 ---
 

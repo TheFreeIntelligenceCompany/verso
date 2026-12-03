@@ -8,7 +8,7 @@
 //! - Inherited FD hygiene (fd close loop preserving `FD_CLOEXEC`) + `PR_SET_NO_NEW_PRIVS`
 //!   + `setrlimit` (`DATA`, `CPU`, `NOFILE`) + `setpriority(10)` background QoS.
 
-use crate::process::wait_with_limits_and_reap;
+use crate::process::{ProcessWatchdogLimits, wait_with_limits_streaming};
 use crate::{ExecOutput, ExecSpec, IsolationBackend, OverlayMountSpec, SysError, SysResult};
 use std::ffi::{CStr, CString};
 use std::fs;
@@ -328,6 +328,7 @@ struct PrecomputedLandlockPath {
     is_dir: bool,
     is_rw: bool,
     nofollow: bool,
+    allow_ioctl_dev: bool,
 }
 
 struct PrecomputedOverlayMount {
@@ -478,11 +479,12 @@ fn check_not_overlapping_deny_paths(allowed: &Path, deny_paths: &[PathBuf]) -> s
     Ok(())
 }
 
-fn push_precomputed_path(
+fn push_precomputed_path_with_ioctl(
     out: &mut Vec<PrecomputedLandlockPath>,
     path: &Path,
     is_rw: bool,
     nofollow: bool,
+    allow_ioctl_dev: bool,
 ) -> std::io::Result<()> {
     let meta = match if nofollow {
         fs::symlink_metadata(path)
@@ -505,8 +507,18 @@ fn push_precomputed_path(
         is_dir: meta.is_dir(),
         is_rw,
         nofollow,
+        allow_ioctl_dev,
     });
     Ok(())
+}
+
+fn push_precomputed_path(
+    out: &mut Vec<PrecomputedLandlockPath>,
+    path: &Path,
+    is_rw: bool,
+    nofollow: bool,
+) -> std::io::Result<()> {
+    push_precomputed_path_with_ioctl(out, path, is_rw, nofollow, false)
 }
 
 fn precompute_linux_plan(
@@ -517,9 +529,20 @@ fn precompute_linux_plan(
     overlay: Option<&OverlayMountSpec>,
     overlay_cwd: Option<&Path>,
 ) -> std::io::Result<PrecomputedLinuxPlan> {
+    // Fail closed on Linux for localhost bind/port preview without direct network:
+    // disabling CLONE_NEWNET to share the host network namespace would open UDP/DNS
+    // exfiltration and 0.0.0.0 exposure because Landlock only restricts TCP ports.
+    let wants_host_bind =
+        policy.network.allow_loopback_bind || !policy.network.allowed_bind_ports.is_empty();
+    if wants_host_bind && !policy.network.allow_direct_network {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "allow_loopback_bind / allowed_bind_ports are not yet supported on Linux without a private-netns host relay (fail-closed to preserve CLONE_NEWNET air-gap)",
+        ));
+    }
+
     // Enter private network/user/IPC/UTS namespaces whenever direct network is denied
-    // AND we are not relying on host-loopback TCP proxy_port (so both airgapped AND
-    // allow_loopback-only AND Unix-socket proxy policies run in an isolated netns!).
+    // AND we are not relying on host-loopback TCP proxy_port.
     let enter_netns = !policy.network.allow_direct_network
         && (policy.network.proxy_socket_path.is_some() || policy.network.proxy_port.is_none());
 
@@ -603,8 +626,14 @@ fn precompute_linux_plan(
         push_precomputed_path(&mut paths, &ov.merged_dir, true, true)?;
     }
     push_precomputed_path(&mut paths, tmp_dir, true, true)?;
-    for rw in policy.fs.read_write_paths.iter().chain(extra_rw.iter()) {
+    for rw in &policy.fs.read_write_paths {
         push_precomputed_path(&mut paths, rw, true, false)?;
+    }
+    for rw in extra_rw {
+        // Grant ioctl on explicitly passed PTY slave/tty device paths only (when policy.limits.allow_pty)
+        let is_pty_dev =
+            policy.limits.allow_pty && (rw == Path::new("/dev/tty") || rw.starts_with("/dev/pts/"));
+        push_precomputed_path_with_ioctl(&mut paths, rw, true, false, is_pty_dev)?;
     }
     if let Some(ref sock) = policy.network.proxy_socket_path {
         push_precomputed_path(&mut paths, sock, true, true)?;
@@ -660,9 +689,19 @@ fn add_landlock_precomputed(
     let effective_access = if entry.is_dir {
         base_access & handled_fs
     } else {
-        base_access
+        let mut file_mask =
+            RO_FILE_FS | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE;
+        if entry.allow_ioctl_dev {
+            file_mask |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
+        }
+        (base_access
+            | if entry.allow_ioctl_dev {
+                LANDLOCK_ACCESS_FS_IOCTL_DEV
+            } else {
+                0
+            })
             & handled_fs
-            & (RO_FILE_FS | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE)
+            & file_mask
     };
     if effective_access == 0 {
         return Ok(());
@@ -767,8 +806,8 @@ fn apply_precomputed_plan(plan: &PrecomputedLinuxPlan) -> Result<(), ApplyPlanEr
             )));
         }
 
-        // Fail closed if TCP proxy port confinement is required without a private netns
-        // and the kernel lacks Landlock ABI v4 (otherwise outbound TCP would be unrestricted!).
+        // Fail closed if host-netns TCP proxy_port confinement is required without a private
+        // netns and the kernel lacks Landlock ABI v4.
         let need_tcp_proxy_port =
             !plan.allow_direct_network && plan.proxy_port.is_some() && !plan.has_proxy_socket;
         if need_tcp_proxy_port && abi < 4 {
@@ -793,13 +832,15 @@ fn apply_precomputed_plan(plan: &PrecomputedLinuxPlan) -> Result<(), ApplyPlanEr
             0
         };
 
+        let handled_net = if need_tcp_proxy_port {
+            LANDLOCK_ACCESS_NET_CONNECT_TCP | LANDLOCK_ACCESS_NET_BIND_TCP
+        } else {
+            0
+        };
+
         let attr = LandlockRulesetAttr {
             handled_access_fs: handled_fs,
-            handled_access_net: if need_tcp_proxy_port {
-                LANDLOCK_ACCESS_NET_CONNECT_TCP | LANDLOCK_ACCESS_NET_BIND_TCP
-            } else {
-                0
-            },
+            handled_access_net: handled_net,
             scoped,
         };
         let attr_size = if abi >= 6 {
@@ -938,11 +979,13 @@ pub fn apply_resource_limits(policy: &SandboxPolicy) {
             let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
         }
     }
-    setrlimit_clamped(
-        libc::RLIMIT_CPU,
-        policy.limits.max_cpu_secs,
-        policy.limits.max_cpu_secs.saturating_add(5),
-    );
+    if policy.limits.max_cpu_secs > 0 {
+        setrlimit_clamped(
+            libc::RLIMIT_CPU,
+            policy.limits.max_cpu_secs,
+            policy.limits.max_cpu_secs.saturating_add(5),
+        );
+    }
     setrlimit_clamped(
         libc::RLIMIT_NOFILE,
         policy.limits.max_open_files,
@@ -1806,12 +1849,14 @@ impl IsolationBackend for LinuxKernelBackend {
             None
         };
 
-        let out = wait_with_limits_and_reap(
+        let out = wait_with_limits_streaming(
             child,
             Duration::from_millis(spec.policy.limits.timeout_ms),
             spec.policy.limits.max_output_bytes,
             spec.policy.limits.strip_ansi_output,
             started,
+            ProcessWatchdogLimits::default(),
+            spec.on_output.clone(),
             || {
                 if let Some(ref guard) = cgroup_guard {
                     guard.kill_all();
@@ -1824,6 +1869,113 @@ impl IsolationBackend for LinuxKernelBackend {
         drop(cgroup_guard);
         out
     }
+}
+
+/// Spawn a confined long-lived child process under Linux Landlock + Seccomp + Namespaces
+/// (+ delegated cgroup v2 when available), optionally attached to a dedicated host-opened
+/// slave PTY (`pty_slave_path` + `pty_slave_fd`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_confined_child(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    workspace_root: &Path,
+    tmp_dir: &Path,
+    policy: &SandboxPolicy,
+    pty_slave_path: Option<&Path>,
+    pty_slave_fd: Option<i32>,
+) -> SysResult<(std::process::Child, Option<CgroupV2Guard>)> {
+    policy
+        .validate()
+        .map_err(|e| SysError::ConfinementFailed(e.to_string()))?;
+
+    // Fail closed if egress broker relies on verso-worker's netns Unix-socket relay, which
+    // direct session spawning does not start inside the child's private netns.
+    if policy.network.proxy_socket_path.is_some() {
+        return Err(SysError::ConfinementFailed(
+            "long-lived sessions on Linux do not yet support egress-broker proxy_socket_path (use bash/exec for allowed_domains/secrets/bus on Linux)".into(),
+        ));
+    }
+
+    for (label, dir) in [("workspace_root", workspace_root), ("tmp_dir", tmp_dir)] {
+        if let Ok(meta) = fs::symlink_metadata(dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(SysError::ConfinementFailed(format!(
+                "refusing symlink {label}: {}",
+                dir.display()
+            )));
+        }
+        fs::create_dir_all(dir)?;
+    }
+
+    let mut extra_rw: Vec<PathBuf> = Vec::new();
+    if policy.limits.allow_pty
+        && let Some(p) = pty_slave_path
+    {
+        extra_rw.push(p.to_path_buf());
+        extra_rw.push(PathBuf::from("/dev/tty"));
+    }
+
+    let plan = precompute_linux_plan(workspace_root, tmp_dir, policy, &extra_rw, None, Some(cwd))
+        .map_err(|e| SysError::ConfinementFailed(e.to_string()))?;
+    let cgroup_guard = cached_delegated_cgroup_v2()
+        .as_ref()
+        .and_then(|info| CgroupV2Guard::create(info, policy).ok());
+    let cgroup_procs_fd = cgroup_guard
+        .as_ref()
+        .and_then(|guard| guard.open_procs_fd().ok());
+    let cgroup_procs_raw = cgroup_procs_fd.as_ref().map(|fd| fd.as_raw_fd());
+
+    let env = policy.build_child_env(cwd, tmp_dir);
+    let policy_clone = policy.clone();
+
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(cwd).env_clear().envs(&env);
+    if pty_slave_fd.is_some() {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    } else {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
+
+    unsafe {
+        cmd.pre_exec(move || {
+            if let Some(cg_fd) = cgroup_procs_raw {
+                let _ = libc::write(cg_fd, b"0\n".as_ptr().cast(), 2);
+                let _ = libc::close(cg_fd);
+            }
+            // Do NOT set PR_SET_PDEATHSIG here: sessions can be spawned from short-lived
+            // RPC worker threads whose exit would otherwise SIGKILL the running session!
+            if libc::setsid() < 0 {
+                let _ = libc::setpgid(0, 0);
+            }
+            if let Some(sfd) = pty_slave_fd {
+                if libc::ioctl(sfd, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::dup2(sfd, 0) < 0 || libc::dup2(sfd, 1) < 0 || libc::dup2(sfd, 2) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if sfd > 2 {
+                    let _ = libc::close(sfd);
+                }
+            }
+            close_extra_fds(plan.max_fd);
+            apply_resource_limits(&policy_clone);
+            apply_precomputed_plan(&plan).map_err(|e| match e {
+                ApplyPlanError::OverlayMount(io) | ApplyPlanError::Other(io) => io,
+            })
+        });
+    }
+
+    let spawn_res = cmd.spawn();
+    drop(cgroup_procs_fd);
+    let child = spawn_res?;
+    Ok((child, cgroup_guard))
 }
 
 #[cfg(test)]

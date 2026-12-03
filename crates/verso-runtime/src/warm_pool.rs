@@ -330,6 +330,7 @@ impl PristineWorker {
                 stderr: b"verso host watchdog killed stalled worker\n".to_vec(),
                 duration_us: req.timeout_ms.saturating_mul(1000),
                 truncated: false,
+                limit_exceeded: None,
             });
         }
 
@@ -346,6 +347,7 @@ impl PristineWorker {
             stderr: resp.stderr,
             duration_us: resp.duration_us,
             truncated: resp.truncated,
+            limit_exceeded: None,
         })
     }
 
@@ -504,6 +506,7 @@ impl PristineWorker {
                 stderr: b"verso host watchdog killed stalled worker\n".to_vec(),
                 duration_us: req.timeout_ms.saturating_mul(1000),
                 truncated: false,
+                limit_exceeded: None,
             });
         }
 
@@ -520,6 +523,7 @@ impl PristineWorker {
             stderr: resp.stderr,
             duration_us: resp.duration_us,
             truncated: resp.truncated,
+            limit_exceeded: None,
         })
     }
 }

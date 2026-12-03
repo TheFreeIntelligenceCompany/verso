@@ -1,6 +1,8 @@
 //! Security policies, capability manifests, resource limits, deferred-exec
 //! guards, ANSI sanitization, and secret injection rules for Verso sandboxes.
 
+pub mod base64;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -300,6 +302,14 @@ pub struct NetworkPolicy {
     /// Authenticated sender identity stamped on messages published to the inter-sandbox bus.
     #[serde(default)]
     pub bus_sender_id: Option<String>,
+    /// Opt-in: permit binding localhost TCP sockets inside the sandbox (e.g. dev/preview servers)
+    /// without opening unrestricted outbound internet access. Default `false` (strictly blocked).
+    #[serde(default)]
+    pub allow_loopback_bind: bool,
+    /// Opt-in: restrict inbound localhost TCP binds to these exact port numbers (e.g. `[3000, 5173]`).
+    /// Non-empty automatically enables loopback bind for ONLY those ports.
+    #[serde(default)]
+    pub allowed_bind_ports: Vec<u16>,
 }
 
 /// Hard resource guardrails that keep the host responsive even with 1,000+ sandboxes.
@@ -307,16 +317,16 @@ pub struct NetworkPolicy {
 pub struct ResourceLimits {
     /// Maximum wall-clock duration per command execution (ms).
     pub timeout_ms: u64,
-    /// Maximum data/job memory per sandboxed process in MiB (`RLIMIT_DATA` on Linux,
-    /// `JOB_OBJECT_LIMIT_JOB_MEMORY` on Windows; not enforced via rlimit on macOS).
+    /// Maximum data/job/physical memory per sandboxed process tree in MiB (`RLIMIT_DATA` +
+    /// cgroup v2 `memory.max` on Linux, `proc_pid_rusage` physical footprint watchdog on macOS,
+    /// `JOB_OBJECT_LIMIT_JOB_MEMORY` on Windows). Set to `0` to disable memory enforcement.
     pub max_memory_mib: u64,
-    /// Maximum CPU time in seconds per command (`RLIMIT_CPU` on Unix).
+    /// Maximum CPU time in seconds per command (`RLIMIT_CPU` on Unix). Set to `0` for unlimited.
     pub max_cpu_secs: u64,
     /// Maximum open file descriptors per sandboxed process (`RLIMIT_NOFILE` on Unix).
     pub max_open_files: u64,
     /// Maximum processes/threads spawned by the sandbox (`JOB_OBJECT_LIMIT_ACTIVE_PROCESS`
-    /// on Windows; on Linux/macOS per-sandbox process trees are bounded by timeout, host
-    /// watchdog, and `killpg` rather than per-UID `RLIMIT_NPROC`).
+    /// on Windows, cgroup v2 `pids.max` on Linux, `libproc` process-tree watchdog on macOS).
     pub max_pids: u64,
     /// Maximum bytes captured from stdout + stderr before truncation.
     pub max_output_bytes: usize,
@@ -326,6 +336,11 @@ pub struct ResourceLimits {
     pub background_qos: bool,
     /// Strip ANSI/OSC/CSI terminal escape sequences from stdout/stderr to prevent host TTY hijacking.
     pub strip_ansi_output: bool,
+    /// Opt-in: allow a host-allocated dedicated slave PTY for interactive TUI/terminal sessions.
+    /// Host `/dev/ttys*` remains strictly denied; only the session's own slave PTY is allowed.
+    /// Default `false` (no controlling TTY, blocks TIOCSTI).
+    #[serde(default)]
+    pub allow_pty: bool,
 }
 
 impl Default for ResourceLimits {
@@ -339,6 +354,7 @@ impl Default for ResourceLimits {
             max_output_bytes: 2 * 1024 * 1024, // 2 MiB
             background_qos: true,
             strip_ansi_output: false,
+            allow_pty: false,
         }
     }
 }
@@ -476,6 +492,49 @@ impl SandboxPolicy {
         self
     }
 
+    pub fn with_max_cpu_secs(mut self, secs: u64) -> Self {
+        self.limits.max_cpu_secs = secs;
+        self
+    }
+
+    pub fn with_max_memory_mib(mut self, mib: u64) -> Self {
+        self.limits.max_memory_mib = mib;
+        self
+    }
+
+    pub fn with_max_pids(mut self, pids: u64) -> Self {
+        self.limits.max_pids = pids;
+        self
+    }
+
+    pub fn with_max_output_bytes(mut self, bytes: usize) -> Self {
+        self.limits.max_output_bytes = bytes;
+        self
+    }
+
+    pub fn allow_deferred_exec_paths(mut self, allow: bool) -> Self {
+        self.fs.allow_deferred_exec_paths = allow;
+        self
+    }
+
+    pub fn allow_pty(mut self, allow: bool) -> Self {
+        self.limits.allow_pty = allow;
+        self
+    }
+
+    pub fn allow_loopback_bind(mut self, allow: bool) -> Self {
+        self.network.allow_loopback_bind = allow;
+        self
+    }
+
+    pub fn allow_bind_port(mut self, port: u16) -> Self {
+        if !self.network.allowed_bind_ports.contains(&port) {
+            self.network.allowed_bind_ports.push(port);
+        }
+        self.network.allow_loopback_bind = true;
+        self
+    }
+
     pub fn validate(&self) -> Result<(), PolicyError> {
         if self.limits.timeout_ms == 0 {
             return Err(PolicyError::Invalid("timeout_ms must be > 0".into()));
@@ -548,6 +607,13 @@ impl SandboxPolicy {
                 }
             }
         }
+        for &port in &self.network.allowed_bind_ports {
+            if port == 0 {
+                return Err(PolicyError::Invalid(
+                    "allowed_bind_ports entries must be between 1 and 65535 (use allow_loopback_bind=true for ephemeral ports)".into(),
+                ));
+            }
+        }
         if self.tier == IsolationTier::MicroVm {
             if !self.fs.read_only_paths.is_empty() || !self.fs.read_write_paths.is_empty() {
                 return Err(PolicyError::Invalid(
@@ -557,6 +623,16 @@ impl SandboxPolicy {
             if self.network.allow_direct_network {
                 return Err(PolicyError::Invalid(
                     "allow_direct_network is not supported on IsolationTier::MicroVm; use allow_domain() through EgressBroker instead".into(),
+                ));
+            }
+            if self.limits.allow_pty {
+                return Err(PolicyError::Invalid(
+                    "allow_pty is not supported on IsolationTier::MicroVm".into(),
+                ));
+            }
+            if self.network.allow_loopback_bind || !self.network.allowed_bind_ports.is_empty() {
+                return Err(PolicyError::Invalid(
+                    "allow_loopback_bind / allowed_bind_ports are not supported on IsolationTier::MicroVm".into(),
                 ));
             }
         }
@@ -604,7 +680,14 @@ impl SandboxPolicy {
         env.insert("TEMP".into(), tmp_dir.display().to_string());
         env.insert("TMP".into(), tmp_dir.display().to_string());
         env.insert("LANG".into(), "C.UTF-8".into());
-        env.insert("TERM".into(), "dumb".into());
+        env.insert(
+            "TERM".into(),
+            if self.limits.allow_pty {
+                "xterm-256color".into()
+            } else {
+                "dumb".into()
+            },
+        );
 
         for (k, v) in &self.env {
             env.insert(k.clone(), v.clone());

@@ -14,7 +14,8 @@ pub use nfsv3::{LoopbackNfsServer, MultiplexedNfsMount, NfsMount};
 pub use ptree::PersistentMap;
 pub use store::{BlobHash, BlobStore};
 pub use vfs::{
-    ChangeKind, DirEntry, FileChange, FileType, GrepMatch, OverlayEntry, VfsError, VfsMetadata,
+    CHECKPOINT_SCHEMA_VERSION, ChangeKind, DirEntry, FileChange, FileType, GrepMatch, OverlayEntry,
+    VfsCheckpointEntry, VfsCheckpointManifest, VfsCheckpointSnapshot, VfsError, VfsMetadata,
     VfsResult, VfsSnapshot, VirtualFs, normalize_vpath,
 };
 

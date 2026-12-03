@@ -5,6 +5,7 @@ package verso
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,7 +23,7 @@ import (
 
 const (
 	stderrRingLimit     = 8 * 1024
-	maxRPCLineBytes     = 80 * 1024 * 1024
+	maxRPCLineBytes     = 96 * 1024 * 1024
 	defaultCloseTimeout = 5 * time.Second
 	killGraceTimeout    = 1 * time.Second
 )
@@ -82,27 +83,100 @@ type SecretSpec struct {
 
 // CreateOptions configures a newly created sandbox.
 type CreateOptions struct {
-	BaseDir         string
-	Tier            IsolationTier
-	FsMode          FsBridgeMode
-	TimeoutMs       uint64
-	AllowedDomains  []string
-	AllowPrivateIPs *bool
-	BusChannels     []string
-	SenderID        string
-	ReadOnlyPaths   []string
-	Env             map[string]string
-	Secrets         []SecretSpec
+	BaseDir                string
+	Tier                   IsolationTier
+	FsMode                 FsBridgeMode
+	TimeoutMs              uint64
+	MaxCPUSecs             *uint64
+	MaxOutputBytes         uint64
+	MaxMemoryMiB           *uint64
+	MaxPids                uint64
+	AllowDeferredExecPaths *bool
+	AllowPty               *bool
+	AllowLoopbackBind      *bool
+	AllowedBindPorts       []uint16
+	AllowedDomains         []string
+	AllowPrivateIPs        *bool
+	BusChannels            []string
+	SenderID               string
+	ReadOnlyPaths          []string
+	Env                    map[string]string
+	Secrets                []SecretSpec
+}
+
+// StreamEvent represents a live streaming stdout/stderr/exit notification frame.
+type StreamEvent struct {
+	Event         string `json:"event"`
+	Data          string `json:"data,omitempty"`
+	Encoding      string `json:"encoding,omitempty"`
+	SandboxID     string `json:"sandbox_id,omitempty"`
+	SessionID     string `json:"session_id,omitempty"`
+	ExitCode      *int   `json:"exit_code,omitempty"`
+	TimedOut      bool   `json:"timed_out,omitempty"`
+	DurationUs    uint64 `json:"duration_us,omitempty"`
+	LimitExceeded string `json:"limit_exceeded,omitempty"`
+}
+
+// ExecOptions configures per-command overrides, stdin, and live streaming callbacks.
+type ExecOptions struct {
+	Env            map[string]string
+	TimeoutMs      uint64
+	MaxCPUSecs     *uint64
+	MaxOutputBytes uint64
+	Stdin          []byte
+	OnEvent        func(StreamEvent)
+}
+
+// SpawnOptions configures a long-lived background or opt-in PTY session.
+type SpawnOptions struct {
+	Env           map[string]string
+	MaxDurationMs uint64
+	MaxCPUSecs    *uint64
+	Pty           bool
+	Rows          uint16
+	Cols          uint16
+	OnEvent       func(StreamEvent)
+}
+
+// SpawnResult is returned immediately by Spawn.
+type SpawnResult struct {
+	SessionID string `json:"session_id"`
+	PID       uint32 `json:"pid"`
+	Pty       bool   `json:"pty"`
+}
+
+// SessionInfo describes a running or exited session inside a sandbox.
+type SessionInfo struct {
+	SessionID     string `json:"session_id"`
+	PID           uint32 `json:"pid"`
+	Running       bool   `json:"running"`
+	Pty           bool   `json:"pty"`
+	ExitCode      *int   `json:"exit_code"`
+	TimedOut      bool   `json:"timed_out"`
+	LimitExceeded string `json:"limit_exceeded,omitempty"`
+	DurationUs    uint64 `json:"duration_us"`
+	Stdout        string `json:"stdout"`
+	Stderr        string `json:"stderr"`
+	Truncated     bool   `json:"truncated"`
+}
+
+// CheckpointInfo describes an on-disk sandbox checkpoint.
+type CheckpointInfo struct {
+	CheckpointDir string `json:"checkpoint_dir"`
+	SandboxID     string `json:"sandbox_id"`
+	SavedAtSecs   uint64 `json:"saved_at_secs"`
+	SchemaVersion uint32 `json:"schema_version"`
 }
 
 // ExecResult contains the output and metadata of a `bash` or `exec` call.
 type ExecResult struct {
-	ExitCode   int    `json:"exit_code"`
-	TimedOut   bool   `json:"timed_out"`
-	Stdout     string `json:"stdout"`
-	Stderr     string `json:"stderr"`
-	DurationUs uint64 `json:"duration_us"`
-	Truncated  bool   `json:"truncated"`
+	ExitCode      int    `json:"exit_code"`
+	TimedOut      bool   `json:"timed_out"`
+	Stdout        string `json:"stdout"`
+	Stderr        string `json:"stderr"`
+	DurationUs    uint64 `json:"duration_us"`
+	Truncated     bool   `json:"truncated"`
+	LimitExceeded string `json:"limit_exceeded,omitempty"`
 }
 
 // OK reports whether the command exited with status 0 and did not time out.
@@ -306,11 +380,31 @@ func (r *stderrRing) String() string {
 }
 
 type rpcResponse struct {
-	ID     int64           `json:"id"`
-	OK     bool            `json:"ok"`
-	Result json.RawMessage `json:"result,omitempty"`
-	Error  string          `json:"error,omitempty"`
-	err    error
+	ID            int64           `json:"id"`
+	OK            bool            `json:"ok"`
+	Result        json.RawMessage `json:"result,omitempty"`
+	Error         string          `json:"error,omitempty"`
+	Event         string          `json:"event,omitempty"`
+	Data          string          `json:"data,omitempty"`
+	Encoding      string          `json:"encoding,omitempty"`
+	SandboxID     string          `json:"sandbox_id,omitempty"`
+	SessionID     string          `json:"session_id,omitempty"`
+	ExitCode      *int            `json:"exit_code,omitempty"`
+	TimedOut      bool            `json:"timed_out,omitempty"`
+	DurationUs    uint64          `json:"duration_us,omitempty"`
+	LimitExceeded string          `json:"limit_exceeded,omitempty"`
+	err           error
+}
+
+type streamHandlerEntry struct {
+	fn   func(StreamEvent)
+	keep bool
+}
+
+type eventDispatch struct {
+	fn   func(StreamEvent)
+	ev   StreamEvent
+	sync chan struct{}
 }
 
 // Client is a concurrency-safe duplex JSONL RPC client for `verso rpc`.
@@ -320,17 +414,23 @@ type Client struct {
 	closeTimeout time.Duration
 	stderrBuf    *stderrRing
 	procDone     chan struct{}
+	eventCh      chan eventDispatch
+	eventDone    chan struct{}
+	eventMu      sync.Mutex
+	eventClosed  bool
 
 	writeMu sync.Mutex
 
-	stateMu   sync.Mutex
-	nextID    int64
-	closing   bool
-	closed    bool
-	termErr   error
-	pending   map[int64]chan rpcResponse
-	closeOnce sync.Once
-	closeErr  error
+	stateMu        sync.Mutex
+	nextID         int64
+	closing        bool
+	closed         bool
+	termErr        error
+	pending        map[int64]chan rpcResponse
+	streamHandlers map[int64]streamHandlerEntry
+	canceledSpawns map[int64]string
+	closeOnce      sync.Once
+	closeErr       error
 }
 
 // NewClient spawns a `verso rpc` subprocess and returns a ready-to-use Client.
@@ -396,13 +496,35 @@ func NewClient(opts ...ClientOptions) (*Client, error) {
 	}
 
 	c := &Client{
-		cmd:          cmd,
-		stdin:        stdin,
-		closeTimeout: closeTimeout,
-		stderrBuf:    ring,
-		procDone:     make(chan struct{}),
-		pending:      make(map[int64]chan rpcResponse),
+		cmd:            cmd,
+		stdin:          stdin,
+		closeTimeout:   closeTimeout,
+		stderrBuf:      ring,
+		procDone:       make(chan struct{}),
+		eventCh:        make(chan eventDispatch, 1024),
+		eventDone:      make(chan struct{}),
+		pending:        make(map[int64]chan rpcResponse),
+		streamHandlers: make(map[int64]streamHandlerEntry),
+		canceledSpawns: make(map[int64]string),
 	}
+
+	// Dedicated ordered callback goroutine so re-entrant RPC calls inside OnEvent
+	// NEVER deadlock readLoop!
+	go func() {
+		defer close(c.eventDone)
+		for item := range c.eventCh {
+			if item.sync != nil {
+				close(item.sync)
+				continue
+			}
+			if item.fn != nil {
+				func() {
+					defer func() { _ = recover() }()
+					item.fn(item.ev)
+				}()
+			}
+		}
+	}()
 
 	var ioWG sync.WaitGroup
 	if stderrPipe != nil {
@@ -438,6 +560,11 @@ func NewClient(opts ...ClientOptions) (*Client, error) {
 		default:
 			c.failPending(ErrClosed)
 		}
+		c.eventMu.Lock()
+		c.eventClosed = true
+		close(c.eventCh)
+		c.eventMu.Unlock()
+		<-c.eventDone
 		close(c.procDone)
 	}()
 
@@ -467,6 +594,16 @@ func (c *Client) readLoop(stdout io.Reader) error {
 	}
 }
 
+func (c *Client) enqueueEvent(d eventDispatch) bool {
+	c.eventMu.Lock()
+	defer c.eventMu.Unlock()
+	if c.eventClosed {
+		return false
+	}
+	c.eventCh <- d
+	return true
+}
+
 func (c *Client) dispatchLine(raw []byte) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
@@ -479,12 +616,56 @@ func (c *Client) dispatchLine(raw []byte) {
 	if resp.ID == 0 {
 		return
 	}
+	if resp.Event != "" {
+		c.stateMu.Lock()
+		entry, ok := c.streamHandlers[resp.ID]
+		if resp.Event == "exit" {
+			delete(c.streamHandlers, resp.ID)
+		}
+		c.stateMu.Unlock()
+		if ok && entry.fn != nil {
+			c.enqueueEvent(eventDispatch{
+				fn: entry.fn,
+				ev: StreamEvent{
+					Event:         resp.Event,
+					Data:          resp.Data,
+					Encoding:      resp.Encoding,
+					SandboxID:     resp.SandboxID,
+					SessionID:     resp.SessionID,
+					ExitCode:      resp.ExitCode,
+					TimedOut:      resp.TimedOut,
+					DurationUs:    resp.DurationUs,
+					LimitExceeded: resp.LimitExceeded,
+				},
+			})
+		}
+		return
+	}
 	c.stateMu.Lock()
 	ch, ok := c.pending[resp.ID]
 	if ok {
 		delete(c.pending, resp.ID)
 	}
+	canceledSpawnSb, wasCanceledSpawn := c.canceledSpawns[resp.ID]
+	if wasCanceledSpawn {
+		delete(c.canceledSpawns, resp.ID)
+	}
+	if entry, hasH := c.streamHandlers[resp.ID]; hasH && (!entry.keep || !resp.OK) {
+		delete(c.streamHandlers, resp.ID)
+	}
 	c.stateMu.Unlock()
+	if wasCanceledSpawn && resp.OK && len(resp.Result) > 0 {
+		// Caller's Spawn ctx canceled before the reply arrived: clean up the orphaned session!
+		var sr SpawnResult
+		if err := json.Unmarshal(resp.Result, &sr); err == nil && sr.SessionID != "" {
+			go func(sbID, sessID string) {
+				killCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_, _ = c.Kill(killCtx, sbID, sessID)
+			}(canceledSpawnSb, sr.SessionID)
+		}
+		return
+	}
 	if ok {
 		// Buffered channel (cap=1): never blocks even if caller canceled ctx.
 		ch <- resp
@@ -500,6 +681,8 @@ func (c *Client) failPending(reason error) {
 	errToSend := c.termErr
 	waiters := c.pending
 	c.pending = make(map[int64]chan rpcResponse)
+	c.streamHandlers = make(map[int64]streamHandlerEntry)
+	c.canceledSpawns = make(map[int64]string)
 	c.stateMu.Unlock()
 
 	for _, ch := range waiters {
@@ -509,6 +692,17 @@ func (c *Client) failPending(reason error) {
 
 // Call executes an arbitrary `verso rpc` operation and decodes the JSON result into `out` (if non-nil).
 func (c *Client) Call(ctx context.Context, op string, params map[string]any, out any) error {
+	return c.callWithStream(ctx, op, params, out, nil, false)
+}
+
+func (c *Client) callWithStream(
+	ctx context.Context,
+	op string,
+	params map[string]any,
+	out any,
+	onEvent func(StreamEvent),
+	keepStream bool,
+) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -530,6 +724,9 @@ func (c *Client) Call(ctx context.Context, op string, params map[string]any, out
 	c.nextID++
 	id := c.nextID
 	c.pending[id] = ch
+	if onEvent != nil {
+		c.streamHandlers[id] = streamHandlerEntry{fn: onEvent, keep: keepStream}
+	}
 	c.stateMu.Unlock()
 
 	req := make(map[string]any, len(params)+2)
@@ -543,6 +740,7 @@ func (c *Client) Call(ctx context.Context, op string, params map[string]any, out
 	if err != nil {
 		c.stateMu.Lock()
 		delete(c.pending, id)
+		delete(c.streamHandlers, id)
 		c.stateMu.Unlock()
 		return fmt.Errorf("verso: marshal %q request: %w", op, err)
 	}
@@ -550,6 +748,7 @@ func (c *Client) Call(ctx context.Context, op string, params map[string]any, out
 	if len(line) > maxRPCLineBytes {
 		c.stateMu.Lock()
 		delete(c.pending, id)
+		delete(c.streamHandlers, id)
 		c.stateMu.Unlock()
 		return fmt.Errorf("verso: %q request exceeds %d MiB limit (%d bytes)", op, maxRPCLineBytes/(1024*1024), len(line))
 	}
@@ -560,6 +759,7 @@ func (c *Client) Call(ctx context.Context, op string, params map[string]any, out
 	if writeErr != nil {
 		c.stateMu.Lock()
 		delete(c.pending, id)
+		delete(c.streamHandlers, id)
 		termErr := c.termErr
 		c.stateMu.Unlock()
 		if termErr != nil {
@@ -573,6 +773,16 @@ func (c *Client) Call(ctx context.Context, op string, params map[string]any, out
 
 	select {
 	case resp := <-ch:
+		// Flush queued streaming events for one-shot bash/exec before returning to caller.
+		if onEvent != nil && !keepStream {
+			barrier := make(chan struct{})
+			if c.enqueueEvent(eventDispatch{sync: barrier}) {
+				select {
+				case <-barrier:
+				case <-c.eventDone:
+				}
+			}
+		}
 		if resp.err != nil {
 			return resp.err
 		}
@@ -592,6 +802,12 @@ func (c *Client) Call(ctx context.Context, op string, params map[string]any, out
 	case <-ctx.Done():
 		c.stateMu.Lock()
 		delete(c.pending, id)
+		delete(c.streamHandlers, id)
+		if op == "spawn" {
+			if sbID, ok := params["sandbox_id"].(string); ok && sbID != "" {
+				c.canceledSpawns[id] = sbID
+			}
+		}
 		c.stateMu.Unlock()
 		return ctx.Err()
 	}
@@ -616,6 +832,30 @@ func (c *Client) Create(ctx context.Context, opts ...CreateOptions) (*Sandbox, e
 	}
 	if opt.TimeoutMs > 0 {
 		params["timeout_ms"] = opt.TimeoutMs
+	}
+	if opt.MaxCPUSecs != nil {
+		params["max_cpu_secs"] = *opt.MaxCPUSecs
+	}
+	if opt.MaxOutputBytes > 0 {
+		params["max_output_bytes"] = opt.MaxOutputBytes
+	}
+	if opt.MaxMemoryMiB != nil {
+		params["max_memory_mib"] = *opt.MaxMemoryMiB
+	}
+	if opt.MaxPids > 0 {
+		params["max_pids"] = opt.MaxPids
+	}
+	if opt.AllowDeferredExecPaths != nil {
+		params["allow_deferred_exec_paths"] = *opt.AllowDeferredExecPaths
+	}
+	if opt.AllowPty != nil {
+		params["allow_pty"] = *opt.AllowPty
+	}
+	if opt.AllowLoopbackBind != nil {
+		params["allow_loopback_bind"] = *opt.AllowLoopbackBind
+	}
+	if len(opt.AllowedBindPorts) > 0 {
+		params["allowed_bind_ports"] = opt.AllowedBindPorts
 	}
 	if len(opt.AllowedDomains) > 0 {
 		params["allowed_domains"] = opt.AllowedDomains
@@ -699,6 +939,21 @@ func (c *Client) Read(ctx context.Context, sandboxID, path string) (string, erro
 	return res.Content, err
 }
 
+// ReadBytes returns exact raw binary bytes of a file inside a sandbox.
+func (c *Client) ReadBytes(ctx context.Context, sandboxID, path string) ([]byte, error) {
+	var res struct {
+		Content string `json:"content"`
+	}
+	if err := c.Call(ctx, "read", map[string]any{
+		"sandbox_id": sandboxID,
+		"path":       path,
+		"encoding":   "base64",
+	}, &res); err != nil {
+		return nil, err
+	}
+	return base64.StdEncoding.DecodeString(res.Content)
+}
+
 // Write creates or overwrites a file inside a sandbox.
 func (c *Client) Write(ctx context.Context, sandboxID, path, content string) error {
 	return c.Call(ctx, "write", map[string]any{
@@ -706,6 +961,50 @@ func (c *Client) Write(ctx context.Context, sandboxID, path, content string) err
 		"path":       path,
 		"content":    content,
 	}, nil)
+}
+
+// WriteBytes creates or overwrites a file with arbitrary raw bytes inside a sandbox.
+func (c *Client) WriteBytes(ctx context.Context, sandboxID, path string, content []byte) error {
+	return c.Call(ctx, "write", map[string]any{
+		"sandbox_id": sandboxID,
+		"path":       path,
+		"content":    base64.StdEncoding.EncodeToString(content),
+		"encoding":   "base64",
+	}, nil)
+}
+
+// Checkpoint atomically saves a sandbox's policy, CoW overlay, snapshots, and blobs to disk.
+func (c *Client) Checkpoint(ctx context.Context, sandboxID, checkpointDir string) (CheckpointInfo, error) {
+	var info CheckpointInfo
+	err := c.Call(ctx, "checkpoint", map[string]any{
+		"sandbox_id":     sandboxID,
+		"checkpoint_dir": checkpointDir,
+	}, &info)
+	return info, err
+}
+
+// Resume restores a previously checkpointed sandbox across client/daemon restarts.
+func (c *Client) Resume(ctx context.Context, checkpointDir string, baseDir string, secrets ...SecretSpec) (*Sandbox, error) {
+	params := map[string]any{"checkpoint_dir": checkpointDir}
+	if baseDir != "" {
+		params["base_dir"] = baseDir
+	}
+	if len(secrets) > 0 {
+		params["secrets"] = secrets
+	}
+	var res struct {
+		SandboxID    string `json:"sandbox_id"`
+		VirtualMount string `json:"virtual_mount"`
+	}
+	if err := c.Call(ctx, "resume", params, &res); err != nil {
+		return nil, err
+	}
+	return &Sandbox{
+		client:       c,
+		id:           res.SandboxID,
+		virtualMount: res.VirtualMount,
+		baseDir:      baseDir,
+	}, nil
 }
 
 // Edit replaces a unique occurrence of oldText with newText inside a file.
@@ -786,28 +1085,159 @@ func (c *Client) Diff(ctx context.Context, sandboxID string) ([]FileChange, erro
 	return changes, err
 }
 
+func applyExecOptions(params map[string]any, opt ExecOptions) {
+	if len(opt.Env) > 0 {
+		params["env"] = opt.Env
+	}
+	if opt.TimeoutMs > 0 {
+		params["timeout_ms"] = opt.TimeoutMs
+	}
+	if opt.MaxCPUSecs != nil {
+		params["max_cpu_secs"] = *opt.MaxCPUSecs
+	}
+	if opt.MaxOutputBytes > 0 {
+		params["max_output_bytes"] = opt.MaxOutputBytes
+	}
+	if len(opt.Stdin) > 0 {
+		params["stdin_base64"] = base64.StdEncoding.EncodeToString(opt.Stdin)
+	}
+	if opt.OnEvent != nil {
+		params["stream"] = true
+	}
+}
+
 // Bash executes a shell command inside a sandbox.
 func (c *Client) Bash(ctx context.Context, sandboxID, command string) (ExecResult, error) {
-	var res ExecResult
-	err := c.Call(ctx, "bash", map[string]any{
+	return c.BashWithOptions(ctx, sandboxID, command, ExecOptions{})
+}
+
+// BashWithOptions executes a shell command with per-command overrides, stdin, and streaming callbacks.
+func (c *Client) BashWithOptions(ctx context.Context, sandboxID, command string, opt ExecOptions) (ExecResult, error) {
+	params := map[string]any{
 		"sandbox_id": sandboxID,
 		"command":    command,
-	}, &res)
+	}
+	applyExecOptions(params, opt)
+	var res ExecResult
+	err := c.callWithStream(ctx, "bash", params, &res, opt.OnEvent, false)
 	return res, err
 }
 
 // Exec executes a program with arguments directly (without a shell) inside a sandbox.
 func (c *Client) Exec(ctx context.Context, sandboxID, program string, args ...string) (ExecResult, error) {
+	return c.ExecWithOptions(ctx, sandboxID, program, args, ExecOptions{})
+}
+
+// ExecWithOptions executes a program directly with per-command overrides, stdin, and streaming callbacks.
+func (c *Client) ExecWithOptions(ctx context.Context, sandboxID, program string, args []string, opt ExecOptions) (ExecResult, error) {
 	if args == nil {
 		args = []string{}
 	}
-	var res ExecResult
-	err := c.Call(ctx, "exec", map[string]any{
+	params := map[string]any{
 		"sandbox_id": sandboxID,
 		"program":    program,
 		"args":       args,
-	}, &res)
+	}
+	applyExecOptions(params, opt)
+	var res ExecResult
+	err := c.callWithStream(ctx, "exec", params, &res, opt.OnEvent, false)
 	return res, err
+}
+
+// Spawn starts a long-lived background or opt-in PTY session inside a sandbox.
+func (c *Client) Spawn(ctx context.Context, sandboxID, command string, opt SpawnOptions) (SpawnResult, error) {
+	params := map[string]any{
+		"sandbox_id": sandboxID,
+		"command":    command,
+		"pty":        opt.Pty,
+	}
+	if opt.Rows > 0 {
+		params["rows"] = opt.Rows
+	}
+	if opt.Cols > 0 {
+		params["cols"] = opt.Cols
+	}
+	if len(opt.Env) > 0 {
+		params["env"] = opt.Env
+	}
+	if opt.MaxDurationMs > 0 {
+		params["max_duration_ms"] = opt.MaxDurationMs
+	}
+	if opt.MaxCPUSecs != nil {
+		params["max_cpu_secs"] = *opt.MaxCPUSecs
+	}
+	if opt.OnEvent != nil {
+		params["stream"] = true
+	}
+	var res SpawnResult
+	err := c.callWithStream(ctx, "spawn", params, &res, opt.OnEvent, opt.OnEvent != nil)
+	return res, err
+}
+
+// WriteStdin sends live bytes (and/or EOF) to a running session.
+func (c *Client) WriteStdin(ctx context.Context, sandboxID, sessionID string, data []byte, eof bool) error {
+	params := map[string]any{
+		"sandbox_id": sandboxID,
+		"session_id": sessionID,
+		"eof":        eof,
+	}
+	if len(data) > 0 {
+		params["data"] = base64.StdEncoding.EncodeToString(data)
+		params["encoding"] = "base64"
+	}
+	return c.Call(ctx, "stdin", params, nil)
+}
+
+// Resize sends TIOCSWINSZ to a running PTY session.
+func (c *Client) Resize(ctx context.Context, sandboxID, sessionID string, rows, cols uint16) error {
+	return c.Call(ctx, "resize", map[string]any{
+		"sandbox_id": sandboxID,
+		"session_id": sessionID,
+		"rows":       rows,
+		"cols":       cols,
+	}, nil)
+}
+
+// Signal sends a POSIX signal (e.g. "SIGINT", "SIGTERM", "SIGKILL") to a session.
+func (c *Client) Signal(ctx context.Context, sandboxID, sessionID, sig string) error {
+	return c.Call(ctx, "signal", map[string]any{
+		"sandbox_id": sandboxID,
+		"session_id": sessionID,
+		"signal":     sig,
+	}, nil)
+}
+
+// Kill terminates a running session inside a sandbox.
+func (c *Client) Kill(ctx context.Context, sandboxID, sessionID string) (bool, error) {
+	var res struct {
+		Killed bool `json:"killed"`
+	}
+	err := c.Call(ctx, "kill", map[string]any{
+		"sandbox_id": sandboxID,
+		"session_id": sessionID,
+	}, &res)
+	return res.Killed, err
+}
+
+// Wait blocks until a session exits (or timeoutMs elapses) and returns its snapshot.
+func (c *Client) Wait(ctx context.Context, sandboxID, sessionID string, timeoutMs uint64) (SessionInfo, error) {
+	params := map[string]any{
+		"sandbox_id": sandboxID,
+		"session_id": sessionID,
+	}
+	if timeoutMs > 0 {
+		params["timeout_ms"] = timeoutMs
+	}
+	var info SessionInfo
+	err := c.Call(ctx, "wait", params, &info)
+	return info, err
+}
+
+// ListSessions returns snapshots of all sessions in a sandbox.
+func (c *Client) ListSessions(ctx context.Context, sandboxID string) ([]SessionInfo, error) {
+	var list []SessionInfo
+	err := c.Call(ctx, "ps", map[string]any{"sandbox_id": sandboxID}, &list)
+	return list, err
 }
 
 // Commit applies a sandbox's overlay changes to targetDir on the host.
@@ -902,9 +1332,24 @@ func (s *Sandbox) Read(ctx context.Context, path string) (string, error) {
 	return s.client.Read(ctx, s.id, path)
 }
 
+// ReadBytes returns exact raw binary bytes of a file inside this sandbox.
+func (s *Sandbox) ReadBytes(ctx context.Context, path string) ([]byte, error) {
+	return s.client.ReadBytes(ctx, s.id, path)
+}
+
 // Write creates or overwrites a file inside this sandbox.
 func (s *Sandbox) Write(ctx context.Context, path, content string) error {
 	return s.client.Write(ctx, s.id, path, content)
+}
+
+// WriteBytes creates or overwrites a file with arbitrary raw bytes inside this sandbox.
+func (s *Sandbox) WriteBytes(ctx context.Context, path string, content []byte) error {
+	return s.client.WriteBytes(ctx, s.id, path, content)
+}
+
+// Checkpoint persists this sandbox's policy, CoW overlay, snapshots, and blobs to disk.
+func (s *Sandbox) Checkpoint(ctx context.Context, checkpointDir string) (CheckpointInfo, error) {
+	return s.client.Checkpoint(ctx, s.id, checkpointDir)
 }
 
 // Edit replaces a unique occurrence of oldText with newText inside a file.
@@ -952,9 +1397,54 @@ func (s *Sandbox) Bash(ctx context.Context, command string) (ExecResult, error) 
 	return s.client.Bash(ctx, s.id, command)
 }
 
+// BashWithOptions executes a shell command with per-command overrides, stdin, and streaming.
+func (s *Sandbox) BashWithOptions(ctx context.Context, command string, opt ExecOptions) (ExecResult, error) {
+	return s.client.BashWithOptions(ctx, s.id, command, opt)
+}
+
 // Exec executes a program with arguments directly (without a shell) inside this sandbox.
 func (s *Sandbox) Exec(ctx context.Context, program string, args ...string) (ExecResult, error) {
 	return s.client.Exec(ctx, s.id, program, args...)
+}
+
+// ExecWithOptions executes a program directly with per-command overrides, stdin, and streaming.
+func (s *Sandbox) ExecWithOptions(ctx context.Context, program string, args []string, opt ExecOptions) (ExecResult, error) {
+	return s.client.ExecWithOptions(ctx, s.id, program, args, opt)
+}
+
+// Spawn starts a long-lived background or opt-in PTY session inside this sandbox.
+func (s *Sandbox) Spawn(ctx context.Context, command string, opt SpawnOptions) (SpawnResult, error) {
+	return s.client.Spawn(ctx, s.id, command, opt)
+}
+
+// WriteStdin sends live bytes (and/or EOF) to a running session in this sandbox.
+func (s *Sandbox) WriteStdin(ctx context.Context, sessionID string, data []byte, eof bool) error {
+	return s.client.WriteStdin(ctx, s.id, sessionID, data, eof)
+}
+
+// Resize sends TIOCSWINSZ to a running PTY session in this sandbox.
+func (s *Sandbox) Resize(ctx context.Context, sessionID string, rows, cols uint16) error {
+	return s.client.Resize(ctx, s.id, sessionID, rows, cols)
+}
+
+// Signal sends a POSIX signal to a running session in this sandbox.
+func (s *Sandbox) Signal(ctx context.Context, sessionID, sig string) error {
+	return s.client.Signal(ctx, s.id, sessionID, sig)
+}
+
+// Kill terminates a running session in this sandbox.
+func (s *Sandbox) Kill(ctx context.Context, sessionID string) (bool, error) {
+	return s.client.Kill(ctx, s.id, sessionID)
+}
+
+// Wait waits for a session in this sandbox to exit.
+func (s *Sandbox) Wait(ctx context.Context, sessionID string, timeoutMs uint64) (SessionInfo, error) {
+	return s.client.Wait(ctx, s.id, sessionID, timeoutMs)
+}
+
+// ListSessions lists all sessions in this sandbox.
+func (s *Sandbox) ListSessions(ctx context.Context) ([]SessionInfo, error) {
+	return s.client.ListSessions(ctx, s.id)
 }
 
 // Commit applies this sandbox's overlay changes to targetDir on the host.

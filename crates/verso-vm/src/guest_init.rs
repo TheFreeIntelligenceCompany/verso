@@ -30,10 +30,10 @@ use std::time::{Duration, Instant};
 use verso_sys::ExecOutput;
 use verso_sys::process::wait_with_limits;
 use verso_vm::protocol::{
-    GuestExecRequest, GuestReady, MAX_PATH_DEPTH, MAX_SYNC_ENTRIES, MAX_SYNC_TOTAL_BYTES,
-    MAX_VM_FILE_BYTES, SyncDirEntry, SyncFileEntry, WorkspaceBundle, WorkspaceDelta,
-    read_exec_request, read_workspace_bundle, write_error, write_exec_response, write_ready,
-    write_workspace_delta,
+    GuestExecRequest, GuestReady, HARD_MAX_SYNC_ENTRIES, HARD_MAX_SYNC_TOTAL_BYTES, MAX_PATH_DEPTH,
+    MAX_VM_FILE_BYTES, SyncDirEntry, SyncFileEntry, VmSyncLimits, WorkspaceBundle, WorkspaceDelta,
+    read_exec_request, read_workspace_bundle_with_limits, write_error, write_exec_response,
+    write_ready, write_workspace_delta,
 };
 #[cfg(target_os = "linux")]
 use verso_vm::protocol::{VSOCK_CONTROL_PORT, VSOCK_EGRESS_PORT, VSOCK_HOST_CID};
@@ -330,7 +330,11 @@ where
     };
     write_ready(stream, &ready).map_err(|e| io::Error::other(e.to_string()))?;
 
-    let bundle = match read_workspace_bundle(stream) {
+    let guest_limits = VmSyncLimits {
+        max_entries: HARD_MAX_SYNC_ENTRIES,
+        max_total_bytes: HARD_MAX_SYNC_TOTAL_BYTES,
+    };
+    let bundle = match read_workspace_bundle_with_limits(stream, guest_limits) {
         Ok(b) => b,
         Err(e) => {
             let _ = write_error(stream, &format!("sync-in failed: {e}"));
@@ -413,6 +417,7 @@ where
                 stderr: Vec::new(),
                 duration_us: 0,
                 truncated: false,
+                limit_exceeded: None,
             };
             let _ = write_exec_response(stream, &dummy, Some(err_msg.clone()));
             Err(io::Error::other(err_msg))
@@ -519,10 +524,10 @@ fn scan_dir_rec(
         let mode = if meta.is_dir() { 0o755 } else { 0o644 };
 
         if meta.is_dir() {
-            if out.len() >= MAX_SYNC_ENTRIES {
+            if out.len() >= HARD_MAX_SYNC_ENTRIES {
                 return Err(io::Error::new(
                     io::ErrorKind::FileTooLarge,
-                    format!("workspace entry count exceeds {MAX_SYNC_ENTRIES}"),
+                    format!("workspace entry count exceeds {HARD_MAX_SYNC_ENTRIES}"),
                 ));
             }
             out.insert(
@@ -535,10 +540,10 @@ fn scan_dir_rec(
             );
             scan_dir_rec(root, &path, out, depth + 1)?;
         } else if meta.is_file() {
-            if out.len() >= MAX_SYNC_ENTRIES {
+            if out.len() >= HARD_MAX_SYNC_ENTRIES {
                 return Err(io::Error::new(
                     io::ErrorKind::FileTooLarge,
-                    format!("workspace entry count exceeds {MAX_SYNC_ENTRIES}"),
+                    format!("workspace entry count exceeds {HARD_MAX_SYNC_ENTRIES}"),
                 ));
             }
             if meta.len() > MAX_VM_FILE_BYTES as u64 {
@@ -582,10 +587,10 @@ fn compute_delta(
         };
         if should_delete {
             total_bytes = total_bytes.saturating_add(rel.len());
-            if total_bytes > MAX_SYNC_TOTAL_BYTES {
+            if total_bytes > HARD_MAX_SYNC_TOTAL_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::FileTooLarge,
-                    format!("workspace diff exceeds {MAX_SYNC_TOTAL_BYTES} byte budget"),
+                    format!("workspace diff exceeds {HARD_MAX_SYNC_TOTAL_BYTES} byte budget"),
                 ));
             }
             delta.deleted.push(rel.clone());
@@ -597,18 +602,18 @@ fn compute_delta(
         if baseline.get(rel) == Some(now) {
             continue;
         }
-        if delta.deleted.len() + delta.dirs.len() + delta.files.len() >= MAX_SYNC_ENTRIES {
+        if delta.deleted.len() + delta.dirs.len() + delta.files.len() >= HARD_MAX_SYNC_ENTRIES {
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
-                format!("workspace diff exceeds {MAX_SYNC_ENTRIES} entries"),
+                format!("workspace diff exceeds {HARD_MAX_SYNC_ENTRIES} entries"),
             ));
         }
         if now.is_dir {
             total_bytes = total_bytes.saturating_add(rel.len());
-            if total_bytes > MAX_SYNC_TOTAL_BYTES {
+            if total_bytes > HARD_MAX_SYNC_TOTAL_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::FileTooLarge,
-                    format!("workspace diff exceeds {MAX_SYNC_TOTAL_BYTES} byte budget"),
+                    format!("workspace diff exceeds {HARD_MAX_SYNC_TOTAL_BYTES} byte budget"),
                 ));
             }
             delta.dirs.push(SyncDirEntry {
@@ -621,11 +626,11 @@ fn compute_delta(
                 || total_bytes
                     .saturating_add(rel.len())
                     .saturating_add(bytes.len())
-                    > MAX_SYNC_TOTAL_BYTES
+                    > HARD_MAX_SYNC_TOTAL_BYTES
             {
                 return Err(io::Error::new(
                     io::ErrorKind::FileTooLarge,
-                    format!("workspace diff exceeds {MAX_SYNC_TOTAL_BYTES} byte budget"),
+                    format!("workspace diff exceeds {HARD_MAX_SYNC_TOTAL_BYTES} byte budget"),
                 ));
             }
             total_bytes = total_bytes
@@ -638,10 +643,10 @@ fn compute_delta(
             });
         }
     }
-    if delta.deleted.len() + delta.dirs.len() + delta.files.len() > MAX_SYNC_ENTRIES {
+    if delta.deleted.len() + delta.dirs.len() + delta.files.len() > HARD_MAX_SYNC_ENTRIES {
         return Err(io::Error::new(
             io::ErrorKind::FileTooLarge,
-            format!("workspace diff exceeds {MAX_SYNC_ENTRIES} entries"),
+            format!("workspace diff exceeds {HARD_MAX_SYNC_ENTRIES} entries"),
         ));
     }
     Ok(delta)
@@ -709,6 +714,7 @@ fn run_command_in_guest(
                 stderr: format!("spawn failed: {e}\n").into_bytes(),
                 duration_us: started.elapsed().as_micros() as u64,
                 truncated: false,
+                limit_exceeded: None,
             });
         }
     };
@@ -871,7 +877,7 @@ fn bootstrap_linux_pid1() {
         "/workspace",
         "tmpfs",
         libc::MS_NOSUID | libc::MS_NODEV,
-        Some("mode=0755,size=128m,nr_inodes=16384"),
+        Some("mode=0755,size=512m,nr_inodes=65536"),
     );
 
     // Bring up private loopback `lo` (`127.0.0.1`)

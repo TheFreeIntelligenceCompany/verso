@@ -2070,6 +2070,7 @@ mod tests {
             stderr: Vec::new(),
             duration_us: 42,
             truncated: false,
+            limit_exceeded: None,
         };
         let delta = WorkspaceDelta {
             deleted: Vec::new(),

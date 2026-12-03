@@ -263,6 +263,64 @@ class VersoSdkTests(unittest.TestCase):
         with self.assertRaises(VersoProcessError):
             client.stats()
 
+    def test_binary_io_streaming_sessions_and_cross_restart_checkpoint(self) -> None:
+        raw_bytes = bytes([0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF, 0x42])
+        with tempfile.TemporaryDirectory(prefix="verso-py-ckpt-") as ckpt_dir:
+            # 1. Binary I/O, live streaming, per-command env/stdin, interactive session, checkpoint
+            with VersoClient(max_concurrent=4) as client1:
+                with client1.create(
+                    timeout_ms=15_000,
+                    max_cpu_secs=0,
+                    max_output_bytes=65_536,
+                    max_pids=32,
+                ) as sb:
+                    sb.write_bytes("blob.bin", raw_bytes)
+                    self.assertEqual(sb.read_bytes("blob.bin"), raw_bytes)
+
+                    out_chunks: list[str] = []
+                    err_chunks: list[str] = []
+                    res = sb.bash(
+                        'printf "%s:" "$CMD_KEY"; cat; printf "err!" >&2',
+                        env={"CMD_KEY": "py-live"},
+                        stdin="from-stdin",
+                        on_stdout=out_chunks.append,
+                        on_stderr=err_chunks.append,
+                    )
+                    self.assertTrue(res.ok)
+                    self.assertEqual(res.stdout, "py-live:from-stdin")
+                    self.assertEqual("".join(out_chunks), "py-live:from-stdin")
+                    self.assertEqual("".join(err_chunks), "err!")
+
+                    # M11: Re-entrant RPC call from inside on_stdout must NOT deadlock!
+                    reentrant_ok = threading.Event()
+                    def on_reentrant_stdout(_chunk: str) -> None:
+                        if not reentrant_ok.is_set():
+                            # Calling client.stats() re-entrantly inside streaming callback
+                            client1.stats()
+                            reentrant_ok.set()
+                    re_res = sb.bash("echo trigger-reentrant", on_stdout=on_reentrant_stdout)
+                    self.assertTrue(re_res.ok)
+                    self.assertTrue(reentrant_ok.is_set(), "re-entrant callback did not run")
+
+                    sess_chunks: list[str] = []
+                    spawned = sb.spawn(command="cat", on_stdout=sess_chunks.append)
+                    sess_id = spawned["session_id"]
+                    self.assertTrue(any(s.session_id == sess_id for s in sb.ps()))
+
+                    sb.write_stdin(sess_id, "ping-py\n", eof=True)
+                    waited = sb.wait(sess_id, timeout_ms=5_000)
+                    self.assertEqual(waited.exit_code, 0)
+                    self.assertEqual(waited.stdout, "ping-py\n")
+                    self.assertEqual("".join(sess_chunks), "ping-py\n")
+
+                    ckpt = sb.checkpoint(ckpt_dir)
+                    self.assertEqual(ckpt.schema_version, 1)
+
+            # 2. Full process restart: brand-new VersoClient resumes checkpoint from disk!
+            with VersoClient(max_concurrent=4) as client2:
+                with client2.resume(ckpt_dir) as resumed:
+                    self.assertEqual(resumed.read_bytes("blob.bin"), raw_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()
