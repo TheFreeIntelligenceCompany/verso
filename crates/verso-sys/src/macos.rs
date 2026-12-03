@@ -10,7 +10,7 @@
 //!   + `setiopolicy_np(IOPOL_THROTTLE)` + `setpriority`) so foreground host UI stays smooth.
 //! - Inherited FD closure (`close` ≥ 3) + `setrlimit` guardrails + `setpgid`/`killpg`.
 
-use crate::process::wait_with_limits;
+use crate::process::{ProcessWatchdogLimits, wait_with_limits_streaming};
 use crate::{ExecOutput, ExecSpec, IsolationBackend, SysError, SysResult};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -203,6 +203,27 @@ pub fn generate_sbpl_profile(
     extra_rw_paths: &[PathBuf],
     use_extensions: bool,
 ) -> String {
+    generate_sbpl_profile_with_pty(
+        workspace_root,
+        tmp_dir,
+        policy,
+        extra_rw_paths,
+        use_extensions,
+        None,
+    )
+}
+
+/// Generate a hardened default-deny macOS Seatbelt (SBPL) policy profile, optionally
+/// granting scoped read/write/ioctl access to a single host-allocated slave PTY device
+/// when `policy.limits.allow_pty` is explicitly enabled.
+pub fn generate_sbpl_profile_with_pty(
+    workspace_root: Option<&Path>,
+    tmp_dir: Option<&Path>,
+    policy: &SandboxPolicy,
+    extra_rw_paths: &[PathBuf],
+    use_extensions: bool,
+    pty_slave_path: Option<&Path>,
+) -> String {
     let mut sb = String::with_capacity(2560);
     sb.push_str("(version 1)\n");
     sb.push_str("(deny default)\n");
@@ -372,6 +393,25 @@ pub fn generate_sbpl_profile(
 
     sb.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\"))\n");
 
+    // Opt-in dedicated slave PTY: grants access ONLY to the host-allocated slave PTY
+    // and `/dev/tty` (which binds strictly to this session's controlling slave PTY after
+    // `setsid()` + `TIOCSCTTY`), while keeping all other `/dev/ttys*` and `/dev/ptmx` denied!
+    if policy.limits.allow_pty
+        && let Some(pty_path) = pty_slave_path
+    {
+        let p = canonical_or_raw(pty_path);
+        let esc = escape_sbpl(&p.to_string_lossy());
+        sb.push_str(&format!(
+            "(allow file-read* (literal \"{esc}\") (literal \"/dev/tty\"))\n"
+        ));
+        sb.push_str(&format!(
+            "(allow file-write* (literal \"{esc}\") (literal \"/dev/tty\"))\n"
+        ));
+        sb.push_str(&format!(
+            "(allow file-ioctl (literal \"{esc}\") (literal \"/dev/tty\"))\n"
+        ));
+    }
+
     // High-priority explicit deny list for sensitive host directories (last-match wins in Seatbelt!)
     for deny in &policy.fs.deny_paths {
         let p = canonical_or_raw(deny);
@@ -383,16 +423,33 @@ pub fn generate_sbpl_profile(
     // Network policy: strictly default-deny unless explicitly enabled
     if policy.network.allow_direct_network {
         sb.push_str("(allow network*)\n");
-    } else if let Some(ref sock) = policy.network.proxy_socket_path {
-        let p = canonical_or_raw(sock);
-        let esc = escape_sbpl(&p.to_string_lossy());
-        sb.push_str(&format!("(allow network-outbound (literal \"{esc}\"))\n"));
-    } else if let Some(port) = policy.network.proxy_port {
-        sb.push_str(&format!(
-            "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
-        ));
-    } else if policy.network.allow_loopback {
-        sb.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
+    } else {
+        if let Some(ref sock) = policy.network.proxy_socket_path {
+            let p = canonical_or_raw(sock);
+            let esc = escape_sbpl(&p.to_string_lossy());
+            sb.push_str(&format!("(allow network-outbound (literal \"{esc}\"))\n"));
+        } else if let Some(port) = policy.network.proxy_port {
+            sb.push_str(&format!(
+                "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
+            ));
+        } else if policy.network.allow_loopback {
+            sb.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
+        }
+
+        // Opt-in localhost inbound/bind rules for dev/preview servers (never opens 0.0.0.0 or internet!)
+        if !policy.network.allowed_bind_ports.is_empty() {
+            for &port in &policy.network.allowed_bind_ports {
+                sb.push_str(&format!(
+                    "(allow network-bind (local ip \"localhost:{port}\"))\n"
+                ));
+                sb.push_str(&format!(
+                    "(allow network-inbound (local ip \"localhost:{port}\"))\n"
+                ));
+            }
+        } else if policy.network.allow_loopback_bind {
+            sb.push_str("(allow network-bind (local ip \"localhost:*\"))\n");
+            sb.push_str("(allow network-inbound (local ip \"localhost:*\"))\n");
+        }
     }
 
     sb
@@ -425,11 +482,13 @@ pub fn apply_resource_limits(policy: &SandboxPolicy) {
             let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
         }
     }
-    setrlimit_clamped(
-        libc::RLIMIT_CPU,
-        policy.limits.max_cpu_secs,
-        policy.limits.max_cpu_secs.saturating_add(5),
-    );
+    if policy.limits.max_cpu_secs > 0 {
+        setrlimit_clamped(
+            libc::RLIMIT_CPU,
+            policy.limits.max_cpu_secs,
+            policy.limits.max_cpu_secs.saturating_add(5),
+        );
+    }
     setrlimit_clamped(
         libc::RLIMIT_NOFILE,
         policy.limits.max_open_files,
@@ -723,18 +782,147 @@ impl IsolationBackend for MacOsSeatbeltBackend {
             None
         };
 
-        let out = wait_with_limits(
+        let watchdog = ProcessWatchdogLimits {
+            max_memory_bytes: spec
+                .policy
+                .limits
+                .max_memory_mib
+                .saturating_mul(1024 * 1024),
+            max_pids: spec.policy.limits.max_pids,
+        };
+        let out = wait_with_limits_streaming(
             child,
             Duration::from_millis(spec.policy.limits.timeout_ms),
             spec.policy.limits.max_output_bytes,
             spec.policy.limits.strip_ansi_output,
             started,
+            watchdog,
+            spec.on_output.clone(),
+            || {},
         );
         if let Some(t) = stdin_writer {
             let _ = t.join();
         }
         out
     }
+}
+
+/// Spawn a confined long-lived child process under macOS Seatbelt, optionally attached to a
+/// dedicated host-opened slave PTY (`pty_slave_path` + `pty_slave_fd`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_confined_child(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    workspace_root: &Path,
+    tmp_dir: &Path,
+    policy: &SandboxPolicy,
+    pty_slave_path: Option<&Path>,
+    pty_slave_fd: Option<i32>,
+) -> SysResult<std::process::Child> {
+    policy
+        .validate()
+        .map_err(|e| SysError::ConfinementFailed(e.to_string()))?;
+
+    let is_nfs_mount = is_network_fs(workspace_root)
+        || workspace_root.parent().map(is_network_fs).unwrap_or(false);
+    if !is_nfs_mount {
+        if let Ok(meta) = fs::symlink_metadata(workspace_root)
+            && meta.file_type().is_symlink()
+        {
+            return Err(SysError::ConfinementFailed(format!(
+                "refusing symlink workspace_root: {}",
+                workspace_root.display()
+            )));
+        }
+        fs::create_dir_all(workspace_root)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(tmp_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(SysError::ConfinementFailed(format!(
+            "refusing symlink tmp_dir: {}",
+            tmp_dir.display()
+        )));
+    }
+    fs::create_dir_all(tmp_dir)?;
+
+    let prof = generate_sbpl_profile_with_pty(
+        Some(workspace_root),
+        Some(tmp_dir),
+        policy,
+        &[],
+        false,
+        pty_slave_path,
+    );
+    // Precompile SBPL bytecode BEFORE `fork()` so `pre_exec` only calls async-signal-safe
+    // `sandbox_apply` (avoiding post-fork libsandbox compilation / Mach locks in threaded hosts!).
+    let precompiled =
+        libsandbox_api().and_then(|api| compiled_profile_handle(&prof).map(|h| (api, h)));
+    let c_prof = CString::new(prof)
+        .map_err(|_| SysError::ConfinementFailed("nul byte in SBPL profile".into()))?;
+
+    let mut env = policy.build_child_env(cwd, tmp_dir);
+    env.insert(
+        "XCRUN_CACHE_PATH".into(),
+        tmp_dir.join("xcrun_db").display().to_string(),
+    );
+    let policy_clone = policy.clone();
+    let max_fd = compute_max_fd_to_scan();
+
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(cwd).env_clear().envs(&env);
+    if pty_slave_fd.is_some() {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    } else {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
+
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() < 0 {
+                let _ = libc::setpgid(0, 0);
+            }
+            if let Some(sfd) = pty_slave_fd {
+                if libc::ioctl(sfd, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::dup2(sfd, 0) < 0 || libc::dup2(sfd, 1) < 0 || libc::dup2(sfd, 2) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if sfd > 2 {
+                    let _ = libc::close(sfd);
+                }
+            }
+            close_extra_fds(max_fd);
+            apply_resource_limits(&policy_clone);
+
+            if let Some((api, handle)) = precompiled
+                && (api.apply)(handle as *mut libc::c_void) == 0
+            {
+                return Ok(());
+            }
+
+            let mut err_buf: *mut libc::c_char = std::ptr::null_mut();
+            let rc = sandbox_init(c_prof.as_ptr(), 0, &mut err_buf);
+            if rc != 0 {
+                if !err_buf.is_null() {
+                    sandbox_free_error(err_buf);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "sandbox_init failed",
+                ));
+            }
+            Ok(())
+        });
+    }
+
+    Ok(cmd.spawn()?)
 }
 
 /// Detect whether `path` resides on a non-local filesystem (e.g. our loopback NFSv3 mount).

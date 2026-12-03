@@ -540,3 +540,177 @@ func TestRPCErrorsAndClosedClient(t *testing.T) {
 		t.Fatalf("expected ErrClosed after Close(), got %v", err)
 	}
 }
+
+func TestBinaryIOStreamingSessionsAndCrossRestartCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	ckptDir := t.TempDir()
+	rawBytes := []byte{0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff, 0x42}
+
+	zeroCPU := uint64(0)
+	// 1. Binary I/O + live streaming + per-command env/stdin + interactive session + checkpoint
+	client1, err := NewClient(ClientOptions{MaxConcurrent: 4})
+	if err != nil {
+		t.Fatalf("NewClient 1: %v", err)
+	}
+	sb, err := client1.Create(ctx, CreateOptions{
+		TimeoutMs:      15_000,
+		MaxCPUSecs:     &zeroCPU,
+		MaxOutputBytes: 65_536,
+		MaxPids:        32,
+	})
+	if err != nil {
+		_ = client1.Close()
+		t.Fatalf("Create: %v", err)
+	}
+
+	if err := sb.WriteBytes(ctx, "blob.bin", rawBytes); err != nil {
+		_ = client1.Close()
+		t.Fatalf("WriteBytes: %v", err)
+	}
+	gotBytes, err := sb.ReadBytes(ctx, "blob.bin")
+	if err != nil {
+		_ = client1.Close()
+		t.Fatalf("ReadBytes: %v", err)
+	}
+	if !slices.Equal(gotBytes, rawBytes) {
+		_ = client1.Close()
+		t.Fatalf("ReadBytes mismatch: got %v want %v", gotBytes, rawBytes)
+	}
+
+	var mu sync.Mutex
+	var outChunks, errChunks []string
+	res, err := sb.BashWithOptions(ctx, `printf "%s:" "$CMD_KEY"; cat; printf "err!" >&2`, ExecOptions{
+		Env:   map[string]string{"CMD_KEY": "go-live"},
+		Stdin: []byte("from-stdin"),
+		OnEvent: func(ev StreamEvent) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch ev.Event {
+			case "stdout":
+				outChunks = append(outChunks, ev.Data)
+			case "stderr":
+				errChunks = append(errChunks, ev.Data)
+			}
+		},
+	})
+	if err != nil || !res.OK() {
+		_ = client1.Close()
+		t.Fatalf("BashWithOptions failed: res=%+v err=%v", res, err)
+	}
+	if res.Stdout != "go-live:from-stdin" {
+		_ = client1.Close()
+		t.Fatalf("unexpected stdout: %q", res.Stdout)
+	}
+	mu.Lock()
+	joinedOut := strings.Join(outChunks, "")
+	joinedErr := strings.Join(errChunks, "")
+	mu.Unlock()
+	if joinedOut != "go-live:from-stdin" || joinedErr != "err!" {
+		_ = client1.Close()
+		t.Fatalf("unexpected streamed chunks out=%q err=%q", joinedOut, joinedErr)
+	}
+
+	// M11: Re-entrant RPC call from inside OnEvent must NOT deadlock readLoop!
+	var reentrantOnce sync.Once
+	reentrantDone := make(chan bool, 1)
+	reRes, err := sb.BashWithOptions(ctx, `echo trigger-reentrant`, ExecOptions{
+		OnEvent: func(ev StreamEvent) {
+			if ev.Event == "stdout" {
+				reentrantOnce.Do(func() {
+					_, stErr := client1.Stats(ctx)
+					reentrantDone <- (stErr == nil)
+				})
+			}
+		},
+	})
+	if err != nil || !reRes.OK() {
+		_ = client1.Close()
+		t.Fatalf("reentrant BashWithOptions failed: res=%+v err=%v", reRes, err)
+	}
+	if ok := <-reentrantDone; !ok {
+		_ = client1.Close()
+		t.Fatal("re-entrant Stats() inside OnEvent failed")
+	}
+
+	var sessChunks []string
+	spawned, err := sb.Spawn(ctx, "cat", SpawnOptions{
+		OnEvent: func(ev StreamEvent) {
+			if ev.Event == "stdout" {
+				mu.Lock()
+				sessChunks = append(sessChunks, ev.Data)
+				mu.Unlock()
+			}
+		},
+	})
+	if err != nil {
+		_ = client1.Close()
+		t.Fatalf("Spawn: %v", err)
+	}
+	sessions, err := sb.ListSessions(ctx)
+	if err != nil {
+		_ = client1.Close()
+		t.Fatalf("ListSessions: %v", err)
+	}
+	foundSess := false
+	for _, s := range sessions {
+		if s.SessionID == spawned.SessionID {
+			foundSess = true
+		}
+	}
+	if !foundSess {
+		_ = client1.Close()
+		t.Fatalf("expected session %q in ListSessions: %+v", spawned.SessionID, sessions)
+	}
+	if err := sb.WriteStdin(ctx, spawned.SessionID, []byte("ping-go\n"), true); err != nil {
+		_ = client1.Close()
+		t.Fatalf("WriteStdin: %v", err)
+	}
+	waited, err := sb.Wait(ctx, spawned.SessionID, 5_000)
+	if err != nil {
+		_ = client1.Close()
+		t.Fatalf("Wait: %v", err)
+	}
+	if waited.ExitCode == nil || *waited.ExitCode != 0 || waited.Stdout != "ping-go\n" {
+		_ = client1.Close()
+		t.Fatalf("unexpected waited session: %+v", waited)
+	}
+	mu.Lock()
+	joinedSess := strings.Join(sessChunks, "")
+	mu.Unlock()
+	if joinedSess != "ping-go\n" {
+		_ = client1.Close()
+		t.Fatalf("unexpected session streamed stdout: %q", joinedSess)
+	}
+
+	ckpt, err := sb.Checkpoint(ctx, ckptDir)
+	if err != nil {
+		_ = client1.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if ckpt.SchemaVersion != 1 {
+		_ = client1.Close()
+		t.Fatalf("unexpected schema version: %+v", ckpt)
+	}
+	if err := client1.Close(); err != nil {
+		t.Fatalf("Close client1: %v", err)
+	}
+
+	// 2. Full process restart: brand-new Client resumes checkpoint from disk!
+	client2, err := NewClient(ClientOptions{MaxConcurrent: 4})
+	if err != nil {
+		t.Fatalf("NewClient 2: %v", err)
+	}
+	defer client2.Close()
+
+	resumed, err := client2.Resume(ctx, ckptDir, "")
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	resumedBytes, err := resumed.ReadBytes(ctx, "blob.bin")
+	if err != nil {
+		t.Fatalf("ReadBytes after resume: %v", err)
+	}
+	if !slices.Equal(resumedBytes, rawBytes) {
+		t.Fatalf("resumed bytes mismatch: got %v want %v", resumedBytes, rawBytes)
+	}
+}

@@ -24,7 +24,7 @@ use std::os::unix::io::{FromRawFd, OwnedFd, RawFd};
 
 /// Returns `true` if `meta` (from `fs::symlink_metadata`) is a symlink or, on Windows,
 /// any NTFS reparse point (junction, mount point, or directory symlink).
-pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -963,6 +963,127 @@ pub fn safe_set_dir_xattr(
         return Err(VfsError::Io(std::io::Error::last_os_error()));
     }
     Ok(())
+}
+
+/// Create `dir` (if missing) and enforce owner-only `0o700` permissions on Unix,
+/// failing closed if `dir` is a symlink/reparse point or non-directory.
+pub fn ensure_private_dir_0700(dir: &Path) -> VfsResult<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(VfsError::SymlinkEscape(dir.display().to_string()));
+            }
+            if !meta.is_dir() {
+                return Err(VfsError::NotADirectory(dir.display().to_string()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+        }
+        Err(e) => return Err(VfsError::Io(e)),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Atomically write `data` to `dir/filename` using an unpredictable `O_CREAT | O_EXCL | O_NOFOLLOW`
+/// (`0o600` on Unix) temporary file, `sync_all()`, and `fs::rename()`, refusing symlinks.
+pub fn write_atomic_private_file(dir: &Path, filename: &str, data: &[u8]) -> VfsResult<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let final_path = dir.join(filename);
+    if let Ok(meta) = fs::symlink_metadata(&final_path)
+        && is_symlink_or_reparse(&meta)
+    {
+        return Err(VfsError::SymlinkEscape(final_path.display().to_string()));
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".tmp-{filename}-{}-{seq}-{nanos:016x}", std::process::id());
+    let tmp_path = dir.join(&tmp_name);
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VfsError::Io(e));
+    }
+    if let Err(e) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VfsError::Io(e));
+    }
+    Ok(())
+}
+
+/// Fail-closed read of a regular file capped at `max_bytes`: opens with `O_NOFOLLOW | O_NONBLOCK`
+/// on Unix and rejects symlinks, reparse points, FIFOs, devices, directories, and oversized files.
+pub fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> VfsResult<Vec<u8>> {
+    use std::io::Read;
+
+    let sym_meta = fs::symlink_metadata(path)?;
+    if is_symlink_or_reparse(&sym_meta) {
+        return Err(VfsError::SymlinkEscape(path.display().to_string()));
+    }
+    if !sym_meta.is_file() {
+        return Err(VfsError::InvalidPath(format!(
+            "refusing non-regular file: {}",
+            path.display()
+        )));
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(VfsError::InvalidPath(format!(
+            "refusing non-regular file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(VfsError::InvalidPath(format!(
+            "file '{}' exceeds {max_bytes} byte limit",
+            path.display()
+        )));
+    }
+    let mut out = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)?;
+    if out.len() as u64 > max_bytes {
+        return Err(VfsError::InvalidPath(format!(
+            "file '{}' exceeds {max_bytes} byte limit",
+            path.display()
+        )));
+    }
+    Ok(out)
 }
 
 #[cfg(all(test, target_os = "linux"))]

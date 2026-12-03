@@ -408,6 +408,7 @@ dependencies = [
  "libc",
  "regex",
  "serde",
+ "serde_json",
  "sha2",
  "thiserror",
  "verso-policy",

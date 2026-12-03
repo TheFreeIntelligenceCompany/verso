@@ -1623,4 +1623,359 @@ impl VirtualFs {
         }
         Ok(applied)
     }
+
+    /// Persist this `VirtualFs` (live CoW overlay + all snapshots + content-addressed blobs)
+    /// atomically to `dir` so an in-flight multi-turn sandbox survives daemon/host restarts.
+    pub fn save_checkpoint_to_dir(&self, dir: &Path) -> VfsResult<VfsCheckpointManifest> {
+        let mut live_entries: Vec<(String, VfsCheckpointEntry)> = Vec::new();
+        let mut needed_blobs: BTreeSet<BlobHash> = BTreeSet::new();
+
+        self.overlay.for_each(|path, entry| {
+            if let OverlayEntry::File { hash, .. } = entry {
+                needed_blobs.insert(*hash);
+            }
+            live_entries.push((path.clone(), VfsCheckpointEntry::from_overlay(entry)));
+        });
+        live_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut snapshots: Vec<VfsCheckpointSnapshot> = Vec::new();
+        self.snapshots.for_each(|_, snap| {
+            let mut snap_entries: Vec<(String, VfsCheckpointEntry)> = Vec::new();
+            snap.overlay.for_each(|path, entry| {
+                if let OverlayEntry::File { hash, .. } = entry {
+                    needed_blobs.insert(*hash);
+                }
+                snap_entries.push((path.clone(), VfsCheckpointEntry::from_overlay(entry)));
+            });
+            snap_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            snapshots.push(VfsCheckpointSnapshot {
+                id: snap.id.clone(),
+                created_at_secs: snap.created_at_secs,
+                entries: snap_entries,
+            });
+        });
+        snapshots.sort_by(|a, b| a.id.cmp(&b.id));
+
+        // Refuse writing through a symlink target directory.
+        safe_fs::ensure_private_dir_0700(dir)?;
+        let blobs_dir = dir.join("blobs");
+        safe_fs::ensure_private_dir_0700(&blobs_dir)?;
+
+        for hash in needed_blobs {
+            let hex = hash.to_hex();
+            let blob_path = blobs_dir.join(&hex);
+            if let Ok(meta) = fs::symlink_metadata(&blob_path) {
+                if safe_fs::is_symlink_or_reparse(&meta) {
+                    return Err(VfsError::SymlinkEscape(blob_path.display().to_string()));
+                }
+                continue;
+            }
+            let bytes = self
+                .store
+                .get(&hash)
+                .ok_or_else(|| VfsError::NotFound(format!("missing CAS blob {hex}")))?;
+            safe_fs::write_atomic_private_file(&blobs_dir, &hex, &bytes)?;
+        }
+
+        let manifest = VfsCheckpointManifest {
+            schema_version: CHECKPOINT_SCHEMA_VERSION,
+            base_host_dir: self.base_host_dir.clone(),
+            entries: live_entries,
+            snapshots,
+        };
+        let encoded = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| VfsError::Io(std::io::Error::other(e.to_string())))?;
+        safe_fs::write_atomic_private_file(dir, "vfs.json", &encoded)?;
+        Ok(manifest)
+    }
+
+    /// Fail-closed loader restoring a `VirtualFs` from a checkpoint directory produced by
+    /// [`VirtualFs::save_checkpoint_to_dir`]. Verifies schema version, path normalization,
+    /// deferred-exec / symlink / FIFO guards, file size caps, and SHA-256 integrity of every blob.
+    pub fn load_checkpoint_from_dir(
+        dir: &Path,
+        store: Arc<BlobStore>,
+        skip_dirs: impl IntoIterator<Item = String>,
+        deny_paths: Vec<PathBuf>,
+        allow_deferred_exec_paths: bool,
+        reject_symlink_writes: bool,
+        override_base_dir: Option<PathBuf>,
+    ) -> VfsResult<Self> {
+        const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_ENTRIES: usize = 262_144;
+        const MAX_SNAPSHOTS: usize = 4_096;
+
+        let dir_meta = fs::symlink_metadata(dir)?;
+        if safe_fs::is_symlink_or_reparse(&dir_meta) {
+            return Err(VfsError::SymlinkEscape(dir.display().to_string()));
+        }
+        if !dir_meta.is_dir() {
+            return Err(VfsError::NotADirectory(dir.display().to_string()));
+        }
+
+        let manifest_path = dir.join("vfs.json");
+        let raw = safe_fs::read_regular_file_bounded(&manifest_path, MAX_MANIFEST_BYTES)?;
+        let manifest: VfsCheckpointManifest = serde_json::from_slice(&raw)
+            .map_err(|e| VfsError::InvalidPath(format!("corrupt checkpoint vfs.json: {e}")))?;
+
+        if manifest.schema_version != CHECKPOINT_SCHEMA_VERSION {
+            return Err(VfsError::InvalidPath(format!(
+                "unsupported checkpoint schema_version {}",
+                manifest.schema_version
+            )));
+        }
+        if manifest.entries.len() > MAX_ENTRIES {
+            return Err(VfsError::InvalidPath(format!(
+                "checkpoint entry count ({}) exceeds limit ({MAX_ENTRIES})",
+                manifest.entries.len()
+            )));
+        }
+        if manifest.snapshots.len() > MAX_SNAPSHOTS {
+            return Err(VfsError::InvalidPath(format!(
+                "checkpoint snapshot count ({}) exceeds limit ({MAX_SNAPSHOTS})",
+                manifest.snapshots.len()
+            )));
+        }
+
+        let blobs_dir = dir.join("blobs");
+        if let Ok(b_meta) = fs::symlink_metadata(&blobs_dir)
+            && safe_fs::is_symlink_or_reparse(&b_meta)
+        {
+            return Err(VfsError::SymlinkEscape(blobs_dir.display().to_string()));
+        }
+
+        let effective_base = override_base_dir.or(manifest.base_host_dir);
+        let mut vfs = match effective_base {
+            Some(base) => Self::layered_over(base, Arc::clone(&store), skip_dirs)?,
+            None => {
+                let mut empty = Self::empty(Arc::clone(&store));
+                empty.skip_dirs = Arc::new(skip_dirs.into_iter().collect());
+                empty
+            }
+        };
+        vfs.deny_paths = Arc::new(deny_paths);
+        vfs.allow_deferred_exec_paths = allow_deferred_exec_paths;
+        vfs.reject_symlink_writes = reject_symlink_writes;
+
+        let mut verified_hashes: HashSet<BlobHash> = HashSet::new();
+        type DecodedOverlay = (
+            PersistentMap<String, OverlayEntry>,
+            PersistentMap<String, PersistentMap<String, bool>>,
+        );
+        let mut decode_entries =
+            |raw_entries: &[(String, VfsCheckpointEntry)]| -> VfsResult<DecodedOverlay> {
+                if raw_entries.len() > MAX_ENTRIES {
+                    return Err(VfsError::InvalidPath(format!(
+                        "checkpoint entry count ({}) exceeds limit ({MAX_ENTRIES})",
+                        raw_entries.len()
+                    )));
+                }
+                let mut overlay = PersistentMap::new();
+                let mut dir_children: PersistentMap<String, PersistentMap<String, bool>> =
+                    PersistentMap::new();
+                for (raw_path, ck) in raw_entries {
+                    let norm = normalize_vpath(raw_path)?;
+                    if norm.is_empty() {
+                        return Err(VfsError::InvalidPath(
+                            "checkpoint entry path cannot be root".into(),
+                        ));
+                    }
+                    if norm != *raw_path {
+                        return Err(VfsError::InvalidPath(format!(
+                            "non-canonical checkpoint path: {raw_path:?}"
+                        )));
+                    }
+                    vfs.check_deferred_exec_write(&norm)?;
+
+                    let entry = match ck {
+                        VfsCheckpointEntry::File {
+                            sha256,
+                            size,
+                            mode,
+                            mtime_secs,
+                        } => {
+                            if *size > MAX_VFS_FILE_BYTES {
+                                return Err(VfsError::InvalidPath(format!(
+                                    "checkpoint file '{norm}' exceeds {MAX_VFS_FILE_BYTES} byte cap"
+                                )));
+                            }
+                            let expected_hash = BlobHash::from_hex(sha256).ok_or_else(|| {
+                                VfsError::InvalidPath(format!(
+                                    "invalid sha256 '{sha256}' for '{norm}'"
+                                ))
+                            })?;
+                            if !verified_hashes.contains(&expected_hash) {
+                                let blob_path = blobs_dir.join(expected_hash.to_hex());
+                                let bytes = safe_fs::read_regular_file_bounded(
+                                    &blob_path,
+                                    MAX_VFS_FILE_BYTES,
+                                )?;
+                                let actual_hash = BlobHash::of(&bytes);
+                                if actual_hash != expected_hash {
+                                    return Err(VfsError::InvalidPath(format!(
+                                        "checkpoint blob SHA-256 mismatch for '{norm}': expected {sha256}, got {}",
+                                        actual_hash.to_hex()
+                                    )));
+                                }
+                                if bytes.len() as u64 != *size {
+                                    return Err(VfsError::InvalidPath(format!(
+                                        "checkpoint file size mismatch for '{norm}': expected {size}, got {}",
+                                        bytes.len()
+                                    )));
+                                }
+                                store.put(&bytes);
+                                verified_hashes.insert(expected_hash);
+                            } else if let Some(b) = store.get(&expected_hash)
+                                && b.len() as u64 != *size
+                            {
+                                return Err(VfsError::InvalidPath(format!(
+                                    "checkpoint file size mismatch for '{norm}'"
+                                )));
+                            }
+                            OverlayEntry::File {
+                                hash: expected_hash,
+                                size: *size,
+                                mode: *mode & 0o777,
+                                mtime_secs: *mtime_secs,
+                            }
+                        }
+                        VfsCheckpointEntry::Dir {
+                            mode,
+                            mtime_secs,
+                            opaque,
+                        } => OverlayEntry::Dir {
+                            mode: *mode & 0o777,
+                            mtime_secs: *mtime_secs,
+                            opaque: *opaque,
+                        },
+                        VfsCheckpointEntry::Symlink { target, mtime_secs } => {
+                            if reject_symlink_writes {
+                                return Err(VfsError::SymlinkEscape(format!(
+                                    "checkpoint contains symlink '{norm}' -> '{target}' blocked by policy"
+                                )));
+                            }
+                            if target.contains('\0') {
+                                return Err(VfsError::InvalidPath(format!(
+                                    "checkpoint symlink '{norm}' contains NUL"
+                                )));
+                            }
+                            OverlayEntry::Symlink {
+                                target: target.clone(),
+                                mtime_secs: *mtime_secs,
+                            }
+                        }
+                        VfsCheckpointEntry::Whiteout => OverlayEntry::Whiteout,
+                    };
+
+                    let present = !matches!(entry, OverlayEntry::Whiteout);
+                    if let Some((parent, child)) = split_parent_child(&norm) {
+                        let mut kids = dir_children.get(parent).cloned().unwrap_or_default();
+                        kids.insert(child.to_string(), present);
+                        dir_children.insert(parent.to_string(), kids);
+                    }
+                    overlay.insert(norm, entry);
+                }
+                Ok((overlay, dir_children))
+            };
+
+        let (live_overlay, live_dir_children) = decode_entries(&manifest.entries)?;
+        let mut snaps = PersistentMap::new();
+        for s in &manifest.snapshots {
+            if s.id.is_empty() || s.id.len() > 256 || s.id.contains('\0') {
+                return Err(VfsError::InvalidPath(format!(
+                    "invalid checkpoint snapshot id {:?}",
+                    s.id
+                )));
+            }
+            let (snap_overlay, snap_dir_children) = decode_entries(&s.entries)?;
+            snaps.insert(
+                s.id.clone(),
+                VfsSnapshot {
+                    id: s.id.clone(),
+                    created_at_secs: s.created_at_secs,
+                    overlay: snap_overlay,
+                    dir_children: snap_dir_children,
+                },
+            );
+        }
+
+        vfs.overlay = live_overlay;
+        vfs.dir_children = live_dir_children;
+        vfs.snapshots = snaps;
+        Ok(vfs)
+    }
+}
+
+/// Current on-disk VFS checkpoint schema version.
+pub const CHECKPOINT_SCHEMA_VERSION: u32 = 1;
+
+/// Serializable representation of a single `OverlayEntry` inside a checkpoint manifest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VfsCheckpointEntry {
+    File {
+        sha256: String,
+        size: u64,
+        mode: u32,
+        mtime_secs: u64,
+    },
+    Dir {
+        mode: u32,
+        mtime_secs: u64,
+        opaque: bool,
+    },
+    Symlink {
+        target: String,
+        mtime_secs: u64,
+    },
+    Whiteout,
+}
+
+impl VfsCheckpointEntry {
+    fn from_overlay(entry: &OverlayEntry) -> Self {
+        match entry {
+            OverlayEntry::File {
+                hash,
+                size,
+                mode,
+                mtime_secs,
+            } => Self::File {
+                sha256: hash.to_hex(),
+                size: *size,
+                mode: *mode,
+                mtime_secs: *mtime_secs,
+            },
+            OverlayEntry::Dir {
+                mode,
+                mtime_secs,
+                opaque,
+            } => Self::Dir {
+                mode: *mode,
+                mtime_secs: *mtime_secs,
+                opaque: *opaque,
+            },
+            OverlayEntry::Symlink { target, mtime_secs } => Self::Symlink {
+                target: target.clone(),
+                mtime_secs: *mtime_secs,
+            },
+            OverlayEntry::Whiteout => Self::Whiteout,
+        }
+    }
+}
+
+/// Serializable snapshot record stored in a checkpoint manifest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VfsCheckpointSnapshot {
+    pub id: String,
+    pub created_at_secs: u64,
+    pub entries: Vec<(String, VfsCheckpointEntry)>,
+}
+
+/// Full on-disk VFS checkpoint manifest (`vfs.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VfsCheckpointManifest {
+    pub schema_version: u32,
+    pub base_host_dir: Option<PathBuf>,
+    pub entries: Vec<(String, VfsCheckpointEntry)>,
+    pub snapshots: Vec<VfsCheckpointSnapshot>,
 }

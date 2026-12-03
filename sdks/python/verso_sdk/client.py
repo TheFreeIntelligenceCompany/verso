@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import base64
 import collections
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 _STDERR_RING_LIMIT = 8 * 1024
-_MAX_RPC_LINE_BYTES = 80 * 1024 * 1024
+_MAX_RPC_LINE_BYTES = 96 * 1024 * 1024
 _DEFAULT_CLOSE_TIMEOUT = 5.0
 _KILL_GRACE_SECONDS = 1.0
 
@@ -79,10 +81,38 @@ class ExecResult:
     stderr: str
     duration_us: int
     truncated: bool
+    limit_exceeded: str | None = None
 
     @property
     def ok(self) -> bool:
         return self.exit_code == 0 and not self.timed_out
+
+
+@dataclass(frozen=True, slots=True)
+class SessionInfo:
+    """Snapshot of a long-lived background or PTY session inside a sandbox."""
+
+    session_id: str
+    pid: int
+    running: bool
+    pty: bool
+    exit_code: int | None
+    timed_out: bool
+    duration_us: int
+    stdout: str
+    stderr: str
+    truncated: bool
+    limit_exceeded: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointInfo:
+    """Metadata returned by `checkpoint`."""
+
+    checkpoint_dir: str
+    sandbox_id: str
+    saved_at_secs: int
+    schema_version: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +352,10 @@ class VersoClient:
 
         self._next_id = 0
         self._pending: dict[int, _PendingCall] = {}
+        self._stream_handlers: dict[int, tuple[Callable[[dict[str, Any]], None], bool]] = {}
+        self._event_queue: queue.Queue[
+            tuple[Callable[[dict[str, Any]], None], dict[str, Any]] | None
+        ] = queue.Queue()
         self._closing = False
         self._closed = False
         self._termination_reason: str | None = None
@@ -341,6 +375,13 @@ class VersoClient:
             self._proc.wait()
             raise VersoProcessError("Failed to attach stdin/stdout pipes to `verso rpc`")
 
+        self._event_thread = threading.Thread(
+            target=self._dispatch_events,
+            name="verso-rpc-events",
+            daemon=True,
+        )
+        self._event_thread.start()
+
         self._stderr_thread: threading.Thread | None = None
         if self._proc.stderr is not None:
             self._stderr_thread = threading.Thread(
@@ -356,6 +397,20 @@ class VersoClient:
             daemon=True,
         )
         self._reader_thread.start()
+
+    def _dispatch_events(self) -> None:
+        while True:
+            item = self._event_queue.get()
+            if item is None:
+                self._event_queue.task_done()
+                break
+            cb, msg = item
+            try:
+                cb(msg)
+            except Exception:
+                pass
+            finally:
+                self._event_queue.task_done()
 
     def __enter__(self) -> VersoClient:
         return self
@@ -414,8 +469,19 @@ class VersoClient:
                 req_id = msg.get("id")
                 if not isinstance(req_id, int) or isinstance(req_id, bool):
                     continue
+                if "event" in msg:
+                    with self._state_lock:
+                        entry = self._stream_handlers.get(req_id)
+                        if msg.get("event") == "exit":
+                            self._stream_handlers.pop(req_id, None)
+                    if entry is not None:
+                        self._event_queue.put((entry[0], msg))
+                    continue
                 with self._state_lock:
                     waiter = self._pending.pop(req_id, None)
+                    entry = self._stream_handlers.get(req_id)
+                    if entry is not None and (not entry[1] or not msg.get("ok")):
+                        self._stream_handlers.pop(req_id, None)
                 if waiter is not None:
                     waiter.response = msg
                     waiter.event.set()
@@ -454,6 +520,7 @@ class VersoClient:
                 self._termination_reason = reason
             waiters = list(self._pending.values())
             self._pending.clear()
+            self._stream_handlers.clear()
 
         for waiter in waiters:
             waiter.error = VersoProcessError(
@@ -463,7 +530,14 @@ class VersoClient:
             )
             waiter.event.set()
 
-    def call(self, op: str, **params: Any) -> Any:
+    def call(
+        self,
+        op: str,
+        *,
+        _on_event: Callable[[dict[str, Any]], None] | None = None,
+        _keep_stream_handler: bool = False,
+        **params: Any,
+    ) -> Any:
         """Send a raw JSONL RPC request and block until its matching response arrives."""
         waiter = _PendingCall(op)
         with self._state_lock:
@@ -477,6 +551,8 @@ class VersoClient:
             self._next_id += 1
             req_id = self._next_id
             self._pending[req_id] = waiter
+            if _on_event is not None:
+                self._stream_handlers[req_id] = (_on_event, _keep_stream_handler)
 
         try:
             payload = {**params, "id": req_id, "op": op}
@@ -484,11 +560,13 @@ class VersoClient:
         except (TypeError, ValueError) as exc:
             with self._state_lock:
                 self._pending.pop(req_id, None)
+                self._stream_handlers.pop(req_id, None)
             raise VersoError(f"Failed to serialize verso rpc '{op}' request: {exc}") from exc
 
         if len(raw) > _MAX_RPC_LINE_BYTES:
             with self._state_lock:
                 self._pending.pop(req_id, None)
+                self._stream_handlers.pop(req_id, None)
             raise VersoError(
                 f"verso rpc '{op}' request exceeds {_MAX_RPC_LINE_BYTES // (1024 * 1024)} MiB "
                 f"limit ({len(raw)} bytes)"
@@ -504,6 +582,7 @@ class VersoClient:
         except (BrokenPipeError, OSError, ValueError) as exc:
             with self._state_lock:
                 self._pending.pop(req_id, None)
+                self._stream_handlers.pop(req_id, None)
             raise VersoProcessError(
                 f"Failed to write verso rpc '{op}' request: {exc}",
                 returncode=self._proc.poll(),
@@ -511,6 +590,9 @@ class VersoClient:
             ) from exc
 
         waiter.event.wait()
+
+        if _on_event is not None and not _keep_stream_handler and threading.current_thread() is not self._event_thread:
+            self._event_queue.join()
 
         if waiter.error is not None:
             raise waiter.error
@@ -536,6 +618,14 @@ class VersoClient:
         tier: str | None = None,
         fs_mode: str | None = None,
         timeout_ms: int | None = None,
+        max_cpu_secs: int | None = None,
+        max_output_bytes: int | None = None,
+        max_memory_mib: int | None = None,
+        max_pids: int | None = None,
+        allow_deferred_exec_paths: bool | None = None,
+        allow_pty: bool | None = None,
+        allow_loopback_bind: bool | None = None,
+        allowed_bind_ports: Sequence[int] | None = None,
         allowed_domains: Sequence[str] | None = None,
         allow_private_ips: bool | None = None,
         bus_channels: Sequence[str] | None = None,
@@ -555,6 +645,22 @@ class VersoClient:
             params["fs_mode"] = fs_mode
         if timeout_ms is not None:
             params["timeout_ms"] = timeout_ms
+        if max_cpu_secs is not None:
+            params["max_cpu_secs"] = max_cpu_secs
+        if max_output_bytes is not None:
+            params["max_output_bytes"] = max_output_bytes
+        if max_memory_mib is not None:
+            params["max_memory_mib"] = max_memory_mib
+        if max_pids is not None:
+            params["max_pids"] = max_pids
+        if allow_deferred_exec_paths is not None:
+            params["allow_deferred_exec_paths"] = allow_deferred_exec_paths
+        if allow_pty is not None:
+            params["allow_pty"] = allow_pty
+        if allow_loopback_bind is not None:
+            params["allow_loopback_bind"] = allow_loopback_bind
+        if allowed_bind_ports is not None:
+            params["allowed_bind_ports"] = list(allowed_bind_ports)
         if allowed_domains is not None:
             params["allowed_domains"] = list(allowed_domains)
         if allow_private_ips is not None:
@@ -584,6 +690,43 @@ class VersoClient:
             base_dir=base_dir_str,
         )
 
+    def checkpoint(
+        self, sandbox_id: str, checkpoint_dir: str | os.PathLike[str]
+    ) -> CheckpointInfo:
+        res = self.call(
+            "checkpoint", sandbox_id=sandbox_id, checkpoint_dir=os.fspath(checkpoint_dir)
+        )
+        return CheckpointInfo(
+            checkpoint_dir=str(res["checkpoint_dir"]),
+            sandbox_id=str(res["sandbox_id"]),
+            saved_at_secs=int(res["saved_at_secs"]),
+            schema_version=int(res["schema_version"]),
+        )
+
+    def resume(
+        self,
+        checkpoint_dir: str | os.PathLike[str],
+        *,
+        base_dir: str | os.PathLike[str] | None = None,
+        secrets: Sequence[SecretSpec | Mapping[str, Any]] | None = None,
+    ) -> Sandbox:
+        params: dict[str, Any] = {"checkpoint_dir": os.fspath(checkpoint_dir)}
+        base_dir_str: str | None = None
+        if base_dir is not None:
+            base_dir_str = os.fspath(base_dir)
+            params["base_dir"] = base_dir_str
+        if secrets is not None:
+            params["secrets"] = [
+                sec.to_wire() if isinstance(sec, SecretSpec) else dict(sec) for sec in secrets
+            ]
+        res = self.call("resume", **params)
+        return Sandbox(
+            client=self,
+            sandbox_id=str(res["sandbox_id"]),
+            virtual_mount=res.get("virtual_mount"),
+            base_dir=base_dir_str,
+        )
+
     def fork(self, sandbox_id: str) -> Sandbox:
         res = self.call("fork", sandbox_id=sandbox_id)
         return Sandbox(
@@ -601,8 +744,16 @@ class VersoClient:
         res = self.call("read", sandbox_id=sandbox_id, path=path)
         return str(res["content"])
 
+    def read_bytes(self, sandbox_id: str, path: str) -> bytes:
+        res = self.call("read", sandbox_id=sandbox_id, path=path, encoding="base64")
+        return base64.b64decode(str(res["content"]), validate=True)
+
     def write(self, sandbox_id: str, path: str, content: str) -> None:
         self.call("write", sandbox_id=sandbox_id, path=path, content=content)
+
+    def write_bytes(self, sandbox_id: str, path: str, content: bytes | bytearray | memoryview) -> None:
+        b64 = base64.b64encode(bytes(content)).decode("ascii")
+        self.call("write", sandbox_id=sandbox_id, path=path, content=b64, encoding="base64")
 
     def edit(self, sandbox_id: str, path: str, old_text: str, new_text: str) -> None:
         self.call("edit", sandbox_id=sandbox_id, path=path, old_text=old_text, new_text=new_text)
@@ -665,8 +816,74 @@ class VersoClient:
             for item in res
         ]
 
-    def bash(self, sandbox_id: str, command: str) -> ExecResult:
-        res = self.call("bash", sandbox_id=sandbox_id, command=command)
+    @staticmethod
+    def _build_stream_callback(
+        on_stdout: Callable[[str], None] | None,
+        on_stderr: Callable[[str], None] | None,
+        on_event: Callable[[dict[str, Any]], None] | None,
+    ) -> Callable[[dict[str, Any]], None] | None:
+        if on_stdout is None and on_stderr is None and on_event is None:
+            return None
+
+        def _dispatch(ev: dict[str, Any]) -> None:
+            kind = ev.get("event")
+            if kind == "stdout" and on_stdout is not None and "data" in ev:
+                on_stdout(str(ev["data"]))
+            elif kind == "stderr" and on_stderr is not None and "data" in ev:
+                on_stderr(str(ev["data"]))
+            if on_event is not None:
+                on_event(ev)
+
+        return _dispatch
+
+    @staticmethod
+    def _parse_session_info(item: Mapping[str, Any]) -> SessionInfo:
+        exit_raw = item.get("exit_code")
+        return SessionInfo(
+            session_id=str(item["session_id"]),
+            pid=int(item["pid"]),
+            running=bool(item["running"]),
+            pty=bool(item["pty"]),
+            exit_code=int(exit_raw) if exit_raw is not None else None,
+            timed_out=bool(item["timed_out"]),
+            duration_us=int(item["duration_us"]),
+            stdout=str(item.get("stdout", "")),
+            stderr=str(item.get("stderr", "")),
+            truncated=bool(item["truncated"]),
+            limit_exceeded=str(item["limit_exceeded"]) if item.get("limit_exceeded") else None,
+        )
+
+    def bash(
+        self,
+        sandbox_id: str,
+        command: str,
+        *,
+        env: Mapping[str, str] | None = None,
+        timeout_ms: int | None = None,
+        max_cpu_secs: int | None = None,
+        max_output_bytes: int | None = None,
+        stdin: str | bytes | None = None,
+        on_stdout: Callable[[str], None] | None = None,
+        on_stderr: Callable[[str], None] | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> ExecResult:
+        params: dict[str, Any] = {"sandbox_id": sandbox_id, "command": command}
+        if env is not None:
+            params["env"] = dict(env)
+        if timeout_ms is not None:
+            params["timeout_ms"] = timeout_ms
+        if max_cpu_secs is not None:
+            params["max_cpu_secs"] = max_cpu_secs
+        if max_output_bytes is not None:
+            params["max_output_bytes"] = max_output_bytes
+        if isinstance(stdin, bytes):
+            params["stdin_base64"] = base64.b64encode(stdin).decode("ascii")
+        elif stdin is not None:
+            params["stdin"] = stdin
+        cb = self._build_stream_callback(on_stdout, on_stderr, on_event)
+        if cb is not None:
+            params["stream"] = True
+        res = self.call("bash", _on_event=cb, **params)
         return ExecResult(
             exit_code=int(res["exit_code"]),
             timed_out=bool(res["timed_out"]),
@@ -674,6 +891,7 @@ class VersoClient:
             stderr=str(res["stderr"]),
             duration_us=int(res["duration_us"]),
             truncated=bool(res["truncated"]),
+            limit_exceeded=str(res["limit_exceeded"]) if res.get("limit_exceeded") else None,
         )
 
     def exec(
@@ -681,13 +899,37 @@ class VersoClient:
         sandbox_id: str,
         program: str,
         args: Sequence[str] | None = None,
+        *,
+        env: Mapping[str, str] | None = None,
+        timeout_ms: int | None = None,
+        max_cpu_secs: int | None = None,
+        max_output_bytes: int | None = None,
+        stdin: str | bytes | None = None,
+        on_stdout: Callable[[str], None] | None = None,
+        on_stderr: Callable[[str], None] | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> ExecResult:
-        res = self.call(
-            "exec",
-            sandbox_id=sandbox_id,
-            program=program,
-            args=list(args) if args is not None else [],
-        )
+        params: dict[str, Any] = {
+            "sandbox_id": sandbox_id,
+            "program": program,
+            "args": list(args) if args is not None else [],
+        }
+        if env is not None:
+            params["env"] = dict(env)
+        if timeout_ms is not None:
+            params["timeout_ms"] = timeout_ms
+        if max_cpu_secs is not None:
+            params["max_cpu_secs"] = max_cpu_secs
+        if max_output_bytes is not None:
+            params["max_output_bytes"] = max_output_bytes
+        if isinstance(stdin, bytes):
+            params["stdin_base64"] = base64.b64encode(stdin).decode("ascii")
+        elif stdin is not None:
+            params["stdin"] = stdin
+        cb = self._build_stream_callback(on_stdout, on_stderr, on_event)
+        if cb is not None:
+            params["stream"] = True
+        res = self.call("exec", _on_event=cb, **params)
         return ExecResult(
             exit_code=int(res["exit_code"]),
             timed_out=bool(res["timed_out"]),
@@ -695,7 +937,90 @@ class VersoClient:
             stderr=str(res["stderr"]),
             duration_us=int(res["duration_us"]),
             truncated=bool(res["truncated"]),
+            limit_exceeded=str(res["limit_exceeded"]) if res.get("limit_exceeded") else None,
         )
+
+    def spawn(
+        self,
+        sandbox_id: str,
+        *,
+        command: str | None = None,
+        program: str | None = None,
+        args: Sequence[str] | None = None,
+        env: Mapping[str, str] | None = None,
+        max_duration_ms: int | None = None,
+        max_cpu_secs: int | None = None,
+        pty: bool = False,
+        rows: int = 24,
+        cols: int = 80,
+        on_stdout: Callable[[str], None] | None = None,
+        on_stderr: Callable[[str], None] | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"sandbox_id": sandbox_id, "pty": pty, "rows": rows, "cols": cols}
+        if command is not None:
+            params["command"] = command
+        elif program is not None:
+            params["program"] = program
+            params["args"] = list(args) if args is not None else []
+        else:
+            raise ValueError("spawn() requires either command or program")
+        if env is not None:
+            params["env"] = dict(env)
+        if max_duration_ms is not None:
+            params["max_duration_ms"] = max_duration_ms
+        if max_cpu_secs is not None:
+            params["max_cpu_secs"] = max_cpu_secs
+        cb = self._build_stream_callback(on_stdout, on_stderr, on_event)
+        if cb is not None:
+            params["stream"] = True
+        return dict(
+            self.call(
+                "spawn",
+                _on_event=cb,
+                _keep_stream_handler=cb is not None,
+                **params,
+            )
+        )
+
+    def write_stdin(
+        self,
+        sandbox_id: str,
+        session_id: str,
+        data: str | bytes | bytearray | memoryview | None = None,
+        *,
+        eof: bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"sandbox_id": sandbox_id, "session_id": session_id, "eof": eof}
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            params["data"] = base64.b64encode(bytes(data)).decode("ascii")
+            params["encoding"] = "base64"
+        elif data is not None:
+            params["data"] = data
+            params["encoding"] = "utf8"
+        return dict(self.call("stdin", **params))
+
+    def resize(self, sandbox_id: str, session_id: str, rows: int, cols: int) -> None:
+        self.call("resize", sandbox_id=sandbox_id, session_id=session_id, rows=rows, cols=cols)
+
+    def signal(self, sandbox_id: str, session_id: str, sig: str | int = "SIGTERM") -> None:
+        self.call("signal", sandbox_id=sandbox_id, session_id=session_id, signal=sig)
+
+    def kill(self, sandbox_id: str, session_id: str) -> bool:
+        res = self.call("kill", sandbox_id=sandbox_id, session_id=session_id)
+        return bool(res.get("killed", False))
+
+    def wait(
+        self, sandbox_id: str, session_id: str, *, timeout_ms: int | None = None
+    ) -> SessionInfo:
+        params: dict[str, Any] = {"sandbox_id": sandbox_id, "session_id": session_id}
+        if timeout_ms is not None:
+            params["timeout_ms"] = timeout_ms
+        return self._parse_session_info(self.call("wait", **params))
+
+    def ps(self, sandbox_id: str) -> list[SessionInfo]:
+        res = self.call("ps", sandbox_id=sandbox_id)
+        return [self._parse_session_info(item) for item in res]
 
     def commit(self, sandbox_id: str, target_dir: str | os.PathLike[str]) -> int:
         res = self.call("commit", sandbox_id=sandbox_id, target_dir=os.fspath(target_dir))
@@ -749,6 +1074,9 @@ class VersoClient:
                 self._reader_thread.join(timeout=1.0)
             if self._stderr_thread is not None and self._stderr_thread.is_alive():
                 self._stderr_thread.join(timeout=1.0)
+            self._event_queue.put(None)
+            if self._event_thread.is_alive() and threading.current_thread() is not self._event_thread:
+                self._event_thread.join(timeout=1.0)
 
             self._fail_all_pending("client closed", returncode=self._proc.poll())
 
@@ -792,8 +1120,14 @@ class Sandbox:
     def read(self, path: str) -> str:
         return self._client.read(self.id, path)
 
+    def read_bytes(self, path: str) -> bytes:
+        return self._client.read_bytes(self.id, path)
+
     def write(self, path: str, content: str) -> None:
         self._client.write(self.id, path, content)
+
+    def write_bytes(self, path: str, content: bytes | bytearray | memoryview) -> None:
+        self._client.write_bytes(self.id, path, content)
 
     def edit(self, path: str, old_text: str, new_text: str) -> None:
         self._client.edit(self.id, path, old_text, new_text)
@@ -819,11 +1153,37 @@ class Sandbox:
     def diff(self) -> list[FileChange]:
         return self._client.diff(self.id)
 
-    def bash(self, command: str) -> ExecResult:
-        return self._client.bash(self.id, command)
+    def bash(self, command: str, **kwargs: Any) -> ExecResult:
+        return self._client.bash(self.id, command, **kwargs)
 
-    def exec(self, program: str, args: Sequence[str] | None = None) -> ExecResult:
-        return self._client.exec(self.id, program, args)
+    def exec(self, program: str, args: Sequence[str] | None = None, **kwargs: Any) -> ExecResult:
+        return self._client.exec(self.id, program, args, **kwargs)
+
+    def checkpoint(self, checkpoint_dir: str | os.PathLike[str]) -> CheckpointInfo:
+        return self._client.checkpoint(self.id, checkpoint_dir)
+
+    def spawn(self, **kwargs: Any) -> dict[str, Any]:
+        return self._client.spawn(self.id, **kwargs)
+
+    def write_stdin(
+        self, session_id: str, data: str | bytes | None = None, *, eof: bool = False
+    ) -> dict[str, Any]:
+        return self._client.write_stdin(self.id, session_id, data, eof=eof)
+
+    def resize(self, session_id: str, rows: int, cols: int) -> None:
+        self._client.resize(self.id, session_id, rows, cols)
+
+    def signal(self, session_id: str, sig: str | int = "SIGTERM") -> None:
+        self._client.signal(self.id, session_id, sig)
+
+    def kill(self, session_id: str) -> bool:
+        return self._client.kill(self.id, session_id)
+
+    def wait(self, session_id: str, *, timeout_ms: int | None = None) -> SessionInfo:
+        return self._client.wait(self.id, session_id, timeout_ms=timeout_ms)
+
+    def ps(self) -> list[SessionInfo]:
+        return self._client.ps(self.id)
 
     def commit(self, target_dir: str | os.PathLike[str] | None = None) -> int:
         resolved = target_dir if target_dir is not None else self.base_dir

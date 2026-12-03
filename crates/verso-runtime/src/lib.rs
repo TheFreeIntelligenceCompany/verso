@@ -9,6 +9,9 @@ pub mod worker_protocol;
 
 pub use governor::{GovernorPermit, HostGovernor, RuntimeStats};
 pub use rpc::{RpcOptions, serve_jsonl_rpc, serve_jsonl_rpc_with_options};
-pub use sandbox::{RuntimeConfig, RuntimeError, RuntimeResult, Sandbox, VersoRuntime};
+pub use sandbox::{
+    ExecOptions, ManagedSession, RuntimeConfig, RuntimeError, RuntimeResult, Sandbox,
+    SandboxCheckpointMeta, SessionOptions, VersoRuntime,
+};
 pub use warm_pool::{PristineWorker, WarmWorkerPool};
 pub use worker_protocol::{WorkerExecRequest, WorkerExecResponse};

@@ -318,4 +318,82 @@ describe("@verso/sdk", () => {
       (err: unknown) => err instanceof VersoError && err.op === "stats",
     );
   });
+
+  it("supports binary I/O, live streaming, per-command env/stdin, sessions, and cross-restart checkpoint/resume", async () => {
+    const ckptDir = makeTempDir("verso-ts-ckpt-");
+    const rawBytes = new Uint8Array([0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff, 0x42]);
+    try {
+      // 1. Binary I/O + live streaming + per-command env/stdin + interactive session + checkpoint
+      const client1 = new VersoClient({ maxConcurrent: 4 });
+      try {
+        const sb = await client1.create({
+          timeoutMs: 15_000,
+          maxCpuSecs: 0,
+          maxOutputBytes: 65_536,
+          maxPids: 32,
+        });
+
+        await sb.writeBytes("blob.bin", rawBytes);
+        const gotBytes = await sb.readBytes("blob.bin");
+        assert.deepEqual(Array.from(gotBytes), Array.from(rawBytes));
+
+        const streamedOut: string[] = [];
+        const streamedErr: string[] = [];
+        const res = await sb.bash('printf "%s:" "$CMD_KEY"; cat; printf "err!" >&2', {
+          env: { CMD_KEY: "ts-live" },
+          stdin: "from-stdin",
+          onStdout: (chunk) => streamedOut.push(chunk),
+          onStderr: (chunk) => streamedErr.push(chunk),
+        });
+        assert.equal(res.exit_code, 0);
+        assert.equal(res.stdout, "ts-live:from-stdin");
+        assert.equal(streamedOut.join(""), "ts-live:from-stdin");
+        assert.equal(streamedErr.join(""), "err!");
+
+        // M10: A throwing streaming callback must NOT crash Node or stall subsequent RPC calls!
+        const throwRes = await sb.bash("echo survive-throw", {
+          onStdout: () => {
+            throw new Error("boom in user callback");
+          },
+        });
+        assert.equal(throwRes.exit_code, 0);
+        assert.equal(throwRes.stdout.trim(), "survive-throw");
+
+        // Long-lived interactive session
+        const sessChunks: string[] = [];
+        const spawned = await sb.spawn("cat", {
+          onStdout: (chunk) => sessChunks.push(chunk),
+        });
+        assert.ok(spawned.session_id.length > 0);
+        assert.equal(spawned.pty, false);
+
+        const list = await sb.ps();
+        assert.ok(list.some((s) => s.session_id === spawned.session_id));
+
+        await sb.writeStdin(spawned.session_id, "ping-ts\n", true);
+        const waited = await sb.wait(spawned.session_id, 5_000);
+        assert.equal(waited.exit_code, 0);
+        assert.equal(waited.stdout, "ping-ts\n");
+        assert.equal(sessChunks.join(""), "ping-ts\n");
+
+        // Checkpoint to disk
+        const ckpt = await sb.checkpoint(ckptDir);
+        assert.equal(ckpt.schema_version, 1);
+      } finally {
+        await client1.close();
+      }
+
+      // 2. Full process restart: brand-new VersoClient resumes checkpoint from disk!
+      const client2 = new VersoClient({ maxConcurrent: 4 });
+      try {
+        const resumed = await client2.resume(ckptDir);
+        const resumedBytes = await resumed.readBytes("blob.bin");
+        assert.deepEqual(Array.from(resumedBytes), Array.from(rawBytes));
+      } finally {
+        await client2.close();
+      }
+    } finally {
+      fs.rmSync(ckptDir, { recursive: true, force: true });
+    }
+  });
 });

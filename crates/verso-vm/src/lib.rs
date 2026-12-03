@@ -27,8 +27,9 @@ pub use assets::{
 };
 pub use egress_relay::EgressTarget;
 pub use protocol::{
-    MAX_PATH_DEPTH, MAX_SYNC_ENTRIES, MAX_SYNC_TOTAL_BYTES, MAX_VM_FILE_BYTES, SyncDirEntry,
-    SyncFileEntry, WorkspaceBundle, WorkspaceDelta,
+    HARD_MAX_SYNC_ENTRIES, HARD_MAX_SYNC_TOTAL_BYTES, MAX_PATH_DEPTH, MAX_SYNC_ENTRIES,
+    MAX_SYNC_TOTAL_BYTES, MAX_VM_FILE_BYTES, SyncDirEntry, SyncFileEntry, VmSyncLimits,
+    WorkspaceBundle, WorkspaceDelta,
 };
 pub use warm_pool::{
     DEFAULT_WARM_VM_BOOT_TIMEOUT, DEFAULT_WARM_VM_MEM_MIB, DEFAULT_WARM_VM_VCPUS,

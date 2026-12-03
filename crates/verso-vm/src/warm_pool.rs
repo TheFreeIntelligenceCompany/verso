@@ -562,6 +562,7 @@ impl WarmMicroVm {
                         .into_bytes(),
                         duration_us: spec.policy.limits.timeout_ms.saturating_mul(1000),
                         truncated: false,
+                        limit_exceeded: None,
                     },
                     WorkspaceDelta::default(),
                 ));
@@ -1065,6 +1066,7 @@ mod tests {
                     stderr: Vec::new(),
                     duration_us: 120,
                     truncated: false,
+                    limit_exceeded: None,
                 };
                 let delta = WorkspaceDelta {
                     deleted: Vec::new(),
@@ -1308,6 +1310,7 @@ mod tests {
                                     stderr: Vec::new(),
                                     duration_us: 10,
                                     truncated: false,
+                                    limit_exceeded: None,
                                 };
                                 let _ = write_exec_response(&mut guest, &out, None);
                                 let _ =

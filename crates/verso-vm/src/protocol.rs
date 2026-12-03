@@ -29,10 +29,59 @@ pub const VSOCK_HOST_CID: u32 = 2;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024 + 65_536;
 /// Hard per-file ceiling matching `verso-vfs::MAX_VFS_FILE_BYTES`.
 pub const MAX_VM_FILE_BYTES: usize = 64 * 1024 * 1024;
-/// Hard aggregate workspace sync budget per execution (64 MiB).
+/// Default aggregate workspace sync budget per execution (64 MiB).
 pub const MAX_SYNC_TOTAL_BYTES: usize = 64 * 1024 * 1024;
-/// Hard maximum directory + file entries per workspace sync.
+/// Default maximum directory + file entries per workspace sync.
 pub const MAX_SYNC_ENTRIES: usize = 8_192;
+/// Hard host safety ceiling for configurable `VERSO_VM_MAX_SYNC_BYTES` (512 MiB).
+pub const HARD_MAX_SYNC_TOTAL_BYTES: usize = 512 * 1024 * 1024;
+/// Hard host safety ceiling for configurable `VERSO_VM_MAX_SYNC_ENTRIES` (65,536 entries).
+pub const HARD_MAX_SYNC_ENTRIES: usize = 65_536;
+
+/// Configurable workspace sync limits bounded by hard host OOM ceilings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmSyncLimits {
+    pub max_entries: usize,
+    pub max_total_bytes: usize,
+}
+
+impl Default for VmSyncLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: MAX_SYNC_ENTRIES,
+            max_total_bytes: MAX_SYNC_TOTAL_BYTES,
+        }
+    }
+}
+
+impl VmSyncLimits {
+    /// Construct clamped sync limits (never below 1, never above `HARD_MAX_*`).
+    pub fn new(max_entries: usize, max_total_bytes: usize) -> Self {
+        Self {
+            max_entries: max_entries.clamp(1, HARD_MAX_SYNC_ENTRIES),
+            max_total_bytes: max_total_bytes.clamp(1, HARD_MAX_SYNC_TOTAL_BYTES),
+        }
+    }
+
+    /// Resolve sync limits from `VERSO_VM_MAX_SYNC_ENTRIES` / `VERSO_VM_MAX_SYNC_BYTES`
+    /// (falling back to safe defaults `8_192` entries / `64 MiB`, clamped to hard ceilings).
+    pub fn from_env() -> Self {
+        let entries = std::env::var("VERSO_VM_MAX_SYNC_ENTRIES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, HARD_MAX_SYNC_ENTRIES))
+            .unwrap_or(MAX_SYNC_ENTRIES);
+        let bytes = std::env::var("VERSO_VM_MAX_SYNC_BYTES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, HARD_MAX_SYNC_TOTAL_BYTES))
+            .unwrap_or(MAX_SYNC_TOTAL_BYTES);
+        Self {
+            max_entries: entries,
+            max_total_bytes: bytes,
+        }
+    }
+}
 /// Maximum relative path nesting depth.
 pub const MAX_PATH_DEPTH: usize = 64;
 /// Maximum UTF-8 byte length of a single relative workspace path.
@@ -267,22 +316,32 @@ fn sync_tag_cap(tag: u8) -> usize {
     }
 }
 
-/// Stream a `WorkspaceBundle` (`SyncIn`) over the control channel.
+/// Stream a `WorkspaceBundle` (`SyncIn`) over the control channel using configured limits.
 pub fn write_workspace_bundle<W: Write>(w: &mut W, bundle: &WorkspaceBundle) -> ProtoResult<()> {
-    if bundle.entry_count() > MAX_SYNC_ENTRIES {
+    write_workspace_bundle_with_limits(w, bundle, VmSyncLimits::from_env())
+}
+
+/// Stream a `WorkspaceBundle` (`SyncIn`) with explicit [`VmSyncLimits`].
+pub fn write_workspace_bundle_with_limits<W: Write>(
+    w: &mut W,
+    bundle: &WorkspaceBundle,
+    limits: VmSyncLimits,
+) -> ProtoResult<()> {
+    if bundle.entry_count() > limits.max_entries {
         return Err(ProtoError::SyncLimitExceeded(format!(
             "entry count {} exceeds {}",
             bundle.entry_count(),
-            MAX_SYNC_ENTRIES
+            limits.max_entries
         )));
     }
     let mut total_bytes = 0usize;
     for d in &bundle.dirs {
         let path = validate_rel_path(&d.path)?;
         total_bytes = total_bytes.saturating_add(path.len());
-        if total_bytes > MAX_SYNC_TOTAL_BYTES {
+        if total_bytes > limits.max_total_bytes {
             return Err(ProtoError::SyncLimitExceeded(format!(
-                "aggregate workspace size exceeds {MAX_SYNC_TOTAL_BYTES} bytes"
+                "aggregate workspace size exceeds {} bytes",
+                limits.max_total_bytes
             )));
         }
         let mut buf = Vec::with_capacity(6 + path.len());
@@ -308,9 +367,10 @@ pub fn write_workspace_bundle<W: Write>(w: &mut W, bundle: &WorkspaceBundle) -> 
         total_bytes = total_bytes
             .saturating_add(path.len())
             .saturating_add(f.bytes.len());
-        if total_bytes > MAX_SYNC_TOTAL_BYTES {
+        if total_bytes > limits.max_total_bytes {
             return Err(ProtoError::SyncLimitExceeded(format!(
-                "aggregate workspace size exceeds {MAX_SYNC_TOTAL_BYTES} bytes"
+                "aggregate workspace size exceeds {} bytes",
+                limits.max_total_bytes
             )));
         }
         let plen: u16 = path
@@ -331,6 +391,14 @@ pub fn write_workspace_bundle<W: Write>(w: &mut W, bundle: &WorkspaceBundle) -> 
 
 /// Receive a `WorkspaceBundle` (`SyncIn`) on the guest side with strict bounds.
 pub fn read_workspace_bundle<R: Read>(r: &mut R) -> ProtoResult<WorkspaceBundle> {
+    read_workspace_bundle_with_limits(r, VmSyncLimits::from_env())
+}
+
+/// Receive a `WorkspaceBundle` (`SyncIn`) with explicit [`VmSyncLimits`].
+pub fn read_workspace_bundle_with_limits<R: Read>(
+    r: &mut R,
+    limits: VmSyncLimits,
+) -> ProtoResult<WorkspaceBundle> {
     let mut bundle = WorkspaceBundle::default();
     let mut total_bytes = 0usize;
     loop {
@@ -338,7 +406,7 @@ pub fn read_workspace_bundle<R: Read>(r: &mut R) -> ProtoResult<WorkspaceBundle>
         match tag {
             TAG_SYNC_END => break,
             TAG_SYNC_DIR => {
-                if bundle.entry_count() >= MAX_SYNC_ENTRIES {
+                if bundle.entry_count() >= limits.max_entries {
                     return Err(ProtoError::SyncLimitExceeded("too many dir entries".into()));
                 }
                 let (path, mode, rest) = decode_path_and_mode(&payload)?;
@@ -346,7 +414,7 @@ pub fn read_workspace_bundle<R: Read>(r: &mut R) -> ProtoResult<WorkspaceBundle>
                     return Err(ProtoError::Malformed("trailing bytes in SYNC_DIR".into()));
                 }
                 total_bytes = total_bytes.saturating_add(path.len());
-                if total_bytes > MAX_SYNC_TOTAL_BYTES {
+                if total_bytes > limits.max_total_bytes {
                     return Err(ProtoError::SyncLimitExceeded(
                         "aggregate workspace bytes exceeded".into(),
                     ));
@@ -354,7 +422,7 @@ pub fn read_workspace_bundle<R: Read>(r: &mut R) -> ProtoResult<WorkspaceBundle>
                 bundle.dirs.push(SyncDirEntry { path, mode });
             }
             TAG_SYNC_FILE => {
-                if bundle.entry_count() >= MAX_SYNC_ENTRIES {
+                if bundle.entry_count() >= limits.max_entries {
                     return Err(ProtoError::SyncLimitExceeded(
                         "too many file entries".into(),
                     ));
@@ -369,7 +437,7 @@ pub fn read_workspace_bundle<R: Read>(r: &mut R) -> ProtoResult<WorkspaceBundle>
                 total_bytes = total_bytes
                     .saturating_add(path.len())
                     .saturating_add(bytes.len());
-                if total_bytes > MAX_SYNC_TOTAL_BYTES {
+                if total_bytes > limits.max_total_bytes {
                     return Err(ProtoError::SyncLimitExceeded(
                         "aggregate workspace bytes exceeded".into(),
                     ));
@@ -391,19 +459,20 @@ pub fn read_workspace_bundle<R: Read>(r: &mut R) -> ProtoResult<WorkspaceBundle>
     Ok(bundle)
 }
 
-/// Stream a `WorkspaceDelta` (`SyncOut`) from guest back to host.
+/// Stream a `WorkspaceDelta` (`SyncOut`) from guest back to host (bounded to hard ceilings;
+/// the host enforces its configured [`VmSyncLimits`] when reading the delta).
 pub fn write_workspace_delta<W: Write>(w: &mut W, delta: &WorkspaceDelta) -> ProtoResult<()> {
     let total_entries = delta.deleted.len() + delta.dirs.len() + delta.files.len();
-    if total_entries > MAX_SYNC_ENTRIES {
+    if total_entries > HARD_MAX_SYNC_ENTRIES {
         return Err(ProtoError::SyncLimitExceeded(format!(
-            "delta entry count {total_entries} exceeds {MAX_SYNC_ENTRIES}"
+            "delta entry count {total_entries} exceeds {HARD_MAX_SYNC_ENTRIES}"
         )));
     }
     let mut total_bytes = 0usize;
     for del in &delta.deleted {
         let path = validate_rel_path(del)?;
         total_bytes = total_bytes.saturating_add(path.len());
-        if total_bytes > MAX_SYNC_TOTAL_BYTES {
+        if total_bytes > HARD_MAX_SYNC_TOTAL_BYTES {
             return Err(ProtoError::SyncLimitExceeded(
                 "aggregate delta bytes exceeded".into(),
             ));
@@ -413,7 +482,7 @@ pub fn write_workspace_delta<W: Write>(w: &mut W, delta: &WorkspaceDelta) -> Pro
     for d in &delta.dirs {
         let path = validate_rel_path(&d.path)?;
         total_bytes = total_bytes.saturating_add(path.len());
-        if total_bytes > MAX_SYNC_TOTAL_BYTES {
+        if total_bytes > HARD_MAX_SYNC_TOTAL_BYTES {
             return Err(ProtoError::SyncLimitExceeded(
                 "aggregate delta bytes exceeded".into(),
             ));
@@ -439,7 +508,7 @@ pub fn write_workspace_delta<W: Write>(w: &mut W, delta: &WorkspaceDelta) -> Pro
         total_bytes = total_bytes
             .saturating_add(path.len())
             .saturating_add(f.bytes.len());
-        if total_bytes > MAX_SYNC_TOTAL_BYTES {
+        if total_bytes > HARD_MAX_SYNC_TOTAL_BYTES {
             return Err(ProtoError::SyncLimitExceeded(
                 "aggregate delta bytes exceeded".into(),
             ));
@@ -462,6 +531,14 @@ pub fn write_workspace_delta<W: Write>(w: &mut W, delta: &WorkspaceDelta) -> Pro
 
 /// Receive a `WorkspaceDelta` (`SyncOut`) on the host with strict pre-allocation limits.
 pub fn read_workspace_delta<R: Read>(r: &mut R) -> ProtoResult<WorkspaceDelta> {
+    read_workspace_delta_with_limits(r, VmSyncLimits::from_env())
+}
+
+/// Receive a `WorkspaceDelta` (`SyncOut`) with explicit [`VmSyncLimits`].
+pub fn read_workspace_delta_with_limits<R: Read>(
+    r: &mut R,
+    limits: VmSyncLimits,
+) -> ProtoResult<WorkspaceDelta> {
     let mut delta = WorkspaceDelta::default();
     let mut total_entries = 0usize;
     let mut total_bytes = 0usize;
@@ -471,7 +548,7 @@ pub fn read_workspace_delta<R: Read>(r: &mut R) -> ProtoResult<WorkspaceDelta> {
             TAG_SYNC_END => break,
             TAG_SYNC_DELETE => {
                 total_entries += 1;
-                if total_entries > MAX_SYNC_ENTRIES {
+                if total_entries > limits.max_entries {
                     return Err(ProtoError::SyncLimitExceeded(
                         "too many delta entries".into(),
                     ));
@@ -480,7 +557,7 @@ pub fn read_workspace_delta<R: Read>(r: &mut R) -> ProtoResult<WorkspaceDelta> {
                     .map_err(|_| ProtoError::Malformed("non-utf8 delete path".into()))?;
                 let path = validate_rel_path(raw)?;
                 total_bytes = total_bytes.saturating_add(path.len());
-                if total_bytes > MAX_SYNC_TOTAL_BYTES {
+                if total_bytes > limits.max_total_bytes {
                     return Err(ProtoError::SyncLimitExceeded(
                         "aggregate delta bytes exceeded".into(),
                     ));
@@ -489,7 +566,7 @@ pub fn read_workspace_delta<R: Read>(r: &mut R) -> ProtoResult<WorkspaceDelta> {
             }
             TAG_SYNC_DIR => {
                 total_entries += 1;
-                if total_entries > MAX_SYNC_ENTRIES {
+                if total_entries > limits.max_entries {
                     return Err(ProtoError::SyncLimitExceeded(
                         "too many delta entries".into(),
                     ));
@@ -499,7 +576,7 @@ pub fn read_workspace_delta<R: Read>(r: &mut R) -> ProtoResult<WorkspaceDelta> {
                     return Err(ProtoError::Malformed("trailing bytes in SYNC_DIR".into()));
                 }
                 total_bytes = total_bytes.saturating_add(path.len());
-                if total_bytes > MAX_SYNC_TOTAL_BYTES {
+                if total_bytes > limits.max_total_bytes {
                     return Err(ProtoError::SyncLimitExceeded(
                         "aggregate delta bytes exceeded".into(),
                     ));
@@ -508,7 +585,7 @@ pub fn read_workspace_delta<R: Read>(r: &mut R) -> ProtoResult<WorkspaceDelta> {
             }
             TAG_SYNC_FILE => {
                 total_entries += 1;
-                if total_entries > MAX_SYNC_ENTRIES {
+                if total_entries > limits.max_entries {
                     return Err(ProtoError::SyncLimitExceeded(
                         "too many delta entries".into(),
                     ));
@@ -523,7 +600,7 @@ pub fn read_workspace_delta<R: Read>(r: &mut R) -> ProtoResult<WorkspaceDelta> {
                 total_bytes = total_bytes
                     .saturating_add(path.len())
                     .saturating_add(bytes.len());
-                if total_bytes > MAX_SYNC_TOTAL_BYTES {
+                if total_bytes > limits.max_total_bytes {
                     return Err(ProtoError::SyncLimitExceeded(
                         "aggregate delta bytes exceeded".into(),
                     ));
@@ -672,6 +749,7 @@ pub fn read_exec_response_bounded<R: Read>(
         stderr: payload[stderr_start..].to_vec(),
         duration_us: meta.duration_us,
         truncated: meta.truncated,
+        limit_exceeded: None,
     })
 }
 
@@ -787,12 +865,43 @@ mod tests {
             stderr: Vec::new(),
             duration_us: 1,
             truncated: false,
+            limit_exceeded: None,
         };
         let mut wire = Vec::new();
         write_exec_response(&mut wire, &huge_out, None).unwrap();
         assert!(matches!(
             read_exec_response_bounded(&mut Cursor::new(&wire), 1024),
             Err(ProtoError::FrameTooLarge(_))
+        ));
+
+        // VmSyncLimits clamps hostile/zero values and enforces custom tighter ceilings cleanly
+        let clamped_low = VmSyncLimits::new(0, 0);
+        assert_eq!(clamped_low.max_entries, 1);
+        assert_eq!(clamped_low.max_total_bytes, 1);
+        let clamped_high = VmSyncLimits::new(usize::MAX, usize::MAX);
+        assert_eq!(clamped_high.max_entries, HARD_MAX_SYNC_ENTRIES);
+        assert_eq!(clamped_high.max_total_bytes, HARD_MAX_SYNC_TOTAL_BYTES);
+
+        let tiny_limits = VmSyncLimits::new(1, 32);
+        let two_files = WorkspaceBundle {
+            dirs: Vec::new(),
+            files: vec![
+                SyncFileEntry {
+                    path: "a.txt".into(),
+                    mode: 0o644,
+                    bytes: b"12345".to_vec(),
+                },
+                SyncFileEntry {
+                    path: "b.txt".into(),
+                    mode: 0o644,
+                    bytes: b"67890".to_vec(),
+                },
+            ],
+        };
+        let mut buf = Vec::new();
+        assert!(matches!(
+            write_workspace_bundle_with_limits(&mut buf, &two_files, tiny_limits),
+            Err(ProtoError::SyncLimitExceeded(_))
         ));
     }
 }

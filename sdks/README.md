@@ -5,9 +5,9 @@ Zero-dependency TypeScript, Python, and Go SDKs wrapping `verso rpc` over newlin
 ## Shared Design
 
 - **Zero third-party dependencies** across all three packages (stdlib only).
-- **Full 17-op RPC surface**: `stats`, `create`, `fork`, `destroy`, `read`, `write`, `edit`, `delete`, `ls`, `grep`, `find`, `snapshot`, `restore`, `diff`, `bash`, `exec`, and opt-in `commit`.
+- **Full 26-op RPC surface**: `stats`, `create`, `fork`, `destroy`, `read` (UTF-8 & binary `readBytes`/`read_bytes`/`ReadBytes`), `write` (UTF-8 & binary `writeBytes`/`write_bytes`/`WriteBytes`), `edit`, `delete`, `ls`, `grep`, `find`, `snapshot`, `restore`, `diff`, `bash`/`exec` (with per-command `env`, `stdin`, configurable CPU/output/timeout limits, and live `stdout`/`stderr` streaming callbacks), disk persistence (`checkpoint`/`resume`), long-lived interactive/PTY sessions (`spawn`, `stdin`, `resize`, `signal`, `kill`, `wait`, `ps`), and opt-in `commit`.
 - **Fail-closed `commit`**: `--allow-commit` is only passed to `verso rpc` when explicitly enabled (`allowCommit: true` / `allow_commit=True` / `AllowCommit: true`).
-- **Concurrent request-ID multiplexing**: parallel `bash`/`exec` calls across forked sandboxes resolve out of order without head-of-line blocking or deadlocks.
+- **Concurrent request-ID multiplexing & live streaming**: parallel `bash`/`exec`/`wait` calls across forked sandboxes resolve out of order while live `"stdout"`/`"stderr"`/`"exit"` frames route to their request callbacks without head-of-line blocking.
 - **Automatic binary discovery**: explicit option -> `VERSO_BIN` env var -> bundled package binary (`@thefreeintelligencecompany/verso-<os>-<cpu>/bin/` or `verso_sdk/_bin/`) -> repo `target/release/verso` -> `target/debug/verso` -> `verso` on `PATH`.
 - **Clean process teardown**: closes `stdin` so `verso rpc` drains in-flight execs cleanly, with a bounded timeout before `SIGTERM`/`SIGKILL` escalation.
 

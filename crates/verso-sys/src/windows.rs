@@ -17,7 +17,7 @@
 //!   escape stripping matching `crate::process`.
 
 use crate::process::is_interrupted;
-use crate::{ExecOutput, ExecSpec, IsolationBackend, SysError, SysResult};
+use crate::{ExecOutput, ExecSpec, IsolationBackend, StreamKind, StreamSink, SysError, SysResult};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -1182,6 +1182,9 @@ fn read_bounded<R: Read>(
     max_bytes: usize,
     shared: Arc<Mutex<(Vec<u8>, bool)>>,
     detached: Arc<AtomicBool>,
+    stream_kind: StreamKind,
+    sink: Option<StreamSink>,
+    strip_ansi_live: bool,
 ) {
     let mut buf = [0u8; 8192];
     loop {
@@ -1190,6 +1193,16 @@ fn read_bounded<R: Read>(
             Ok(n) => {
                 if detached.load(Ordering::Acquire) {
                     continue;
+                }
+                if let Some(ref cb) = sink {
+                    if strip_ansi_live {
+                        let clean = strip_ansi_escapes(&buf[..n]);
+                        if !clean.is_empty() {
+                            (cb.0)(stream_kind, &clean);
+                        }
+                    } else {
+                        (cb.0)(stream_kind, &buf[..n]);
+                    }
                 }
                 if let Ok(mut guard) = shared.lock() {
                     if detached.load(Ordering::Acquire) {
@@ -1246,7 +1259,13 @@ struct PipeCapture {
 }
 
 impl PipeCapture {
-    fn spawn<R1, R2>(stdout: Option<R1>, stderr: Option<R2>, max_output_bytes: usize) -> Self
+    fn spawn<R1, R2>(
+        stdout: Option<R1>,
+        stderr: Option<R2>,
+        max_output_bytes: usize,
+        on_output: Option<StreamSink>,
+        strip_ansi: bool,
+    ) -> Self
     where
         R1: Read + Send + 'static,
         R2: Read + Send + 'static,
@@ -1267,15 +1286,33 @@ impl PipeCapture {
         let err_shared = Arc::clone(&err_buf);
         let out_det = Arc::clone(&out_detached);
         let err_det = Arc::clone(&err_detached);
+        let out_sink = on_output.clone();
+        let err_sink = on_output;
 
         let out_handle = thread::spawn(move || {
             if let Some(r) = stdout {
-                read_bounded(r, stdout_cap, out_shared, out_det);
+                read_bounded(
+                    r,
+                    stdout_cap,
+                    out_shared,
+                    out_det,
+                    StreamKind::Stdout,
+                    out_sink,
+                    strip_ansi,
+                );
             }
         });
         let err_handle = thread::spawn(move || {
             if let Some(r) = stderr {
-                read_bounded(r, stderr_cap, err_shared, err_det);
+                read_bounded(
+                    r,
+                    stderr_cap,
+                    err_shared,
+                    err_det,
+                    StreamKind::Stderr,
+                    err_sink,
+                    strip_ansi,
+                );
             }
         });
 
@@ -1553,6 +1590,8 @@ impl IsolationBackend for WindowsJobBackend {
             Some(stdout_file),
             Some(stderr_file),
             spec.policy.limits.max_output_bytes,
+            spec.on_output.clone(),
+            spec.policy.limits.strip_ansi_output,
         );
 
         let stdin_writer = if let Some(ref input) = spec.stdin
@@ -1660,6 +1699,7 @@ impl IsolationBackend for WindowsJobBackend {
             stderr,
             duration_us: started.elapsed().as_micros() as u64,
             truncated,
+            limit_exceeded: None,
         })
     }
 }
@@ -1690,6 +1730,7 @@ mod tests {
             policy,
             stdin,
             overlay: None,
+            on_output: None,
         }
     }
 
