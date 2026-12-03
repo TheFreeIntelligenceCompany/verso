@@ -144,9 +144,12 @@ claude mcp add verso -- verso mcp -d .
 # Or zero-install via npx:
 claude mcp add verso -- npx -y @thefreeintelligencecompany/verso-sdk mcp -d .
 
-# Direct stdio server (14 sandbox tools; host commit disabled by default)
+# Direct stdio server (23 sandbox tools; host commit disabled by default)
 verso mcp -d .
-verso mcp -d . --allow-commit  # + sandbox_commit (symlink & deny_paths safe)
+verso mcp -d . --allow-commit  # + sandbox_commit (24 tools; symlink & deny_paths safe)
+
+# Install the Agent Skill for Claude Code / Cursor / Codex / skills.sh
+npx skills add TheFreeIntelligenceCompany/verso
 ```
 
 Claude Desktop / Cursor (`mcp.json`):
@@ -162,7 +165,7 @@ Claude Desktop / Cursor (`mcp.json`):
 }
 ```
 
-See [docs/distribution.md](docs/distribution.md) for `npx` / `uvx` MCP snippets, [sdks/README.md](sdks/README.md) for the zero-dependency **TypeScript, Python, and Go SDKs**, [docs/rpc.md](docs/rpc.md) for all 17 RPC operations, and [examples/README.md](examples/README.md) for full runnable multi-agent swarms.
+See [skills/verso/SKILL.md](skills/verso/SKILL.md) for the `skills.sh`-compatible Agent Skill, [docs/distribution.md](docs/distribution.md) for `npx` / `uvx` MCP snippets, [sdks/README.md](sdks/README.md) for the zero-dependency **TypeScript, Python, and Go SDKs**, [docs/rpc.md](docs/rpc.md) for all 26 RPC operations, and [examples/README.md](examples/README.md) for full runnable multi-agent swarms.
 
 ### Embed as a Rust Library (`verso-runtime`)
 

@@ -7,21 +7,26 @@
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use verso_policy::base64;
 use verso_policy::{FsBridgeMode, IsolationTier, SandboxPolicy};
 use verso_runtime::rpc::{commit_sandbox_to_target, validate_bus_channel, validate_domain_pattern};
-use verso_runtime::{Sandbox, VersoRuntime};
+use verso_runtime::{ExecOptions, ManagedSession, Sandbox, SessionOptions, VersoRuntime};
+use verso_vfs::vfs::MAX_VFS_FILE_BYTES;
 
-const MAX_MCP_LINE_BYTES: usize = 80 * 1024 * 1024;
+const MAX_MCP_LINE_BYTES: usize = 96 * 1024 * 1024;
 const MAX_MCP_INFLIGHT_EXECS: usize = 256;
 const MAX_MCP_SANDBOXES: usize = 65_536;
-const MAX_MCP_TIMEOUT_MS: u64 = 3_600_000;
+const MAX_MCP_TIMEOUT_MS: u64 = 86_400_000;
+const MAX_MCP_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MCP_PIDS: u64 = 4_096;
+const MAX_MCP_STDIN_BYTES: usize = 16 * 1024 * 1024;
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -46,8 +51,21 @@ pub struct McpConfig {
 
 struct McpSandboxEntry {
     sb: Mutex<Sandbox>,
+    sessions: Arc<Mutex<HashMap<String, Arc<ManagedSession>>>>,
     destroyed: AtomicBool,
     inflight_ops: AtomicUsize,
+}
+
+impl McpSandboxEntry {
+    fn kill_all_sessions(&self) {
+        let drained: Vec<Arc<ManagedSession>> = {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, s)| s).collect()
+        };
+        for sess in drained {
+            sess.kill();
+        }
+    }
 }
 
 struct InflightGuard(Arc<AtomicUsize>);
@@ -80,6 +98,22 @@ struct SandboxCreateArgs {
     #[serde(default)]
     timeout_ms: Option<u64>,
     #[serde(default)]
+    max_cpu_secs: Option<u64>,
+    #[serde(default)]
+    max_output_bytes: Option<usize>,
+    #[serde(default)]
+    max_memory_mib: Option<u64>,
+    #[serde(default)]
+    max_pids: Option<u64>,
+    #[serde(default)]
+    allow_deferred_exec_paths: Option<bool>,
+    #[serde(default)]
+    allow_pty: Option<bool>,
+    #[serde(default)]
+    allow_loopback_bind: Option<bool>,
+    #[serde(default)]
+    allowed_bind_ports: Option<Vec<u16>>,
+    #[serde(default)]
     allowed_domains: Option<Vec<String>>,
     #[serde(default)]
     allow_private_ips: Option<bool>,
@@ -108,10 +142,21 @@ struct SandboxPathArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SandboxReadArgs {
+    sandbox_id: String,
+    path: String,
+    #[serde(default)]
+    encoding: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SandboxWriteArgs {
     sandbox_id: String,
     path: String,
     content: String,
+    #[serde(default)]
+    encoding: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,6 +204,104 @@ struct SandboxSnapshotArgs {
 struct SandboxBashArgs {
     sandbox_id: String,
     command: String,
+    #[serde(default)]
+    env: Option<HashMap<String, String>>,
+    #[serde(default)]
+    stdin: Option<String>,
+    #[serde(default)]
+    stdin_base64: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    max_cpu_secs: Option<u64>,
+    #[serde(default)]
+    max_output_bytes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SandboxCheckpointArgs {
+    sandbox_id: String,
+    checkpoint_dir: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SandboxResumeArgs {
+    checkpoint_dir: String,
+    #[serde(default)]
+    base_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SandboxSpawnArgs {
+    sandbox_id: String,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    program: Option<String>,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    env: Option<HashMap<String, String>>,
+    #[serde(default)]
+    max_duration_ms: Option<u64>,
+    #[serde(default)]
+    max_cpu_secs: Option<u64>,
+    #[serde(default)]
+    pty: Option<bool>,
+    #[serde(default)]
+    rows: Option<u16>,
+    #[serde(default)]
+    cols: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SandboxStdinArgs {
+    sandbox_id: String,
+    session_id: String,
+    #[serde(default)]
+    data: Option<String>,
+    #[serde(default)]
+    encoding: Option<String>,
+    #[serde(default)]
+    eof: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SandboxResizeArgs {
+    sandbox_id: String,
+    session_id: String,
+    rows: u16,
+    cols: u16,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SandboxSignalArgs {
+    sandbox_id: String,
+    session_id: String,
+    #[serde(default)]
+    signal: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SandboxSessionIdArgs {
+    sandbox_id: String,
+    session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SandboxWaitArgs {
+    sandbox_id: String,
+    session_id: String,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -190,27 +333,45 @@ OPTIONS:
 
 PROTOCOL OVERVIEW:
   Speaks newline-delimited JSON-RPC 2.0 over stdin/stdout (MCP 2025-06-18 / 2025-03-26 / 2024-11-05).
-  stdout carries strictly JSON-RPC 2.0 frames. Supports `initialize`, `notifications/initialized`,
-  `notifications/cancelled`, `ping`, `tools/list`, and `tools/call`.
-  `sandbox_bash` executes concurrently (up to 256 in-flight operations); closing stdin drains all
-  in-flight workers and cleans up sandboxes cleanly before exiting 0.
+  stdout carries strictly JSON-RPC 2.0 frames (96 MiB max line). Supports `initialize`,
+  `notifications/initialized`, `notifications/cancelled`, `ping`, `tools/list`, and `tools/call`.
+  `sandbox_bash` and `sandbox_wait` execute concurrently (up to 256 in-flight operations); session
+  control tools (`sandbox_stdin`/`resize`/`signal`/`kill`/`ps`) and `sandbox_destroy` never block
+  on a running `sandbox_bash`. Closing stdin drains short ops, kills remaining sessions, and cleans
+  up all sandboxes cleanly before exiting 0.
 
-TOOLS (14 default, 15 with --allow-commit):
-  sandbox_create            Create a CoW sandbox (empty or layered over `--dir` / `base_dir`)
-  sandbox_fork              O(1) Copy-on-Write fork of an existing sandbox
-  sandbox_destroy           Destroy a sandbox and revoke its egress lease
-  sandbox_read              Read a file from the sandbox VFS
-  sandbox_write             Write a file in the sandbox VFS (blocks deferred-exec paths)
-  sandbox_edit              Exact single-match string replacement in a sandbox UTF-8 file
-  sandbox_delete            Delete a file or directory from the sandbox VFS (whiteout on base)
-  sandbox_ls                List directory entries in the sandbox VFS
-  sandbox_grep              Regex search across sandbox files (capped at 200 matches)
-  sandbox_find              Glob search across sandbox file paths (capped at 500 paths)
-  sandbox_diff              Structured overlay diff (created/modified/deleted)
-  sandbox_snapshot          Capture an O(1) named VFS snapshot
-  sandbox_restore           Roll back sandbox VFS to a named snapshot
-  sandbox_bash              [Concurrent] Execute a shell command inside the confined sandbox
-  sandbox_commit            [--allow-commit only] Symlink-safely commit overlay diff to host dir
+TOOLS (23 default, 24 with --allow-commit):
+  Core VFS & Lifecycle:
+    sandbox_create          Create a CoW sandbox (configurable CPU/mem/PID/24h limits, opt-in PTY/ports)
+    sandbox_fork            O(1) Copy-on-Write fork of an existing sandbox
+    sandbox_destroy         Destroy a sandbox, kill its sessions, and revoke its egress lease
+    sandbox_read            Read a file from the sandbox VFS (`utf8` or `base64` binary)
+    sandbox_write           Write a file in the sandbox VFS (`utf8` or `base64` binary)
+    sandbox_edit            Exact single-match string replacement in a sandbox UTF-8 file
+    sandbox_delete          Delete a file or directory from the sandbox VFS (whiteout on base)
+    sandbox_ls              List directory entries in the sandbox VFS
+    sandbox_grep            Regex search across sandbox files (capped at 200 matches)
+    sandbox_find            Glob search across sandbox file paths (capped at 500 paths)
+    sandbox_diff            Structured overlay diff (created/modified/deleted)
+    sandbox_snapshot        Capture an O(1) named VFS snapshot
+    sandbox_restore         Roll back sandbox VFS to a named snapshot
+    sandbox_bash            [Concurrent] Run shell command (per-cmd env/stdin/timeout/CPU/output caps)
+
+  Disk Persistence:
+    sandbox_checkpoint      Atomically save SHA-256 verified checkpoint to disk (never saves env/secrets)
+    sandbox_resume          Fail-closed restore of a checkpointed sandbox across restarts
+
+  Persistent Sessions (Unix; fails closed on Windows):
+    sandbox_spawn           Start a long-lived background process, preview server, or opt-in PTY
+    sandbox_stdin           Send UTF-8/base64 stdin (and/or EOF) to a running session (non-blocking)
+    sandbox_resize          Resize a running PTY session (`rows`, `cols`)
+    sandbox_signal          Send POSIX signal (SIGINT/SIGTERM/SIGKILL/SIGHUP/SIGUSR1/SIGUSR2) to session
+    sandbox_kill            Force-kill and reap a running session
+    sandbox_wait            [Concurrent] Wait for a session to exit and return full output snapshot
+    sandbox_ps              List sessions in a sandbox (compact metadata; stdout/stderr in `sandbox_wait`)
+
+  Opt-In Host Commit:
+    sandbox_commit          [--allow-commit only] Symlink-safely commit overlay diff to host dir
 
 EXAMPLES:
   verso mcp
@@ -434,7 +595,7 @@ pub fn serve_mcp_stdio<R: BufRead, W: Write + Send>(
                         continue;
                     }
 
-                    // Concurrent dispatch for `sandbox_bash`
+                    // Concurrent dispatch for `sandbox_bash` and `sandbox_wait`
                     if tool_name == "sandbox_bash" {
                         let bash_args: SandboxBashArgs = match serde_json::from_value(arguments) {
                             Ok(a) => a,
@@ -473,7 +634,7 @@ pub fn serve_mcp_stdio<R: BufRead, W: Write + Send>(
                             let _sb_g = sb_guard;
                             let outcome =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    run_bash_tool(&entry_arc, &bash_args.command)
+                                    run_bash_tool(&entry_arc, bash_args)
                                 }))
                                 .unwrap_or_else(|_| Err("internal MCP execution panic".into()));
                             match outcome {
@@ -484,10 +645,104 @@ pub fn serve_mcp_stdio<R: BufRead, W: Write + Send>(
                         continue;
                     }
 
+                    if tool_name == "sandbox_wait" {
+                        let wait_args: SandboxWaitArgs = match serde_json::from_value(arguments) {
+                            Ok(a) => a,
+                            Err(e) => {
+                                write_tool_err(
+                                    &writer,
+                                    id,
+                                    &format!("invalid arguments for sandbox_wait: {e}"),
+                                );
+                                continue;
+                            }
+                        };
+                        let wait_dur = match wait_args.timeout_ms {
+                            Some(t) if t == 0 || t > MAX_MCP_TIMEOUT_MS => {
+                                write_tool_err(
+                                    &writer,
+                                    id,
+                                    &format!(
+                                        "timeout_ms must be between 1 and {MAX_MCP_TIMEOUT_MS}"
+                                    ),
+                                );
+                                continue;
+                            }
+                            Some(t) => Some(Duration::from_millis(t)),
+                            None => Some(Duration::from_millis(MAX_MCP_TIMEOUT_MS)),
+                        };
+                        let entry_arc = {
+                            sandboxes
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&wait_args.sandbox_id)
+                                .cloned()
+                        };
+                        let Some(entry_arc) = entry_arc else {
+                            write_tool_err(&writer, id, "sandbox not found");
+                            continue;
+                        };
+                        // Bind the live `Arc<ManagedSession>` synchronously BEFORE spawning so
+                        // pipelined `sandbox_spawn -> sandbox_wait -> sandbox_kill` never races
+                        // to `"session not found"`.
+                        let sess = {
+                            if entry_arc.destroyed.load(Ordering::Acquire) {
+                                write_tool_err(&writer, id, "sandbox destroyed");
+                                continue;
+                            }
+                            entry_arc
+                                .sessions
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&wait_args.session_id)
+                                .cloned()
+                        };
+                        let Some(sess) = sess else {
+                            write_tool_err(
+                                &writer,
+                                id,
+                                &format!("session not found: {}", wait_args.session_id),
+                            );
+                            continue;
+                        };
+                        if inflight.fetch_add(1, Ordering::AcqRel) >= MAX_MCP_INFLIGHT_EXECS {
+                            inflight.fetch_sub(1, Ordering::AcqRel);
+                            write_tool_err(&writer, id, "max inflight MCP executions reached");
+                            continue;
+                        }
+
+                        // `sandbox_wait` uses `sess` lock-free and never blocks on `entry.sb`.
+                        let global_guard = InflightGuard(Arc::clone(&inflight));
+                        let w_ref = &writer;
+                        scope.spawn(move || {
+                            let _g = global_guard;
+                            let outcome =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    run_wait_tool(&entry_arc, &wait_args.session_id, sess, wait_dur)
+                                }))
+                                .unwrap_or_else(|_| Err("internal MCP wait panic".into()));
+                            match outcome {
+                                Ok(val) => write_tool_ok(w_ref, id, &val),
+                                Err(err) => write_tool_err(w_ref, id, &err),
+                            }
+                        });
+                        continue;
+                    }
+
                     // Avoid head-of-line blocking if a fast VFS op targets a sandbox with
                     // any in-flight `sandbox_bash` or offloaded operation.
-                    let contended_entry = if tool_name != "sandbox_destroy"
-                        && let Some(sid) = arguments.get("sandbox_id").and_then(Value::as_str)
+                    // Lock-free session control (`sandbox_stdin`/`resize`/`signal`/`kill`/`ps`)
+                    // and `sandbox_destroy` never lock `entry.sb`, so they run immediately inline!
+                    let contended_entry = if !matches!(
+                        tool_name,
+                        "sandbox_destroy"
+                            | "sandbox_stdin"
+                            | "sandbox_resize"
+                            | "sandbox_signal"
+                            | "sandbox_kill"
+                            | "sandbox_ps"
+                    ) && let Some(sid) =
+                        arguments.get("sandbox_id").and_then(Value::as_str)
                         && let Some(entry) = sandboxes
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -551,6 +806,30 @@ pub fn serve_mcp_stdio<R: BufRead, W: Write + Send>(
                 }
             }
         }
+
+        // Client closed stdin: give already-queued short ops (e.g. pipelined
+        // `sandbox_spawn -> sandbox_stdin(eof) -> sandbox_wait`) a brief grace window
+        // before terminating remaining long-lived sessions so unbounded `sandbox_wait`
+        // calls wake up promptly without cancelling queued `sandbox_bash` or `sandbox_checkpoint` ops.
+        let grace_deadline = Instant::now() + Duration::from_millis(500);
+        while inflight.load(Ordering::Acquire) > 0 && Instant::now() < grace_deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        {
+            let entries: Vec<Arc<McpSandboxEntry>> = sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .cloned()
+                .collect();
+            for entry in entries {
+                entry.kill_all_sessions();
+            }
+        }
+        while inflight.load(Ordering::Acquire) > 0 {
+            thread::sleep(Duration::from_millis(2));
+        }
+        sandboxes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         Ok(())
     })
 }
@@ -638,25 +917,195 @@ fn is_known_tool(name: &str) -> bool {
             | "sandbox_diff"
             | "sandbox_snapshot"
             | "sandbox_restore"
+            | "sandbox_checkpoint"
+            | "sandbox_resume"
             | "sandbox_bash"
+            | "sandbox_spawn"
+            | "sandbox_stdin"
+            | "sandbox_resize"
+            | "sandbox_signal"
+            | "sandbox_kill"
+            | "sandbox_wait"
+            | "sandbox_ps"
             | "sandbox_commit"
     )
 }
 
-fn run_bash_tool(entry: &Arc<McpSandboxEntry>, command: &str) -> Result<Value, String> {
+fn parse_mcp_env(env: Option<HashMap<String, String>>) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    if let Some(map) = env {
+        for (k, v) in map {
+            if k.is_empty() || k.contains('=') || k.contains('\0') {
+                return Err(format!("invalid env var name '{k}'"));
+            }
+            if v.contains('\0') {
+                return Err(format!("env var '{k}' value must not contain NUL bytes"));
+            }
+            out.insert(k, v);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_mcp_signal(val: Option<Value>) -> Result<i32, String> {
+    #[cfg(unix)]
+    let (s_int, s_term, s_kill, s_hup, s_usr1, s_usr2) = (
+        libc::SIGINT,
+        libc::SIGTERM,
+        libc::SIGKILL,
+        libc::SIGHUP,
+        libc::SIGUSR1,
+        libc::SIGUSR2,
+    );
+    #[cfg(not(unix))]
+    let (s_int, s_term, s_kill, s_hup, s_usr1, s_usr2) = (2, 15, 9, 1, 10, 12);
+
+    match val {
+        None => Ok(s_term),
+        Some(Value::Number(n)) => {
+            let sig = n
+                .as_i64()
+                .ok_or_else(|| "signal number must be an integer".to_string())?;
+            if !(1..=64).contains(&sig) {
+                return Err(format!("invalid signal number {sig} (expected 1..=64)"));
+            }
+            Ok(sig as i32)
+        }
+        Some(Value::String(s)) => match s.trim().to_ascii_uppercase().as_str() {
+            "INT" | "SIGINT" => Ok(s_int),
+            "TERM" | "SIGTERM" => Ok(s_term),
+            "KILL" | "SIGKILL" => Ok(s_kill),
+            "HUP" | "SIGHUP" => Ok(s_hup),
+            "USR1" | "SIGUSR1" => Ok(s_usr1),
+            "USR2" | "SIGUSR2" => Ok(s_usr2),
+            other => Err(format!(
+                "unsupported signal name '{other}' (supported: SIGINT, SIGTERM, SIGKILL, SIGHUP, SIGUSR1, SIGUSR2, or integer 1..=64)"
+            )),
+        },
+        Some(_) => Err("signal must be a string name or integer".into()),
+    }
+}
+
+fn session_snapshot_to_json(
+    sess_id: &str,
+    snap: &verso_sys::session::SessionSnapshot,
+    include_output: bool,
+) -> Value {
+    let mut obj = json!({
+        "session_id": sess_id,
+        "pid": snap.pid,
+        "running": snap.running,
+        "pty": snap.pty,
+        "exit_code": snap.exit_code,
+        "timed_out": snap.timed_out,
+        "duration_us": snap.duration_us,
+        "truncated": snap.truncated,
+        "stdout_bytes": snap.stdout.len(),
+        "stderr_bytes": snap.stderr.len(),
+    });
+    if include_output {
+        obj["stdout"] = json!(String::from_utf8_lossy(&snap.stdout));
+        obj["stderr"] = json!(String::from_utf8_lossy(&snap.stderr));
+    }
+    if let Some(ref lim) = snap.limit_exceeded {
+        obj["limit_exceeded"] = json!(lim);
+    }
+    obj
+}
+
+fn lookup_live_session(
+    sandboxes: &Mutex<HashMap<String, Arc<McpSandboxEntry>>>,
+    sid: &str,
+    sess_id: &str,
+) -> Result<Arc<ManagedSession>, String> {
+    let entry = sandboxes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(sid)
+        .cloned()
+        .ok_or_else(|| "sandbox not found".to_string())?;
+    if entry.destroyed.load(Ordering::Acquire) {
+        return Err("sandbox destroyed".into());
+    }
+    entry
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(sess_id)
+        .cloned()
+        .ok_or_else(|| format!("session not found: {sess_id}"))
+}
+
+fn run_bash_tool(entry: &Arc<McpSandboxEntry>, args: SandboxBashArgs) -> Result<Value, String> {
+    let mut opts = ExecOptions::default();
+    if let Some(t) = args.timeout_ms {
+        if t == 0 || t > MAX_MCP_TIMEOUT_MS {
+            return Err(format!(
+                "timeout_ms must be between 1 and {MAX_MCP_TIMEOUT_MS}"
+            ));
+        }
+        opts.timeout_ms = Some(t);
+    }
+    if let Some(cpu) = args.max_cpu_secs {
+        opts.max_cpu_secs = Some(cpu);
+    }
+    if let Some(max_out) = args.max_output_bytes {
+        if max_out == 0 || max_out > MAX_MCP_OUTPUT_BYTES {
+            return Err(format!(
+                "max_output_bytes must be between 1 and {MAX_MCP_OUTPUT_BYTES}"
+            ));
+        }
+        opts.max_output_bytes = Some(max_out);
+    }
+    opts.env = parse_mcp_env(args.env)?;
+
+    if args.stdin.is_some() && args.stdin_base64.is_some() {
+        return Err("stdin and stdin_base64 are mutually exclusive".into());
+    }
+    if let Some(s) = args.stdin {
+        if s.len() > MAX_MCP_STDIN_BYTES {
+            return Err(format!("stdin exceeds {MAX_MCP_STDIN_BYTES} byte limit"));
+        }
+        opts.stdin = Some(s.into_bytes());
+    } else if let Some(b64) = args.stdin_base64 {
+        let decoded = base64::decode(&b64, MAX_MCP_STDIN_BYTES)?;
+        opts.stdin = Some(decoded);
+    }
+
     let mut sb = entry.sb.lock().unwrap_or_else(|e| e.into_inner());
     if entry.destroyed.load(Ordering::Acquire) {
         return Err("sandbox destroyed".into());
     }
-    let out = sb.bash(command).map_err(|e| e.to_string())?;
-    Ok(json!({
+    let out = sb
+        .bash_with_options(&args.command, opts)
+        .map_err(|e| e.to_string())?;
+    let mut res = json!({
         "exit_code": out.exit_code,
         "timed_out": out.timed_out,
         "stdout": out.stdout_str(),
         "stderr": out.stderr_str(),
         "duration_us": out.duration_us,
         "truncated": out.truncated,
-    }))
+    });
+    if let Some(limit) = out.limit_exceeded {
+        res["limit_exceeded"] = json!(limit);
+    }
+    Ok(res)
+}
+
+fn run_wait_tool(
+    entry: &Arc<McpSandboxEntry>,
+    session_id: &str,
+    sess: Arc<ManagedSession>,
+    wait_dur: Option<Duration>,
+) -> Result<Value, String> {
+    let snap = sess.wait(wait_dur);
+    if !entry.destroyed.load(Ordering::Acquire)
+        && let Ok(mut sb) = entry.sb.try_lock()
+    {
+        let _ = sb.sync_eager_workspace();
+    }
+    Ok(session_snapshot_to_json(session_id, &snap, true))
 }
 
 fn with_live_sandbox<T>(
@@ -711,6 +1160,43 @@ fn handle_fast_tool(
                 }
                 pol = pol.with_timeout(Duration::from_millis(t));
             }
+            if let Some(cpu) = args.max_cpu_secs {
+                pol = pol.with_max_cpu_secs(cpu);
+            }
+            if let Some(max_out) = args.max_output_bytes {
+                if max_out == 0 || max_out > MAX_MCP_OUTPUT_BYTES {
+                    return Err(format!(
+                        "max_output_bytes must be between 1 and {MAX_MCP_OUTPUT_BYTES}"
+                    ));
+                }
+                pol = pol.with_max_output_bytes(max_out);
+            }
+            if let Some(mem) = args.max_memory_mib {
+                pol = pol.with_max_memory_mib(mem);
+            }
+            if let Some(pids) = args.max_pids {
+                if pids == 0 || pids > MAX_MCP_PIDS {
+                    return Err(format!("max_pids must be between 1 and {MAX_MCP_PIDS}"));
+                }
+                pol = pol.with_max_pids(pids);
+            }
+            if let Some(allow_def) = args.allow_deferred_exec_paths {
+                pol = pol.allow_deferred_exec_paths(allow_def);
+            }
+            if let Some(allow_pty) = args.allow_pty {
+                pol = pol.allow_pty(allow_pty);
+            }
+            if let Some(allow_bind) = args.allow_loopback_bind {
+                pol = pol.allow_loopback_bind(allow_bind);
+            }
+            if let Some(ports) = args.allowed_bind_ports {
+                for p in ports {
+                    if p == 0 {
+                        return Err("allowed_bind_ports entries must be between 1 and 65535".into());
+                    }
+                    pol = pol.allow_bind_port(p);
+                }
+            }
             if let Some(priv_ips) = args.allow_private_ips {
                 pol = pol.allow_private_ips(priv_ips);
             }
@@ -741,16 +1227,8 @@ fn handle_fast_tool(
                     pol = pol.allow_read_only(ro);
                 }
             }
-            if let Some(env_map) = args.env {
-                for (k, v) in env_map {
-                    if k.is_empty() || k.contains('=') || k.contains('\0') {
-                        return Err(format!("invalid env var name '{k}'"));
-                    }
-                    if v.contains('\0') {
-                        return Err(format!("env var '{k}' value must not contain NUL bytes"));
-                    }
-                    pol = pol.with_env(k, v);
-                }
+            for (k, v) in parse_mcp_env(args.env)? {
+                pol = pol.with_env(k, v);
             }
 
             let sb = if args.empty == Some(true) {
@@ -769,10 +1247,12 @@ fn handle_fast_tool(
 
             let sid = sb.id().to_string();
             let mount = sb.virtual_mount_path().map(|p| p.display().to_string());
+            let sessions = sb.sessions_handle();
             sandboxes.lock().unwrap_or_else(|e| e.into_inner()).insert(
                 sid.clone(),
                 Arc::new(McpSandboxEntry {
                     sb: Mutex::new(sb),
+                    sessions,
                     destroyed: AtomicBool::new(false),
                     inflight_ops: AtomicUsize::new(0),
                 }),
@@ -791,10 +1271,12 @@ fn handle_fast_tool(
                 sb.fork().map_err(|e| e.to_string())
             })?;
             let cid = child.id().to_string();
+            let sessions = child.sessions_handle();
             sandboxes.lock().unwrap_or_else(|e| e.into_inner()).insert(
                 cid.clone(),
                 Arc::new(McpSandboxEntry {
                     sb: Mutex::new(child),
+                    sessions,
                     destroyed: AtomicBool::new(false),
                     inflight_ops: AtomicUsize::new(0),
                 }),
@@ -810,25 +1292,53 @@ fn handle_fast_tool(
                 .remove(&args.sandbox_id);
             if let Some(ref e) = entry {
                 e.destroyed.store(true, Ordering::Release);
+                e.kill_all_sessions();
             }
             Ok(json!({ "destroyed": entry.is_some() }))
         }
         "sandbox_read" => {
-            let args: SandboxPathArgs = serde_json::from_value(arguments)
+            let args: SandboxReadArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid arguments for sandbox_read: {e}"))?;
-            let content = with_live_sandbox(sandboxes, &args.sandbox_id, |sb| {
-                sb.read_file(&args.path).map_err(|e| e.to_string())
-            })?;
-            Ok(json!({ "content": content }))
+            match args.encoding.as_deref() {
+                None | Some("utf8") => {
+                    let content = with_live_sandbox(sandboxes, &args.sandbox_id, |sb| {
+                        let _ = sb.sync_eager_workspace();
+                        sb.read_file(&args.path).map_err(|e| e.to_string())
+                    })?;
+                    Ok(json!({ "content": content, "encoding": "utf8" }))
+                }
+                Some("base64") => {
+                    let bytes = with_live_sandbox(sandboxes, &args.sandbox_id, |sb| {
+                        let _ = sb.sync_eager_workspace();
+                        sb.read_bytes(&args.path).map_err(|e| e.to_string())
+                    })?;
+                    Ok(json!({
+                        "content": base64::encode(&bytes),
+                        "encoding": "base64",
+                        "size": bytes.len(),
+                    }))
+                }
+                Some(other) => Err(format!(
+                    "invalid encoding '{other}' (expected 'utf8' or 'base64')"
+                )),
+            }
         }
         "sandbox_write" => {
             let args: SandboxWriteArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid arguments for sandbox_write: {e}"))?;
+            let bytes = match args.encoding.as_deref() {
+                None | Some("utf8") => args.content.into_bytes(),
+                Some("base64") => base64::decode(&args.content, MAX_VFS_FILE_BYTES as usize)?,
+                Some(other) => {
+                    return Err(format!(
+                        "invalid encoding '{other}' (expected 'utf8' or 'base64')"
+                    ));
+                }
+            };
             with_live_sandbox(sandboxes, &args.sandbox_id, |sb| {
-                sb.write_file(&args.path, args.content.as_bytes())
-                    .map_err(|e| e.to_string())
+                sb.write_file(&args.path, &bytes).map_err(|e| e.to_string())
             })?;
-            Ok(json!({ "written": true }))
+            Ok(json!({ "written": true, "size": bytes.len() }))
         }
         "sandbox_edit" => {
             let args: SandboxEditArgs = serde_json::from_value(arguments)
@@ -852,6 +1362,7 @@ fn handle_fast_tool(
                 .map_err(|e| format!("invalid arguments for sandbox_ls: {e}"))?;
             let path = args.path.unwrap_or_default();
             let entries = with_live_sandbox(sandboxes, &args.sandbox_id, |sb| {
+                let _ = sb.sync_eager_workspace();
                 sb.list_dir(&path).map_err(|e| e.to_string())
             })?;
             serde_json::to_value(entries).map_err(|e| e.to_string())
@@ -860,6 +1371,7 @@ fn handle_fast_tool(
             let args: SandboxGrepArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid arguments for sandbox_grep: {e}"))?;
             let hits = with_live_sandbox(sandboxes, &args.sandbox_id, |sb| {
+                let _ = sb.sync_eager_workspace();
                 sb.grep(&args.pattern, args.path.as_deref(), 200)
                     .map_err(|e| e.to_string())
             })?;
@@ -869,6 +1381,7 @@ fn handle_fast_tool(
             let args: SandboxFindArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid arguments for sandbox_find: {e}"))?;
             let files = with_live_sandbox(sandboxes, &args.sandbox_id, |sb| {
+                let _ = sb.sync_eager_workspace();
                 sb.find_glob(&args.pattern, 500).map_err(|e| e.to_string())
             })?;
             serde_json::to_value(files).map_err(|e| e.to_string())
@@ -876,13 +1389,17 @@ fn handle_fast_tool(
         "sandbox_diff" => {
             let args: SandboxIdArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid arguments for sandbox_diff: {e}"))?;
-            let diff = with_live_sandbox(sandboxes, &args.sandbox_id, |sb| Ok(sb.diff()))?;
+            let diff = with_live_sandbox(sandboxes, &args.sandbox_id, |sb| {
+                let _ = sb.sync_eager_workspace();
+                Ok(sb.diff())
+            })?;
             serde_json::to_value(diff).map_err(|e| e.to_string())
         }
         "sandbox_snapshot" => {
             let args: SandboxSnapshotArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid arguments for sandbox_snapshot: {e}"))?;
             let snap = with_live_sandbox(sandboxes, &args.sandbox_id, |sb| {
+                let _ = sb.sync_eager_workspace();
                 Ok(sb.snapshot(args.snapshot))
             })?;
             Ok(json!({ "snapshot": snap.id, "created_at_secs": snap.created_at_secs }))
@@ -894,6 +1411,224 @@ fn handle_fast_tool(
                 sb.restore(&args.snapshot).map_err(|e| e.to_string())
             })?;
             Ok(json!({ "restored": true }))
+        }
+        "sandbox_checkpoint" => {
+            let args: SandboxCheckpointArgs = serde_json::from_value(arguments)
+                .map_err(|e| format!("invalid arguments for sandbox_checkpoint: {e}"))?;
+            if args.checkpoint_dir.is_empty() || args.checkpoint_dir.contains('\0') {
+                return Err("checkpoint_dir must be non-empty and NUL-free".into());
+            }
+            let meta = with_live_sandbox(sandboxes, &args.sandbox_id, |sb| {
+                sb.save_checkpoint(&args.checkpoint_dir)
+                    .map_err(|e| e.to_string())
+            })?;
+            Ok(json!({
+                "checkpoint_dir": args.checkpoint_dir,
+                "sandbox_id": meta.sandbox_id,
+                "saved_at_secs": meta.saved_at_secs,
+                "schema_version": meta.schema_version,
+            }))
+        }
+        "sandbox_resume" => {
+            let args: SandboxResumeArgs = serde_json::from_value(arguments)
+                .map_err(|e| format!("invalid arguments for sandbox_resume: {e}"))?;
+            if sandboxes.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_MCP_SANDBOXES {
+                return Err(format!(
+                    "maximum live MCP sandboxes ({MAX_MCP_SANDBOXES}) reached"
+                ));
+            }
+            if args.checkpoint_dir.is_empty() || args.checkpoint_dir.contains('\0') {
+                return Err("checkpoint_dir must be non-empty and NUL-free".into());
+            }
+            let override_base = match args.base_dir {
+                Some(dir) => {
+                    if dir.contains('\0') || dir.trim().is_empty() {
+                        return Err("base_dir must be non-empty and NUL-free".into());
+                    }
+                    Some(PathBuf::from(dir))
+                }
+                None => None,
+            };
+            // MCP never injects raw host secrets on resume (same boundary as sandbox_create).
+            let sb = runtime
+                .load_checkpoint(&args.checkpoint_dir, override_base, Vec::new())
+                .map_err(|e| e.to_string())?;
+            let sid = sb.id().to_string();
+            let mount = sb.virtual_mount_path().map(|p| p.display().to_string());
+            let sessions = sb.sessions_handle();
+            sandboxes.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                sid.clone(),
+                Arc::new(McpSandboxEntry {
+                    sb: Mutex::new(sb),
+                    sessions,
+                    destroyed: AtomicBool::new(false),
+                    inflight_ops: AtomicUsize::new(0),
+                }),
+            );
+            Ok(json!({ "sandbox_id": sid, "virtual_mount": mount }))
+        }
+        "sandbox_spawn" => {
+            let args: SandboxSpawnArgs = serde_json::from_value(arguments)
+                .map_err(|e| format!("invalid arguments for sandbox_spawn: {e}"))?;
+            let (program, prog_args) = if let Some(cmd) = args.command {
+                if args.program.is_some() {
+                    return Err("cannot specify both 'command' and 'program'".into());
+                }
+                #[cfg(unix)]
+                {
+                    ("/bin/sh".to_string(), vec!["-c".to_string(), cmd])
+                }
+                #[cfg(windows)]
+                {
+                    ("cmd".to_string(), vec!["/C".to_string(), cmd])
+                }
+            } else {
+                let prog = args
+                    .program
+                    .ok_or_else(|| "missing 'command' or 'program'".to_string())?;
+                (prog, args.args.unwrap_or_default())
+            };
+            let max_dur = match args.max_duration_ms {
+                Some(t) if t == 0 || t > MAX_MCP_TIMEOUT_MS => {
+                    return Err(format!(
+                        "max_duration_ms must be between 1 and {MAX_MCP_TIMEOUT_MS}"
+                    ));
+                }
+                Some(t) => Some(Duration::from_millis(t)),
+                None => None,
+            };
+            let env = parse_mcp_env(args.env)?;
+            let pty = args.pty.unwrap_or(false);
+            let rows = args.rows.unwrap_or(24).clamp(1, 512);
+            let cols = args.cols.unwrap_or(80).clamp(1, 512);
+            let max_cpu_override = args.max_cpu_secs;
+
+            let sess = with_live_sandbox(sandboxes, &args.sandbox_id, |sb| {
+                let sess_id = sb.alloc_session_id();
+                let opts = SessionOptions {
+                    env,
+                    max_duration: max_dur,
+                    max_cpu_secs: max_cpu_override,
+                    pty,
+                    rows,
+                    cols,
+                    session_id: Some(sess_id),
+                    on_output: None,
+                    on_exit: None,
+                };
+                sb.spawn_session(&program, &prog_args, opts)
+                    .map_err(|e| e.to_string())
+            })?;
+            Ok(json!({
+                "session_id": sess.id,
+                "pid": sess.pid(),
+                "pty": sess.is_pty(),
+            }))
+        }
+        "sandbox_stdin" => {
+            let args: SandboxStdinArgs = serde_json::from_value(arguments)
+                .map_err(|e| format!("invalid arguments for sandbox_stdin: {e}"))?;
+            let sess = lookup_live_session(sandboxes, &args.sandbox_id, &args.session_id)?;
+            let mut written = 0usize;
+            if let Some(data) = args.data {
+                let bytes = match args.encoding.as_deref() {
+                    None | Some("utf8") => {
+                        if data.len() > MAX_MCP_STDIN_BYTES {
+                            return Err(format!(
+                                "stdin data exceeds {MAX_MCP_STDIN_BYTES} byte limit"
+                            ));
+                        }
+                        data.into_bytes()
+                    }
+                    Some("base64") => base64::decode(&data, MAX_MCP_STDIN_BYTES)?,
+                    Some(other) => {
+                        return Err(format!(
+                            "invalid encoding '{other}' (expected 'utf8' or 'base64')"
+                        ));
+                    }
+                };
+                written = bytes.len();
+                sess.write_stdin(&bytes).map_err(|e| e.to_string())?;
+            }
+            let eof = args.eof.unwrap_or(false);
+            if eof {
+                sess.close_stdin();
+            }
+            Ok(json!({ "written": written, "eof": eof }))
+        }
+        "sandbox_resize" => {
+            let args: SandboxResizeArgs = serde_json::from_value(arguments)
+                .map_err(|e| format!("invalid arguments for sandbox_resize: {e}"))?;
+            let sess = lookup_live_session(sandboxes, &args.sandbox_id, &args.session_id)?;
+            sess.resize(args.rows, args.cols)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "resized": true,
+                "rows": args.rows.clamp(1, 512),
+                "cols": args.cols.clamp(1, 512),
+            }))
+        }
+        "sandbox_signal" => {
+            let args: SandboxSignalArgs = serde_json::from_value(arguments)
+                .map_err(|e| format!("invalid arguments for sandbox_signal: {e}"))?;
+            let sig = parse_mcp_signal(args.signal)?;
+            let sess = lookup_live_session(sandboxes, &args.sandbox_id, &args.session_id)?;
+            sess.send_signal(sig).map_err(|e| e.to_string())?;
+            Ok(json!({ "signaled": true, "signal": sig }))
+        }
+        "sandbox_kill" => {
+            let args: SandboxSessionIdArgs = serde_json::from_value(arguments)
+                .map_err(|e| format!("invalid arguments for sandbox_kill: {e}"))?;
+            let entry = sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&args.sandbox_id)
+                .cloned()
+                .ok_or_else(|| "sandbox not found".to_string())?;
+            if entry.destroyed.load(Ordering::Acquire) {
+                return Err("sandbox destroyed".into());
+            }
+            let removed = entry
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&args.session_id);
+            let killed = if let Some(sess) = removed {
+                sess.kill();
+                if let Ok(mut sb) = entry.sb.try_lock() {
+                    let _ = sb.sync_eager_workspace();
+                }
+                true
+            } else {
+                false
+            };
+            Ok(json!({ "killed": killed }))
+        }
+        "sandbox_ps" => {
+            let args: SandboxIdArgs = serde_json::from_value(arguments)
+                .map_err(|e| format!("invalid arguments for sandbox_ps: {e}"))?;
+            let entry = sandboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&args.sandbox_id)
+                .cloned()
+                .ok_or_else(|| "sandbox not found".to_string())?;
+            if entry.destroyed.load(Ordering::Acquire) {
+                return Err("sandbox destroyed".into());
+            }
+            let mut list: Vec<(String, verso_sys::session::SessionSnapshot)> = entry
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(id, s)| (id.clone(), s.snapshot()))
+                .collect();
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            let arr: Vec<Value> = list
+                .iter()
+                .map(|(id, snap)| session_snapshot_to_json(id, snap, false))
+                .collect();
+            Ok(Value::Array(arr))
         }
         "sandbox_commit" => {
             if !config.allow_commit {
@@ -917,6 +1652,7 @@ fn handle_fast_tool(
                 },
             };
             let committed = with_live_sandbox(sandboxes, &args.sandbox_id, |sb| {
+                let _ = sb.sync_eager_workspace();
                 commit_sandbox_to_target(sb, &target_dir)
             })?;
             Ok(json!({ "committed": committed }))
@@ -929,7 +1665,7 @@ fn build_tool_list(config: &McpConfig) -> Vec<Value> {
     let mut tools = vec![
         json!({
             "name": "sandbox_create",
-            "description": "Create an isolated Copy-on-Write sandbox (empty or layered over a host directory).",
+            "description": "Create an isolated Copy-on-Write sandbox (empty or layered over a host directory). Defaults to strict offline confinement with 30s wall timeout, 60s CPU limit, 2 MiB output cap, and deferred-exec path guards.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -943,34 +1679,86 @@ fn build_tool_list(config: &McpConfig) -> Vec<Value> {
                     },
                     "tier": {
                         "type": "string",
-                        "enum": ["native_kernel", "micro_vm"]
+                        "enum": ["native_kernel", "micro_vm"],
+                        "description": "Isolation tier: native_kernel (Seatbelt/Linux, default) or micro_vm (requires microvm feature)."
                     },
                     "fs_mode": {
                         "type": "string",
-                        "enum": ["hybrid_cow", "virtual_mount", "virtual_only", "eager_cow"]
+                        "enum": ["hybrid_cow", "virtual_mount", "virtual_only", "eager_cow"],
+                        "description": "Filesystem bridge mode (default: hybrid_cow)."
                     },
                     "timeout_ms": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 3600000
+                        "maximum": 86400000,
+                        "description": "Per-command wall-clock timeout in milliseconds (default: 30000, max: 86400000 = 24h)."
+                    },
+                    "max_cpu_secs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Per-process CPU time limit in seconds (default: 60; 0 = unlimited)."
+                    },
+                    "max_output_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 67108864,
+                        "description": "Maximum captured stdout/stderr bytes per stream (default: 2097152 = 2 MiB, max: 67108864 = 64 MiB)."
+                    },
+                    "max_memory_mib": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Opt-in RSS memory cap in MiB enforced by watchdog on macOS / cgroups on Linux (0 = disabled; killed processes exit 137 with limit_exceeded)."
+                    },
+                    "max_pids": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 4096,
+                        "description": "Opt-in live process tree cap enforced by watchdog on macOS / cgroups on Linux (1..=4096; killed processes exit 137 with limit_exceeded)."
+                    },
+                    "allow_deferred_exec_paths": {
+                        "type": "boolean",
+                        "description": "Allow writing .git/config, .git/hooks/*, .envrc, .vscode/*, etc. inside the sandbox (default: false; host commit remains safe unless explicitly committed)."
+                    },
+                    "allow_pty": {
+                        "type": "boolean",
+                        "description": "Opt in to allocating a private PTY for interactive sandbox_spawn sessions (native_kernel Unix only; default: false)."
+                    },
+                    "allow_loopback_bind": {
+                        "type": "boolean",
+                        "description": "Opt in to binding local TCP preview servers on 127.0.0.1/::1 (macOS Seatbelt only; default: false)."
+                    },
+                    "allowed_bind_ports": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                        "description": "Opt-in allowlist of specific loopback ports (1..=65535) for preview servers (macOS Seatbelt only; implies loopback bind)."
                     },
                     "allowed_domains": {
                         "type": "array",
-                        "items": { "type": "string" }
+                        "items": { "type": "string" },
+                        "description": "Outbound HTTP/HTTPS domain allowlist routed through the host egress proxy."
                     },
-                    "allow_private_ips": { "type": "boolean" },
+                    "allow_private_ips": {
+                        "type": "boolean",
+                        "description": "Allow proxy egress to private/loopback IP ranges (default: false, SSRF-blocked)."
+                    },
                     "bus_channels": {
                         "type": "array",
-                        "items": { "type": "string" }
+                        "items": { "type": "string" },
+                        "description": "Swarm coordination bus channels this sandbox may publish/subscribe to via $VERSO_BUS_URL."
                     },
-                    "sender_id": { "type": "string" },
+                    "sender_id": {
+                        "type": "string",
+                        "description": "Sender identity tag on swarm bus messages (1..=128 printable chars)."
+                    },
                     "read_only_paths": {
                         "type": "array",
-                        "items": { "type": "string" }
+                        "items": { "type": "string" },
+                        "description": "Additional host paths readable inside the sandbox."
                     },
                     "env": {
                         "type": "object",
-                        "additionalProperties": { "type": "string" }
+                        "additionalProperties": { "type": "string" },
+                        "description": "Baseline environment variables injected into every command in this sandbox."
                     }
                 },
                 "additionalProperties": false
@@ -990,7 +1778,7 @@ fn build_tool_list(config: &McpConfig) -> Vec<Value> {
         }),
         json!({
             "name": "sandbox_destroy",
-            "description": "Destroy a sandbox and revoke its egress lease (idempotent).",
+            "description": "Destroy a sandbox, immediately kill all its background sessions, and revoke its egress lease (idempotent, never blocks on concurrent bash).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1002,12 +1790,17 @@ fn build_tool_list(config: &McpConfig) -> Vec<Value> {
         }),
         json!({
             "name": "sandbox_read",
-            "description": "Read a file from the sandbox virtual filesystem.",
+            "description": "Read a file from the sandbox virtual filesystem (UTF-8 text by default, or raw binary via encoding='base64').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "sandbox_id": { "type": "string" },
-                    "path": { "type": "string" }
+                    "path": { "type": "string" },
+                    "encoding": {
+                        "type": "string",
+                        "enum": ["utf8", "base64"],
+                        "description": "Output encoding: 'utf8' (default) or 'base64' (returns raw bytes base64-encoded plus byte 'size')."
+                    }
                 },
                 "required": ["sandbox_id", "path"],
                 "additionalProperties": false
@@ -1015,13 +1808,18 @@ fn build_tool_list(config: &McpConfig) -> Vec<Value> {
         }),
         json!({
             "name": "sandbox_write",
-            "description": "Write UTF-8 content to a file in the sandbox virtual filesystem.",
+            "description": "Write UTF-8 text or base64-encoded binary bytes to a file in the sandbox virtual filesystem.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "sandbox_id": { "type": "string" },
                     "path": { "type": "string" },
-                    "content": { "type": "string" }
+                    "content": { "type": "string" },
+                    "encoding": {
+                        "type": "string",
+                        "enum": ["utf8", "base64"],
+                        "description": "Input encoding: 'utf8' (default) or 'base64' for arbitrary binary bytes (up to 64 MiB decoded)."
+                    }
                 },
                 "required": ["sandbox_id", "path", "content"],
                 "additionalProperties": false
@@ -1109,7 +1907,7 @@ fn build_tool_list(config: &McpConfig) -> Vec<Value> {
         }),
         json!({
             "name": "sandbox_snapshot",
-            "description": "Capture an O(1) immutable named snapshot of the sandbox VFS.",
+            "description": "Capture an O(1) immutable named in-memory snapshot of the sandbox VFS.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1122,7 +1920,7 @@ fn build_tool_list(config: &McpConfig) -> Vec<Value> {
         }),
         json!({
             "name": "sandbox_restore",
-            "description": "Restore the sandbox VFS to a previously captured named snapshot.",
+            "description": "Restore the sandbox VFS to a previously captured in-memory snapshot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1134,15 +1932,235 @@ fn build_tool_list(config: &McpConfig) -> Vec<Value> {
             }
         }),
         json!({
-            "name": "sandbox_bash",
-            "description": "Execute a shell command inside the kernel-confined sandbox (runs concurrently).",
+            "name": "sandbox_checkpoint",
+            "description": "Persist a sandbox's VFS overlay, snapshots, and non-secret policy to a host directory so it survives restarts. Sensitive env vars and secrets are intentionally stripped.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "sandbox_id": { "type": "string" },
-                    "command": { "type": "string" }
+                    "checkpoint_dir": {
+                        "type": "string",
+                        "description": "Destination directory on host where checkpoint files will be atomically written."
+                    }
+                },
+                "required": ["sandbox_id", "checkpoint_dir"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "sandbox_resume",
+            "description": "Restore a live sandbox from a previously saved checkpoint directory. Resumed sandboxes strip saved env and privileged grants (allow_pty, allow_loopback_bind, allowed_bind_ports, allow_deferred_exec_paths, read_only_paths, allow_private_ips) to fail closed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "checkpoint_dir": {
+                        "type": "string",
+                        "description": "Directory previously written by sandbox_checkpoint."
+                    },
+                    "base_dir": {
+                        "type": "string",
+                        "description": "Optional override host base directory if the underlying repo moved."
+                    }
+                },
+                "required": ["checkpoint_dir"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "sandbox_bash",
+            "description": "Execute a shell command inside the kernel-confined sandbox (runs concurrently). Supports per-command env, stdin/stdin_base64, and timeout/CPU/output overrides. Returns exit_code, stdout, stderr, timed_out, truncated, duration_us, and optional limit_exceeded.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "command": { "type": "string" },
+                    "env": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Per-command environment overrides (merged over sandbox env)."
+                    },
+                    "stdin": {
+                        "type": "string",
+                        "description": "One-shot UTF-8 stdin payload (up to 16 MiB; mutually exclusive with stdin_base64)."
+                    },
+                    "stdin_base64": {
+                        "type": "string",
+                        "description": "One-shot base64-encoded binary stdin payload (up to 16 MiB decoded; mutually exclusive with stdin)."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 86400000,
+                        "description": "Per-command wall-clock timeout override in milliseconds."
+                    },
+                    "max_cpu_secs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Per-command CPU limit override in seconds (0 = unlimited)."
+                    },
+                    "max_output_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 67108864,
+                        "description": "Per-command stdout/stderr capture limit override in bytes."
+                    }
                 },
                 "required": ["sandbox_id", "command"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "sandbox_spawn",
+            "description": "Spawn a long-lived background or interactive process session inside a sandbox (Unix native_kernel). Persists across tool calls until it exits or is killed; interact via sandbox_stdin/resize/signal/kill/wait/ps.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command executed via /bin/sh -c (mutually exclusive with program)."
+                    },
+                    "program": {
+                        "type": "string",
+                        "description": "Direct executable path/name (mutually exclusive with command)."
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Arguments passed to program."
+                    },
+                    "env": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Per-session environment overrides."
+                    },
+                    "max_duration_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 86400000,
+                        "description": "Optional wall-clock lifetime cap in milliseconds (default: unlimited until killed or sandbox destroyed)."
+                    },
+                    "max_cpu_secs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional per-session CPU limit in seconds (0 = unlimited)."
+                    },
+                    "pty": {
+                        "type": "boolean",
+                        "description": "Allocate a private PTY for terminal programs (requires allow_pty: true on sandbox_create)."
+                    },
+                    "rows": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 512,
+                        "description": "Initial PTY height in rows (default: 24)."
+                    },
+                    "cols": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 512,
+                        "description": "Initial PTY width in columns (default: 80)."
+                    }
+                },
+                "required": ["sandbox_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "sandbox_stdin",
+            "description": "Write UTF-8 or base64 bytes to a running session's stdin and/or send EOF (lock-free, never blocks on concurrent bash).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "data": { "type": "string" },
+                    "encoding": {
+                        "type": "string",
+                        "enum": ["utf8", "base64"],
+                        "description": "Encoding of data: 'utf8' (default) or 'base64'."
+                    },
+                    "eof": {
+                        "type": "boolean",
+                        "description": "Close the session's stdin pipe after writing data (default: false)."
+                    }
+                },
+                "required": ["sandbox_id", "session_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "sandbox_resize",
+            "description": "Resize a PTY session's terminal window (rows/cols clamped to 1..=512; lock-free).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "rows": { "type": "integer", "minimum": 1, "maximum": 512 },
+                    "cols": { "type": "integer", "minimum": 1, "maximum": 512 }
+                },
+                "required": ["sandbox_id", "session_id", "rows", "cols"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "sandbox_signal",
+            "description": "Send a POSIX signal to a running session's process group (default: SIGTERM; lock-free).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "signal": {
+                        "description": "Signal name (SIGINT, SIGTERM, SIGKILL, SIGHUP, SIGUSR1, SIGUSR2) or integer 1..=64 (default: SIGTERM)."
+                    }
+                },
+                "required": ["sandbox_id", "session_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "sandbox_kill",
+            "description": "Forcefully terminate and remove a session and its entire process group (idempotent, lock-free).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "session_id": { "type": "string" }
+                },
+                "required": ["sandbox_id", "session_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "sandbox_wait",
+            "description": "Wait concurrently for a session to exit (or up to timeout_ms) and return its full snapshot including stdout, stderr, exit_code, timed_out, truncated, and optional limit_exceeded.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 86400000,
+                        "description": "Optional wait timeout in milliseconds (returns running=true snapshot if still alive)."
+                    }
+                },
+                "required": ["sandbox_id", "session_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "sandbox_ps",
+            "description": "List all sessions in a sandbox with compact metadata (session_id, pid, running, pty, exit_code, stdout_bytes, stderr_bytes). Omits raw stdout/stderr buffers—use sandbox_wait to read output (lock-free).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" }
+                },
+                "required": ["sandbox_id"],
                 "additionalProperties": false
             }
         }),
@@ -1275,7 +2293,7 @@ mod tests {
         let tools = replies[4]["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 23);
         for t in tools {
             assert_ne!(t["name"], "sandbox_commit");
             assert!(t["description"].as_str().is_some_and(|s| !s.is_empty()));
@@ -1283,7 +2301,7 @@ mod tests {
             assert_eq!(t["inputSchema"]["additionalProperties"], false);
         }
 
-        // With allow_commit == true, 15 tools including sandbox_commit
+        // With allow_commit == true, 24 tools including sandbox_commit
         let list_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
         let replies_commit = run_mcp_bytes(
             format!("{list_req}\n").as_bytes(),
@@ -1293,7 +2311,7 @@ mod tests {
             },
         );
         let tools_commit = replies_commit[0]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools_commit.len(), 15);
+        assert_eq!(tools_commit.len(), 24);
         let commit_tool = tools_commit
             .iter()
             .find(|t| t["name"] == "sandbox_commit")
@@ -1632,6 +2650,181 @@ mod tests {
     }
 
     #[test]
+    fn mcp_task_container_binary_io_checkpoint_and_adversarial_guards() {
+        let ckpt_root = make_temp_dir("ckpt");
+        let ckpt_dir = ckpt_root.join("saved");
+        let raw_bin: Vec<u8> = vec![0x00, 0x89, b'P', b'N', b'G', 0xff, 0xfe, 0x0a];
+        let raw_b64 = base64::encode(&raw_bin);
+
+        // 1. Create sandbox with new knobs, verify adversarial rejections, binary I/O, per-cmd env/stdin, checkpoint.
+        #[cfg(unix)]
+        let bash_env_stdin_cmd = "printf '%s|%s' \"$TURN_TAG\" \"$(cat)\"";
+        #[cfg(not(unix))]
+        let bash_env_stdin_cmd = "echo %TURN_TAG%";
+
+        let script1 = [
+            // Adversarial rejections
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sandbox_create","arguments":{"timeout_ms":0}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sandbox_create","arguments":{"max_pids":0}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sandbox_create","arguments":{"max_pids":4097}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sandbox_create","arguments":{"allowed_bind_ports":[0]}}}),
+            // Valid create with task-container knobs
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sandbox_create","arguments":{"max_cpu_secs":120,"max_output_bytes":4194304,"max_pids":64,"allow_deferred_exec_paths":true,"env":{"SECRET_LIKE":"must-strip"}}}}),
+            // Binary write + read round-trip
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sandbox_write","arguments":{"sandbox_id":"sb-1","path":"blob.bin","content":raw_b64,"encoding":"base64"}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sandbox_read","arguments":{"sandbox_id":"sb-1","path":"blob.bin","encoding":"base64"}}}),
+            // Malformed base64 rejected
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"sandbox_write","arguments":{"sandbox_id":"sb-1","path":"bad.bin","content":"!!!not-b64!!!","encoding":"base64"}}}),
+            // Per-command env + stdin
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"sandbox_bash","arguments":{"sandbox_id":"sb-1","command":bash_env_stdin_cmd,"env":{"TURN_TAG":"turn-42"},"stdin":"from-stdin","timeout_ms":15000,"max_cpu_secs":30,"max_output_bytes":1048576}}}),
+            // Mutually exclusive stdin + stdin_base64 rejected
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"sandbox_bash","arguments":{"sandbox_id":"sb-1","command":"echo hi","stdin":"a","stdin_base64":"YQ=="}}}),
+            // Save checkpoint
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"sandbox_checkpoint","arguments":{"sandbox_id":"sb-1","checkpoint_dir":ckpt_dir.display().to_string()}}}),
+        ]
+        .iter()
+        .map(|v| format!("{v}\n"))
+        .collect::<String>();
+
+        let replies1 = run_mcp_bytes(script1.as_bytes(), McpConfig::default());
+        let by_id1: HashMap<i64, Value> = replies1
+            .into_iter()
+            .map(|r| (r["id"].as_i64().unwrap(), r))
+            .collect();
+
+        for bad_id in [1, 2, 3, 4, 8, 10] {
+            assert_eq!(
+                by_id1[&bad_id]["result"]["isError"], true,
+                "request {bad_id} must fail: {}",
+                by_id1[&bad_id]
+            );
+        }
+        assert_eq!(parse_tool_payload(&by_id1[&5])["sandbox_id"], "sb-1");
+        let w = parse_tool_payload(&by_id1[&6]);
+        assert_eq!(w["written"], true);
+        assert_eq!(w["size"], raw_bin.len());
+        let r = parse_tool_payload(&by_id1[&7]);
+        assert_eq!(r["encoding"], "base64");
+        assert_eq!(r["size"], raw_bin.len());
+        assert_eq!(
+            base64::decode(r["content"].as_str().unwrap(), 1024).unwrap(),
+            raw_bin
+        );
+        let bash_res = parse_tool_payload(&by_id1[&9]);
+        assert_eq!(bash_res["exit_code"], 0, "bash_res: {bash_res}");
+        #[cfg(unix)]
+        assert_eq!(bash_res["stdout"], "turn-42|from-stdin");
+        let ckpt_res = parse_tool_payload(&by_id1[&11]);
+        assert_eq!(ckpt_res["sandbox_id"], "sb-1");
+
+        // 2. Resume in a brand-new VersoRuntime (simulating full daemon restart).
+        // Verify secrets rejected on resume, binary bytes preserved, and saved env stripped.
+        #[cfg(unix)]
+        let check_env_cmd = "printf '%s' \"${SECRET_LIKE:-stripped}\"";
+        #[cfg(not(unix))]
+        let check_env_cmd = "echo ok";
+
+        let script2 = [
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sandbox_resume","arguments":{"checkpoint_dir":ckpt_dir.display().to_string(),"secrets":[]}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sandbox_resume","arguments":{"checkpoint_dir":ckpt_dir.display().to_string()}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sandbox_read","arguments":{"sandbox_id":"sb-1","path":"blob.bin","encoding":"base64"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sandbox_bash","arguments":{"sandbox_id":"sb-1","command":check_env_cmd}}}),
+        ]
+        .iter()
+        .map(|v| format!("{v}\n"))
+        .collect::<String>();
+
+        let replies2 = run_mcp_bytes(script2.as_bytes(), McpConfig::default());
+        let by_id2: HashMap<i64, Value> = replies2
+            .into_iter()
+            .map(|r| (r["id"].as_i64().unwrap(), r))
+            .collect();
+
+        assert_eq!(
+            by_id2[&1]["result"]["isError"], true,
+            "sandbox_resume must reject secrets field"
+        );
+        assert_eq!(parse_tool_payload(&by_id2[&2])["sandbox_id"], "sb-1");
+        let r2 = parse_tool_payload(&by_id2[&3]);
+        assert_eq!(
+            base64::decode(r2["content"].as_str().unwrap(), 1024).unwrap(),
+            raw_bin
+        );
+        #[cfg(unix)]
+        assert_eq!(parse_tool_payload(&by_id2[&4])["stdout"], "stripped");
+
+        let _ = std::fs::remove_dir_all(&ckpt_root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mcp_sessions_spawn_stdin_ps_wait_kill_and_lock_free_control() {
+        let script = [
+            // Create both sandboxes up front so IDs are sb-1 and sb-2
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sandbox_create","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sandbox_create","arguments":{}}}),
+            // sb-1: interactive pipe session (cat + stdin + EOF + wait -> exit_code 0)
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sandbox_spawn","arguments":{"sandbox_id":"sb-1","command":"cat && echo DONE"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sandbox_ps","arguments":{"sandbox_id":"sb-1"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sandbox_stdin","arguments":{"sandbox_id":"sb-1","session_id":"sess-1","data":"hello-mcp\n","eof":true}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sandbox_wait","arguments":{"sandbox_id":"sb-1","session_id":"sess-1","timeout_ms":5000}}}),
+            // sb-2: long-lived sleeper + concurrent sandbox_bash holding entry.sb:
+            // sandbox_ps, sandbox_signal, sandbox_kill & sandbox_destroy must run lock-free
+            // and wake up an unbounded sandbox_wait immediately!
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sandbox_spawn","arguments":{"sandbox_id":"sb-2","command":"sleep 30"}}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"sandbox_wait","arguments":{"sandbox_id":"sb-2","session_id":"sess-1"}}}),
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"sandbox_bash","arguments":{"sandbox_id":"sb-2","command":"sleep 0.25 && echo bash-ok"}}}),
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"sandbox_ps","arguments":{"sandbox_id":"sb-2"}}}),
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"sandbox_signal","arguments":{"sandbox_id":"sb-2","session_id":"sess-1","signal":"SIGTERM"}}}),
+            json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"sandbox_kill","arguments":{"sandbox_id":"sb-2","session_id":"sess-1"}}}),
+            json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"sandbox_destroy","arguments":{"sandbox_id":"sb-2"}}}),
+        ]
+        .iter()
+        .map(|v| format!("{v}\n"))
+        .collect::<String>();
+
+        let started = Instant::now();
+        let replies = run_mcp_bytes(script.as_bytes(), McpConfig::default());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "lock-free kill/destroy must wake unbounded wait promptly, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(replies.len(), 13);
+        let by_id: HashMap<i64, Value> = replies
+            .into_iter()
+            .map(|r| (r["id"].as_i64().unwrap(), r))
+            .collect();
+
+        assert_eq!(parse_tool_payload(&by_id[&1])["sandbox_id"], "sb-1");
+        assert_eq!(parse_tool_payload(&by_id[&2])["sandbox_id"], "sb-2");
+        assert_eq!(parse_tool_payload(&by_id[&3])["session_id"], "sess-1");
+        let ps1 = parse_tool_payload(&by_id[&4]);
+        let ps_arr = ps1.as_array().expect("ps array");
+        assert_eq!(ps_arr.len(), 1);
+        assert_eq!(ps_arr[0]["session_id"], "sess-1");
+        // Compact metadata: omits raw stdout/stderr
+        assert!(ps_arr[0].get("stdout").is_none());
+        assert!(ps_arr[0].get("stderr").is_none());
+        assert!(ps_arr[0].get("stdout_bytes").is_some());
+
+        let stdin_res = parse_tool_payload(&by_id[&5]);
+        assert_eq!(stdin_res["written"], 10);
+        assert_eq!(stdin_res["eof"], true);
+
+        let wait1 = parse_tool_payload(&by_id[&6]);
+        assert_eq!(wait1["running"], false);
+        assert_eq!(wait1["exit_code"], 0);
+        assert_eq!(wait1["stdout"], "hello-mcp\nDONE\n");
+
+        assert_eq!(parse_tool_payload(&by_id[&7])["session_id"], "sess-1");
+        let wait2 = parse_tool_payload(&by_id[&8]);
+        assert_eq!(wait2["running"], false);
+        assert_eq!(parse_tool_payload(&by_id[&12])["killed"], true);
+        assert_eq!(parse_tool_payload(&by_id[&13])["destroyed"], true);
+    }
+
+    #[test]
     fn mcp_write_help_contains_flags_and_tools() {
         let mut buf = Vec::new();
         write_mcp_help(&mut buf).unwrap();
@@ -1643,6 +2836,15 @@ mod tests {
             "--max-concurrent",
             "sandbox_create",
             "sandbox_bash",
+            "sandbox_checkpoint",
+            "sandbox_resume",
+            "sandbox_spawn",
+            "sandbox_stdin",
+            "sandbox_resize",
+            "sandbox_signal",
+            "sandbox_kill",
+            "sandbox_wait",
+            "sandbox_ps",
             "sandbox_commit",
         ] {
             assert!(text.contains(needle), "help missing '{needle}'");
