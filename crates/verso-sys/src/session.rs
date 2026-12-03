@@ -7,8 +7,10 @@
 //! ring-buffer output capture, and clean teardown on `Drop`.
 
 #[cfg(unix)]
+use crate::StreamKind;
+#[cfg(unix)]
 use crate::process::{ProcessWatchdogLimits, kill_process_tree};
-use crate::{StreamKind, StreamSink, SysError, SysResult};
+use crate::{StreamSink, SysError, SysResult};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::collections::VecDeque;
@@ -17,14 +19,18 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::Child;
+use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, Mutex};
+#[cfg(unix)]
+use std::sync::{Condvar, Mutex};
 #[cfg(unix)]
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 use verso_policy::SandboxPolicy;
 #[cfg(unix)]
 use verso_policy::strip_ansi_escapes;
