@@ -78,7 +78,7 @@ pub fn decode(input: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, String> 
 
     let mut out = Vec::with_capacity(decoded_len);
     let num_chunks = bytes.len() / 4;
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let is_last = idx + 1 == num_chunks;
         let v0 = decode_val(chunk[0])
             .ok_or_else(|| format!("invalid base64 byte 0x{:02x}", chunk[0]))?;
