@@ -675,7 +675,6 @@ pub fn serve_jsonl_rpc_with_options<R: BufRead, W: Write + Send>(
                 .cloned()
                 .collect();
             for entry in entries {
-                entry.destroyed.store(true, Ordering::Release);
                 entry.kill_all_sessions();
             }
         }

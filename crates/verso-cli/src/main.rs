@@ -35,9 +35,12 @@ USAGE:
   verso <COMMAND> [OPTIONS]
 
 COMMANDS:
-  run [OPTIONS] -- <CMD>    Execute a command inside a kernel-confined CoW sandbox
-  rpc [OPTIONS]             Start the concurrent duplex JSONL RPC server on stdin/stdout
+  run [OPTIONS] -- <CMD>    Execute a command inside a kernel-confined CoW sandbox (supports --stream,
+                            watchdogs, CPU/memory/PID caps, and opt-in loopback preview ports)
+  rpc [OPTIONS]             Start the concurrent duplex JSONL RPC server on stdin/stdout (26 ops:
+                            CoW VFS, binary I/O, streaming exec, persistent sessions/PTY, checkpoints)
   mcp [OPTIONS]             Start the zero-dependency MCP JSON-RPC 2.0 server on stdin/stdout
+                            (23 default tools, 24 with --allow-commit; full sessions & checkpoints)
   info [-j|--json]          Inspect host OS backend, governor cap, NFSv3/OverlayFS, and warm pool
   profiles [NAME] [-j]      List built-in toolchain/egress profiles resolved for this machine
   vm [status|init]          Inspect (default) or initialize optional Tier-2 MicroVM assets
@@ -131,13 +134,14 @@ OUTPUT & COMMIT:
                             exit code 0 (requires --dir; rejects symlinks & deferred-exec paths)
   --strip-ansi              Strip ANSI/CSI/OSC (incl. OSC 52) and C0 control bytes (incl. NUL)
                             from stdout/stderr before printing
-  -j, --json                Emit structured JSON result (exit_code, stdout, stderr, diff, committed)
-                            to stdout instead of raw child output
+  -j, --json                Emit structured JSON result (exit_code, stdout, stderr, diff,
+                            committed, optional limit_exceeded) to stdout instead of raw output
   -v, --verbose             Print sandbox tier, mode, duration, and exit status summary to stderr
   -h, --help                Print this help message
 
 OUTPUT LIMITS:
-  Captured stdout and stderr are bounded by default (1 MiB stdout + 1 MiB stderr = 2 MiB total).
+  Captured stdout and stderr are bounded by default (1 MiB stdout + 1 MiB stderr = 2 MiB total;
+  raise up to 64 MiB with --max-output, or stream unbounded live chunks with --stream).
 
 SANDBOX ENVIRONMENT VARIABLES:
   VERSO_SANDBOX=1          Always set inside confined processes
@@ -149,13 +153,14 @@ SANDBOX ENVIRONMENT VARIABLES:
 EXIT CODES:
   0..255                    Child process exit code
   124                       Command timed out or host watchdog reaped a stalled worker
+  137                       Process tree killed by memory/PID watchdog (sets limit_exceeded in -j)
   128 + signal              Child terminated by Unix signal
   1                         CLI argument or runtime initialization error
 
 EXAMPLES:
   verso run -d . -D -- /bin/sh -c 'git status --short && echo ok > note.txt'
-  verso run -d . -p rust -- cargo test --offline
-  verso run -d . -p node -m 1024 -t 60s -- node --test
+  verso run -d . -p rust --stream --cpu-secs 0 -t 10m -- cargo test --offline
+  verso run -d . -p node -m 1024 --max-pids 128 --allow-port 3000 -- node server.js
   verso run --allow-domain api.github.com -- curl -sS https://api.github.com/zen
   verso run -d . -p rust,typo -s MORPH_API_KEY@api.morphllm.com/v1/ -D -- typo -p "fix tests""#
     )
@@ -189,8 +194,13 @@ PROTOCOL OVERVIEW:
   `destroy` can otherwise cancel a queued exec with `"sandbox destroyed"`). Closing stdin
   drains all in-flight execs and cleans up remaining sandboxes before exiting 0.
 
-  Request:  {{"id": 1, "op": "<op>", ...}}
-  Response: {{"id": 1, "ok": true, "result": ...}}  |  {{"id": 1, "ok": false, "error": "..."}}
+  Request:      {{"id": 1, "op": "<op>", ...}}
+  Response:     {{"id": 1, "ok": true, "result": ...}}  |  {{"id": 1, "ok": false, "error": "..."}}
+  Stream Event: {{"id": 1, "event": "stdout"|"stderr", "sandbox_id": "sb-1", "session_id"?: "sess-1", "data": "...", "encoding": "utf8"|"base64"}}
+                {{"id": 1, "event": "exit", "sandbox_id": "sb-1", "session_id": "sess-1", "exit_code": 0, "timed_out": false, "duration_us": ..., "limit_exceeded"?: "..."}}
+  (Stream events are emitted ONLY when `"stream": true` is passed to `bash`, `exec`, or `spawn`;
+   session control ops `stdin`/`resize`/`signal`/`kill`/`ps` and `destroy` run lock-free without
+   blocking on concurrent `bash`/`exec` calls.)
 
 OPERATIONS (26) & RESULT SHAPES:
   stats      -> RuntimeStats object (active_sandboxes, total_execs, unique_blobs, ...)
@@ -200,17 +210,19 @@ OPERATIONS (26) & RESULT SHAPES:
                   base_dir (string), tier ("native_kernel"|"micro_vm"),
                   fs_mode ("hybrid_cow"|"virtual_mount"|"virtual_only"|"eager_cow"),
                   timeout_ms (u64, 1..=86400000), max_cpu_secs (u64, 0=unlimited),
-                  max_output_bytes (usize, 1..=67108864), max_memory_mib (u64), max_pids (u64),
-                  allow_deferred_exec_paths (bool), allow_pty (bool),
-                  allow_loopback_bind (bool), allowed_bind_ports ([u16]),
+                  max_output_bytes (usize, 1..=67108864), max_memory_mib (u64),
+                  max_pids (u64, 1..=4096), allow_deferred_exec_paths (bool),
+                  allow_pty (bool, Unix native_kernel only),
+                  allow_loopback_bind (bool, macOS Seatbelt only),
+                  allowed_bind_ports ([u16], 1..=65535, macOS Seatbelt only),
                   allowed_domains ([string]), allow_private_ips (bool),
                   bus_channels ([string]), sender_id (string),
                   read_only_paths ([string], host paths exposed read-only inside sandbox),
                   env ({{"K": "V"}}), secrets ([{{"env_var","host","path_prefix"?,"value"?}}])
   fork       -> {{"sandbox_id": "sb-2"}}  (req: `sandbox_id`; O(1) CoW fork; child inherits
                 `bus_channels` and receives a fresh internal egress token & default sender_id)
-  destroy    -> {{"destroyed": bool}}     (req: `sandbox_id`; idempotent — kills sessions & revokes lease)
-  read       -> {{"content": "<utf8|base64>", "encoding": "utf8"|"base64", ...}}
+  destroy    -> {{"destroyed": bool}}     (req: `sandbox_id`; idempotent, lock-free — kills sessions & revokes lease)
+  read       -> {{"content": "<utf8|base64>", "encoding": "utf8"|"base64", "size"?: <usize>}}
                 (req: `sandbox_id`, `path`, opt `encoding`: `"utf8"` | `"base64"`)
   write      -> {{"written": true, "size": <usize>}}
                 (req: `sandbox_id`, `path`, `content`, opt `encoding`: `"utf8"` | `"base64"`)
@@ -228,20 +240,22 @@ OPERATIONS (26) & RESULT SHAPES:
   checkpoint -> {{"checkpoint_dir","sandbox_id","saved_at_secs","schema_version"}}
                 (req: `sandbox_id`, `checkpoint_dir`; atomic SHA-256 disk checkpoint, never saves secrets)
   resume     -> {{"sandbox_id": "sb-...", "virtual_mount": null|"<path>"}}
-                (req: `checkpoint_dir`, opt `base_dir`, opt `secrets`; verified restore across restarts)
-  bash       -> [Concurrent] {{"exit_code","timed_out","stdout","stderr","duration_us","truncated",...}}
+                (req: `checkpoint_dir`, opt `base_dir`, opt `secrets`; verified restore across restarts;
+                 strips saved `env` and privileged grants like `allow_pty`/`allow_loopback_bind`/
+                 `allowed_bind_ports`/`allow_deferred_exec_paths`/`read_only_paths`/`allow_private_ips`)
+  bash       -> [Concurrent] {{"exit_code","timed_out","stdout","stderr","duration_us","truncated","limit_exceeded"?}}
                 (req: `sandbox_id`, `command`, opt `env`, `timeout_ms`, `max_cpu_secs`,
                  `max_output_bytes`, `stdin`|`stdin_base64`, `stream`, `stream_encoding`)
   exec       -> [Concurrent] same result/options as `bash` (req: `sandbox_id`, `program`, opt `args`)
-  spawn      -> {{"session_id": "sess-1", "pid": u32, "pty": bool}}
+  spawn      -> {{"session_id": "sess-1", "pid": u32, "pty": bool}}  (Unix `native_kernel` only)
                 (req: `sandbox_id`, `command` | `program`+`args`, opt `env`, `max_duration_ms`,
                  `max_cpu_secs`, `pty`, `rows`, `cols`, `stream`, `stream_encoding`)
-  stdin      -> {{"written": usize, "eof": bool}} (req: `sandbox_id`, `session_id`, opt `data`, `encoding`, `eof`)
-  resize     -> {{"resized": true, "rows": u16, "cols": u16}} (req: `sandbox_id`, `session_id`, `rows`, `cols`)
-  signal     -> {{"signaled": true, "signal": i32}} (req: `sandbox_id`, `session_id`, opt `signal`)
-  kill       -> {{"killed": bool}} (req: `sandbox_id`, `session_id`)
-  wait       -> [Concurrent] session snapshot (req: `sandbox_id`, `session_id`, opt `timeout_ms`)
-  ps         -> [session snapshot, ...] (req: `sandbox_id`)
+  stdin      -> [Lock-free] {{"written": usize, "eof": bool}} (req: `sandbox_id`, `session_id`, opt `data`, `encoding`, `eof`)
+  resize     -> [Lock-free] {{"resized": true, "rows": u16, "cols": u16}} (req: `sandbox_id`, `session_id`, `rows`, `cols`)
+  signal     -> [Lock-free] {{"signaled": true, "signal": i32}} (req: `sandbox_id`, `session_id`, opt `signal`)
+  kill       -> [Lock-free] {{"killed": bool}} (req: `sandbox_id`, `session_id`)
+  wait       -> [Concurrent] full session snapshot with `stdout`/`stderr` (req: `sandbox_id`, `session_id`, opt `timeout_ms`)
+  ps         -> [Lock-free] compact session list (`stdout_bytes`/`stderr_bytes`; omits raw `stdout`/`stderr` — use `wait`)
 
 INTER-SANDBOX MESSAGE BUS:
   Pass `"bus_channels": ["swarm"]` (and optional `"sender_id": "coder"`) to `create`
@@ -256,8 +270,15 @@ INTER-SANDBOX MESSAGE BUS:
       200 JSON: array of message objects `[...]` (returns `[]` on timeout).
     Errors: 400 (bad channel/query), 403 (unauthorized channel), 405 (method), 407 (bad/revoked token), 413 (>64 KiB).
 
-EXAMPLE:
-  printf '{{"id":1,"op":"create"}}\n{{"id":2,"op":"write","sandbox_id":"sb-1","path":"hi.txt","content":"hello\\n"}}\n{{"id":3,"op":"bash","sandbox_id":"sb-1","command":"cat hi.txt"}}\n' | verso rpc"#
+EXAMPLES:
+  # Basic write + bash
+  printf '{{"id":1,"op":"create"}}\n{{"id":2,"op":"write","sandbox_id":"sb-1","path":"hi.txt","content":"hello\\n"}}\n{{"id":3,"op":"bash","sandbox_id":"sb-1","command":"cat hi.txt"}}\n' | verso rpc
+
+  # Live streaming + persistent interactive session
+  printf '{{"id":1,"op":"create"}}\n{{"id":2,"op":"spawn","sandbox_id":"sb-1","command":"cat","stream":true}}\n{{"id":3,"op":"stdin","sandbox_id":"sb-1","session_id":"sess-1","data":"ping\\n","eof":true}}\n{{"id":4,"op":"wait","sandbox_id":"sb-1","session_id":"sess-1","timeout_ms":5000}}\n' | verso rpc
+
+  # Checkpoint & resume across restarts
+  printf '{{"id":1,"op":"create"}}\n{{"id":2,"op":"write","sandbox_id":"sb-1","path":"a.bin","content":"AAEC","encoding":"base64"}}\n{{"id":3,"op":"checkpoint","sandbox_id":"sb-1","checkpoint_dir":"/tmp/verso-ckpt"}}\n' | verso rpc"#
     )
 }
 
@@ -361,14 +382,18 @@ NOTES:
   The MicroVM tier is an optional zero-bloat Cargo feature (off by default):
     cargo build --release -p verso-cli --features microvm
   Guest assets (Linux kernel + minimal static musl `verso-guest-init` initramfs) are stored outside
-  Git in `~/.cache/verso/vm/<arch>/` (download with `verso vm init --download` or build locally
-  with `./scripts/build-vm-assets.sh`).
-  Override paths, URLs, warm pool, or pin SHA-256 digests with:
+  Git in `~/.cache/verso/vm/<arch>/` (download with `verso vm init --download`, build minimal assets
+  with `./scripts/build-vm-assets.sh`, or build an opt-in developer ext4 rootfs containing `git`,
+  `node`, `python3`, `ripgrep`, and `curl` with `./scripts/build-vm-dev-rootfs.sh` and attach via
+  `VERSO_VM_ROOTFS`).
+  Override paths, URLs, sync limits, warm pool, or pin SHA-256 digests with:
     VERSO_VM_RELEASE_URL / VERSO_VM_CACHE_DIR
     VERSO_VM_MANIFEST_SHA256
     VERSO_VM_KERNEL / VERSO_VM_KERNEL_SHA256
     VERSO_VM_INITRD / VERSO_VM_INITRD_SHA256
     VERSO_VM_ROOTFS / VERSO_VM_ROOTFS_SHA256
+    VERSO_VM_MAX_SYNC_BYTES                   (vsock sync cap: default 64 MiB, max 512 MiB)
+    VERSO_VM_MAX_SYNC_ENTRIES                 (vsock file cap: default 8192, max 65536)
     VERSO_VM_HELPER / VERSO_VM_HELPER_SHA256  (macOS)
     VERSO_VM_WARM_POOL                        (pre-booted pristine VMs: 0..=16)
     VERSO_FIRECRACKER_BIN / VERSO_FIRECRACKER_JAILER (Linux)"#

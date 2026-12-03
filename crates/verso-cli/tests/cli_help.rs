@@ -13,7 +13,12 @@ fn global_and_per_subcommand_help_write_to_stdout_and_exit_zero() {
     let cases: &[(&[&str], &[&str])] = &[
         (
             &["--help"],
-            &["COMMANDS:", "verso help <COMMAND>", "--version"],
+            &[
+                "COMMANDS:",
+                "verso help <COMMAND>",
+                "--version",
+                "23 default tools",
+            ],
         ),
         (
             &["-h"],
@@ -33,6 +38,8 @@ fn global_and_per_subcommand_help_write_to_stdout_and_exit_zero() {
                 "--allow-deferred-exec",
                 "--allow-loopback-bind",
                 "--allow-port",
+                "137",
+                "limit_exceeded",
             ],
         ),
         (
@@ -44,10 +51,13 @@ fn global_and_per_subcommand_help_write_to_stdout_and_exit_zero() {
             &[
                 "verso rpc -",
                 "OPERATIONS (26) & RESULT SHAPES:",
+                "Stream Event:",
                 "--allow-commit",
                 "--vm-warm-pool",
                 "bus_channels",
                 "VERSO_BUS_URL",
+                "1..=4096",
+                "[Lock-free]",
             ],
         ),
         (
@@ -62,11 +72,29 @@ fn global_and_per_subcommand_help_write_to_stdout_and_exit_zero() {
         ),
         (
             &["help", "mcp"],
-            &["verso mcp -", "--allow-commit", "sandbox_create"],
+            &[
+                "verso mcp -",
+                "--allow-commit",
+                "sandbox_create",
+                "sandbox_checkpoint",
+                "sandbox_resume",
+                "sandbox_spawn",
+                "sandbox_wait",
+                "sandbox_ps",
+            ],
         ),
         (
             &["mcp", "--help"],
-            &["verso mcp -", "--dir", "sandbox_bash"],
+            &["verso mcp -", "--dir", "sandbox_bash", "23 default"],
+        ),
+        (
+            &["help", "vm"],
+            &[
+                "verso vm -",
+                "VERSO_VM_MAX_SYNC_BYTES",
+                "VERSO_VM_MAX_SYNC_ENTRIES",
+                "build-vm-dev-rootfs.sh",
+            ],
         ),
         (
             &["help", "bench"],
@@ -763,7 +791,12 @@ fn rpc_delete_commit_gating_and_mcp_stdio_round_trip() {
     assert_eq!(mcp_lines[0]["id"], 1);
     assert!(mcp_lines[0]["result"]["serverInfo"]["name"] == "verso");
     let tools = mcp_lines[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 23);
     assert!(tools.iter().any(|t| t["name"] == "sandbox_create"));
+    assert!(tools.iter().any(|t| t["name"] == "sandbox_checkpoint"));
+    assert!(tools.iter().any(|t| t["name"] == "sandbox_spawn"));
+    assert!(tools.iter().any(|t| t["name"] == "sandbox_wait"));
+    assert!(tools.iter().any(|t| t["name"] == "sandbox_ps"));
     assert!(!tools.iter().any(|t| t["name"] == "sandbox_commit"));
     assert!(!mcp_lines[4]["result"]["isError"].as_bool().unwrap_or(false));
     assert!(

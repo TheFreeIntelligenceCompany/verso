@@ -162,9 +162,14 @@ verso-runtime = "0.1"
 
 ---
 
-## 4. MCP Client Configuration
+## 4. MCP Client & Agent Skill (`skills.sh`) Configuration
 
-Connect Verso's built-in stdio MCP server (`verso mcp`, 14 sandbox tools; host commit disabled by default unless `--allow-commit` is passed) to any MCP-compatible AI coding harness.
+Connect Verso's built-in stdio MCP server (`verso mcp`, 23 sandbox tools — including binary I/O, persistent sessions, and disk checkpoints; host `sandbox_commit` is disabled by default unless `--allow-commit` is passed for 24 tools) to any MCP-compatible AI coding harness, or install the open Agent Skill via [`skills.sh`](https://skills.sh):
+
+```sh
+# Install the Agent Skill (skills/verso/SKILL.md)
+npx skills add TheFreeIntelligenceCompany/verso
+```
 
 ### Claude Code
 
