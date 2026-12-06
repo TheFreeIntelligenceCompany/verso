@@ -69,8 +69,45 @@ pub struct FsPolicy {
     /// Protect against deferred host execution (e.g. `.git/hooks`, `.git/config`,
     /// `.vscode/tasks.json`, shell rc files). Default `false` = blocked!
     pub allow_deferred_exec_paths: bool,
-    /// Whether host-side `commit_to_host` / sync rejects symlinks planted by the sandbox.
+    /// Whether the VFS refuses symlinks whose target escapes the sandbox root (absolute
+    /// targets are allowed only into read-only grants, see `absolute_symlink_roots`).
+    /// `commit_to_host` always re-checks on the host and skips absolute or escaping links.
     pub reject_symlink_writes: bool,
+}
+
+/// Read-only system toolchain paths the macOS Seatbelt profile grants when
+/// `allow_system_toolchain` is set.
+pub const MACOS_SYSTEM_TOOLCHAIN_READ_PATHS: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/System",
+    "/Library/Frameworks",
+    "/Library/Developer",
+    "/Applications/Xcode.app",
+    "/opt/homebrew",
+    "/private/etc",
+    "/private/var/db",
+    "/dev/fd",
+];
+
+impl FsPolicy {
+    /// Host paths an absolute symlink created inside the sandbox may point into: the
+    /// read-only grants (system toolchain on macOS, plus `read_only_paths`). The sandboxed
+    /// process could already read these; the link adds no access. Such links stay inside the
+    /// sandbox: `commit_to_host` never writes absolute symlinks to the host.
+    /// Only macOS exposes these links to processes (via the NFS mount); elsewhere this is empty.
+    pub fn absolute_symlink_roots(&self) -> Vec<PathBuf> {
+        if !cfg!(target_os = "macos") {
+            return Vec::new();
+        }
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if self.allow_system_toolchain {
+            roots.extend(MACOS_SYSTEM_TOOLCHAIN_READ_PATHS.iter().map(PathBuf::from));
+        }
+        roots.extend(self.read_only_paths.iter().cloned());
+        roots
+    }
 }
 
 impl Default for FsPolicy {
@@ -200,6 +237,27 @@ fn fold_path_for_security_check(norm_vpath: &str) -> String {
 /// trap (e.g. `.git` indirection files, `.git/hooks/*`, `.git/config*`, `.git/commondir`,
 /// `.git/modules/**`, `.git/worktrees/**`, `.vscode/tasks.json`, shell init files)
 /// that could execute arbitrary code unsandboxed on the host if later committed or opened.
+/// `true` if `norm_vpath` is a deferred-exec path or a directory that would contain one
+/// (e.g. `.vscode`, whose `tasks.json` is protected). A symlink at such a path would let
+/// unprotected content appear at a protected pathname, so links there are refused.
+pub fn is_deferred_exec_path_or_ancestor(norm_vpath: &str) -> bool {
+    const PROTECTED_CHILDREN: &[&str] = &[
+        "config",
+        "config.worktree",
+        "commondir",
+        "hooks",
+        "modules",
+        "worktrees",
+        "tasks.json",
+        "settings.json",
+        "launch.json",
+    ];
+    is_deferred_exec_path(norm_vpath)
+        || PROTECTED_CHILDREN
+            .iter()
+            .any(|c| is_deferred_exec_path(&format!("{norm_vpath}/{c}")))
+}
+
 pub fn is_deferred_exec_path(norm_vpath: &str) -> bool {
     let lower = fold_path_for_security_check(norm_vpath);
     if lower.is_empty() {

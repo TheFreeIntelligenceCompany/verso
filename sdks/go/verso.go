@@ -200,6 +200,19 @@ type GrepMatch struct {
 }
 
 // FileChange describes a single overlay change returned by `diff`.
+// SkippedSymlink is a symlink that Commit did not write to the host, with the reason.
+type SkippedSymlink struct {
+	Path   string `json:"path"`
+	Target string `json:"target"`
+	Reason string `json:"reason"`
+}
+
+// CommitReport is the result of CommitReport: applied entries and symlinks left out.
+type CommitReport struct {
+	Committed int              `json:"committed"`
+	Skipped   []SkippedSymlink `json:"skipped"`
+}
+
 type FileChange struct {
 	Path     string `json:"path"`
 	Kind     string `json:"kind"`
@@ -993,17 +1006,22 @@ func (c *Client) Resume(ctx context.Context, checkpointDir string, baseDir strin
 		params["secrets"] = secrets
 	}
 	var res struct {
-		SandboxID    string `json:"sandbox_id"`
-		VirtualMount string `json:"virtual_mount"`
+		SandboxID    string           `json:"sandbox_id"`
+		VirtualMount string           `json:"virtual_mount"`
+		Quarantined  []SkippedSymlink `json:"quarantined"`
 	}
 	if err := c.Call(ctx, "resume", params, &res); err != nil {
 		return nil, err
+	}
+	if res.Quarantined == nil {
+		res.Quarantined = []SkippedSymlink{}
 	}
 	return &Sandbox{
 		client:       c,
 		id:           res.SandboxID,
 		virtualMount: res.VirtualMount,
 		baseDir:      baseDir,
+		quarantined:  res.Quarantined,
 	}, nil
 }
 
@@ -1243,14 +1261,21 @@ func (c *Client) ListSessions(ctx context.Context, sandboxID string) ([]SessionI
 // Commit applies a sandbox's overlay changes to targetDir on the host.
 // Requires the Client to have been started with AllowCommit: true.
 func (c *Client) Commit(ctx context.Context, sandboxID, targetDir string) (int, error) {
-	var res struct {
-		Committed int `json:"committed"`
-	}
+	res, err := c.CommitReport(ctx, sandboxID, targetDir)
+	return res.Committed, err
+}
+
+// CommitReport is like Commit but also returns the symlinks that were not written.
+func (c *Client) CommitReport(ctx context.Context, sandboxID, targetDir string) (CommitReport, error) {
+	var res CommitReport
 	err := c.Call(ctx, "commit", map[string]any{
 		"sandbox_id": sandboxID,
 		"target_dir": targetDir,
 	}, &res)
-	return res.Committed, err
+	if res.Skipped == nil {
+		res.Skipped = []SkippedSymlink{}
+	}
+	return res, err
 }
 
 // Close gracefully closes stdin so `verso rpc` drains in-flight execs and cleans up sandboxes,
@@ -1301,6 +1326,7 @@ type Sandbox struct {
 	id           string
 	virtualMount string
 	baseDir      string
+	quarantined  []SkippedSymlink
 }
 
 // ID returns the sandbox's server-assigned identifier.
@@ -1311,6 +1337,10 @@ func (s *Sandbox) VirtualMount() string { return s.virtualMount }
 
 // BaseDir returns the host base directory passed to Create (if any).
 func (s *Sandbox) BaseDir() string { return s.baseDir }
+
+// Quarantined lists checkpoint symlinks Resume left out because they are no
+// longer allowed. Empty for sandboxes not created by Resume.
+func (s *Sandbox) Quarantined() []SkippedSymlink { return s.quarantined }
 
 // Fork creates an O(1) CoW fork of this sandbox, inheriting BaseDir.
 func (s *Sandbox) Fork(ctx context.Context) (*Sandbox, error) {
@@ -1450,12 +1480,18 @@ func (s *Sandbox) ListSessions(ctx context.Context) ([]SessionInfo, error) {
 // Commit applies this sandbox's overlay changes to targetDir on the host.
 // If targetDir is empty, it defaults to BaseDir.
 func (s *Sandbox) Commit(ctx context.Context, targetDir string) (int, error) {
+	res, err := s.CommitReport(ctx, targetDir)
+	return res.Committed, err
+}
+
+// CommitReport is like Commit but also returns the symlinks that were not written.
+func (s *Sandbox) CommitReport(ctx context.Context, targetDir string) (CommitReport, error) {
 	resolved := targetDir
 	if resolved == "" {
 		resolved = s.baseDir
 	}
 	if resolved == "" {
-		return 0, errors.New("verso: Commit requires targetDir when sandbox was not created with BaseDir")
+		return CommitReport{Skipped: []SkippedSymlink{}}, errors.New("verso: Commit requires targetDir when sandbox was not created with BaseDir")
 	}
-	return s.client.Commit(ctx, s.id, resolved)
+	return s.client.CommitReport(ctx, s.id, resolved)
 }

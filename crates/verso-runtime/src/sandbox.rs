@@ -389,6 +389,7 @@ impl VersoRuntime {
             policy.fs.reject_symlink_writes,
         );
         vfs.set_deny_paths(policy.fs.deny_paths.clone());
+        vfs.set_absolute_symlink_roots(policy.fs.absolute_symlink_roots());
         self.wrap_sandbox(vfs, policy)
     }
 
@@ -409,6 +410,7 @@ impl VersoRuntime {
             policy.fs.reject_symlink_writes,
         );
         vfs.set_deny_paths(policy.fs.deny_paths.clone());
+        vfs.set_absolute_symlink_roots(policy.fs.absolute_symlink_roots());
         self.wrap_sandbox(vfs, policy)
     }
 
@@ -613,6 +615,7 @@ impl VersoRuntime {
             pol.fs.allow_deferred_exec_paths,
             pol.fs.reject_symlink_writes,
             override_base_dir,
+            pol.fs.absolute_symlink_roots(),
         )?;
         self.wrap_sandbox(vfs, pol)
     }
@@ -889,6 +892,20 @@ impl Sandbox {
 
     pub fn commit_to_host(&self, target_dir: &Path) -> RuntimeResult<usize> {
         Ok(self.vfs.read().unwrap().commit_to_host(target_dir)?)
+    }
+
+    /// Symlinks dropped while resuming from a checkpoint because they no longer pass the
+    /// symlink check (see [`verso_vfs::VirtualFs::quarantined_symlinks`]).
+    pub fn quarantined_symlinks(&self) -> Vec<verso_vfs::SkippedCommitEntry> {
+        self.vfs.read().unwrap().quarantined_symlinks().to_vec()
+    }
+
+    /// Like [`Sandbox::commit_to_host`], but also lists symlinks left out of the commit.
+    pub fn commit_to_host_report(
+        &self,
+        target_dir: &Path,
+    ) -> RuntimeResult<verso_vfs::CommitReport> {
+        Ok(self.vfs.read().unwrap().commit_to_host_report(target_dir)?)
     }
 
     // ---- Ultra-fast in-process VFS coding-agent tools (~2 µs, zero fork!) ----

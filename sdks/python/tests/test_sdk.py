@@ -227,6 +227,9 @@ class VersoSdkTests(unittest.TestCase):
 
                     committed = sb.commit()
                     self.assertGreaterEqual(committed, 3)
+                    report = sb.commit_report()
+                    self.assertGreaterEqual(report.committed, 3)
+                    self.assertEqual(report.skipped, [])
 
             self.assertEqual((base_dir / "keep.txt").read_text(encoding="utf-8"), "v2\n")
             self.assertEqual((base_dir / "added.txt").read_text(encoding="utf-8"), "fresh\n")
@@ -320,6 +323,7 @@ class VersoSdkTests(unittest.TestCase):
             with VersoClient(max_concurrent=4) as client2:
                 with client2.resume(ckpt_dir) as resumed:
                     self.assertEqual(resumed.read_bytes("blob.bin"), raw_bytes)
+                    self.assertEqual(resumed.quarantined, [])
 
 
 if __name__ == "__main__":

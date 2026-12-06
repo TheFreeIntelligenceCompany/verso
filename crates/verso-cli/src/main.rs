@@ -131,7 +131,8 @@ OUTPUT & COMMIT:
   -D, --diff                Print changed file paths, kinds (Created/Modified/Deleted), and byte
                             sizes to stderr after execution
   -c, --commit              Atomically & symlink-safely commit overlay changes back to --dir on
-                            exit code 0 (requires --dir; rejects symlinks & deferred-exec paths)
+                            exit code 0 (requires --dir; refuses deferred-exec paths; skips and
+                            reports symlinks that are absolute or resolve outside --dir)
   --strip-ansi              Strip ANSI/CSI/OSC (incl. OSC 52) and C0 control bytes (incl. NUL)
                             from stdout/stderr before printing
   -j, --json                Emit structured JSON result (exit_code, stdout, stderr, diff,
@@ -235,7 +236,8 @@ OPERATIONS (26) & RESULT SHAPES:
   snapshot   -> {{"snapshot": "<name>", "created_at_secs": u64}}  (req: `sandbox_id`, `snapshot`)
   restore    -> {{"restored": true}}                    (req: `sandbox_id`, `snapshot`)
   diff       -> [{{"path","kind","file_type","size"}}]  (req: `sandbox_id`)
-  commit     -> {{"committed": <usize>}}                (req: `sandbox_id`, `target_dir`; requires
+  commit     -> {{"committed": <usize>, "skipped": [{{"path","target","reason"}}]}}
+                (req: `sandbox_id`, `target_dir`; requires
                 `--allow-commit` flag; symlink-safe atomic commit respecting deny paths)
   checkpoint -> {{"checkpoint_dir","sandbox_id","saved_at_secs","schema_version"}}
                 (req: `sandbox_id`, `checkpoint_dir`; atomic SHA-256 disk checkpoint, never saves secrets)
@@ -1778,11 +1780,17 @@ fn cmd_run(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut committed_count: Option<usize> = None;
+    let mut commit_skipped: Vec<verso_vfs::SkippedCommitEntry> = Vec::new();
     if commit {
         if out.success() && !verso_sys::process::is_interrupted() {
             if let Some(ref target) = dir {
-                let n = sb.commit_to_host(target)?;
+                let report = sb.commit_to_host_report(target)?;
+                let n = report.applied;
                 committed_count = Some(n);
+                for s in &report.skipped {
+                    eprintln!("{}", skipped_symlink_notice(s));
+                }
+                commit_skipped = report.skipped;
                 if !as_json {
                     eprintln!("[verso committed {n} changes to {}]", target.display());
                 }
@@ -1817,6 +1825,7 @@ fn cmd_run(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "stderr": String::from_utf8_lossy(&out.stderr),
             "diff": diff_json,
             "committed": committed_count,
+            "commit_skipped": commit_skipped,
         });
         if let Some(ref lim) = out.limit_exceeded {
             payload["limit_exceeded"] = serde_json::json!(lim);
@@ -2833,4 +2842,30 @@ fn run_concurrent_procs_proof(m: usize) -> Result<(), Box<dyn std::error::Error>
         percentile(&jitters, 0.99)
     );
     Ok(())
+}
+
+/// One stderr line for a symlink left out of `--commit`. Path and target come from the
+/// sandbox, so control characters are escaped (`{:?}`) even without `--strip-ansi`.
+fn skipped_symlink_notice(s: &verso_vfs::SkippedCommitEntry) -> String {
+    format!(
+        "[verso skipped symlink {:?} -> {:?}: {}]",
+        s.path,
+        s.target,
+        s.reason.escape_debug()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn skipped_symlink_notice_escapes_control_characters() {
+        let s = verso_vfs::SkippedCommitEntry {
+            path: "evil\u{1b}[2J\n[verso committed 0 changes]".into(),
+            target: "/x\u{7}".into(),
+            reason: "r".into(),
+        };
+        let line = super::skipped_symlink_notice(&s);
+        assert!(!line.chars().any(|c| c.is_control()), "{line:?}");
+        assert!(line.contains("\\u{1b}"), "{line:?}");
+    }
 }

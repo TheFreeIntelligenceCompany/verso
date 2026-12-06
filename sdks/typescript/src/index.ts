@@ -138,6 +138,17 @@ export interface GrepMatch {
   line: string;
 }
 
+export interface SkippedSymlink {
+  path: string;
+  target: string;
+  reason: string;
+}
+
+export interface CommitReport {
+  committed: number;
+  skipped: SkippedSymlink[];
+}
+
 export interface FileChange {
   path: string;
   kind: "created" | "modified" | "deleted";
@@ -830,11 +841,19 @@ export class VersoClient implements AsyncDisposable {
         return wire;
       });
     }
-    const res = await this.call<{ sandbox_id: string; virtual_mount?: string | null }>(
-      "resume",
-      params,
+    const res = await this.call<{
+      sandbox_id: string;
+      virtual_mount?: string | null;
+      quarantined?: SkippedSymlink[];
+    }>("resume", params);
+    const sandbox = new Sandbox(
+      this,
+      res.sandbox_id,
+      res.virtual_mount ?? null,
+      options.baseDir ?? null,
     );
-    return new Sandbox(this, res.sandbox_id, res.virtual_mount ?? null, options.baseDir ?? null);
+    sandbox.quarantined = res.quarantined ?? [];
+    return sandbox;
   }
 
   async checkpoint(sandboxId: string, checkpointDir: string): Promise<CheckpointInfo> {
@@ -1094,11 +1113,16 @@ export class VersoClient implements AsyncDisposable {
   }
 
   async commit(sandboxId: string, targetDir: string): Promise<number> {
-    const res = await this.call<{ committed: number }>("commit", {
+    return (await this.commitReport(sandboxId, targetDir)).committed;
+  }
+
+  /** Like `commit`, but also returns the symlinks that were not written. */
+  async commitReport(sandboxId: string, targetDir: string): Promise<CommitReport> {
+    const res = await this.call<{ committed: number; skipped?: SkippedSymlink[] }>("commit", {
       sandbox_id: sandboxId,
       target_dir: targetDir,
     });
-    return res.committed;
+    return { committed: res.committed, skipped: res.skipped ?? [] };
   }
 
   async stats(): Promise<RuntimeStats> {
@@ -1183,6 +1207,8 @@ export class Sandbox implements AsyncDisposable {
   readonly id: string;
   readonly virtualMount: string | null;
   readonly baseDir: string | null;
+  /** Set by `resume`: checkpoint symlinks left out because they are no longer allowed. */
+  quarantined: SkippedSymlink[] = [];
 
   constructor(
     client: VersoClient,
@@ -1296,7 +1322,12 @@ export class Sandbox implements AsyncDisposable {
     return this.client.ps(this.id);
   }
 
-  commit(targetDir?: string): Promise<number> {
+  async commit(targetDir?: string): Promise<number> {
+    return (await this.commitReport(targetDir)).committed;
+  }
+
+  /** Like `commit`, but also returns the symlinks that were not written. */
+  commitReport(targetDir?: string): Promise<CommitReport> {
     const resolved = targetDir ?? this.baseDir;
     if (!resolved) {
       return Promise.reject(
@@ -1306,7 +1337,7 @@ export class Sandbox implements AsyncDisposable {
         ),
       );
     }
-    return this.client.commit(this.id, resolved);
+    return this.client.commitReport(this.id, resolved);
   }
 
   async [ASYNC_DISPOSE](): Promise<void> {

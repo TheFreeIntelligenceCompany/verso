@@ -297,19 +297,7 @@ pub fn generate_sbpl_profile_with_pty(
 
     // Read-only system toolchains & runtime libraries
     if policy.fs.allow_system_toolchain {
-        for sys_path in [
-            "/usr",
-            "/bin",
-            "/sbin",
-            "/System",
-            "/Library/Frameworks",
-            "/Library/Developer",
-            "/Applications/Xcode.app",
-            "/opt/homebrew",
-            "/private/etc",
-            "/private/var/db",
-            "/dev/fd",
-        ] {
+        for sys_path in verso_policy::MACOS_SYSTEM_TOOLCHAIN_READ_PATHS {
             sb.push_str(&format!(
                 "(allow file-read* (subpath \"{}\"))\n",
                 escape_sbpl(sys_path)

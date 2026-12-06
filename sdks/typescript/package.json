@@ -1,6 +1,6 @@
 {
   "name": "@thefreeintelligencecompany/verso-sdk",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Zero-dependency TypeScript/JavaScript SDK and CLI wrapper for Verso OS sandboxes over `verso rpc`.",
   "type": "module",
   "main": "./src/index.ts",
@@ -22,10 +22,10 @@
     "LICENSE"
   ],
   "optionalDependencies": {
-    "@thefreeintelligencecompany/verso-darwin-arm64": "0.1.1",
-    "@thefreeintelligencecompany/verso-linux-x64": "0.1.1",
-    "@thefreeintelligencecompany/verso-linux-arm64": "0.1.1",
-    "@thefreeintelligencecompany/verso-win32-x64": "0.1.1"
+    "@thefreeintelligencecompany/verso-darwin-arm64": "0.1.2",
+    "@thefreeintelligencecompany/verso-linux-x64": "0.1.2",
+    "@thefreeintelligencecompany/verso-linux-arm64": "0.1.2",
+    "@thefreeintelligencecompany/verso-win32-x64": "0.1.2"
   },
   "repository": {
     "type": "git",

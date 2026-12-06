@@ -20,6 +20,7 @@ from .client import (
 
 __all__ = [
     "CheckpointInfo",
+    "CommitReport",
     "DirEntry",
     "ExecResult",
     "FileChange",
@@ -28,6 +29,7 @@ __all__ = [
     "Sandbox",
     "SecretSpec",
     "SessionInfo",
+    "SkippedSymlink",
     "SnapshotInfo",
     "VersoClient",
     "VersoError",

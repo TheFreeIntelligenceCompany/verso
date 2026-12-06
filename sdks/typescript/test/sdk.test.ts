@@ -265,6 +265,9 @@ describe("@verso/sdk", () => {
 
         const committedCount = await sb.commit();
         assert.ok(committedCount >= 3, `expected >= 3 committed changes, got ${committedCount}`);
+        const report = await sb.commitReport();
+        assert.ok(report.committed >= 3);
+        assert.deepEqual(report.skipped, []);
 
         assert.equal(fs.readFileSync(path.join(baseDir, "keep.txt"), "utf8"), "v2\n");
         assert.equal(fs.readFileSync(path.join(baseDir, "added.txt"), "utf8"), "fresh\n");
@@ -389,6 +392,7 @@ describe("@verso/sdk", () => {
         const resumed = await client2.resume(ckptDir);
         const resumedBytes = await resumed.readBytes("blob.bin");
         assert.deepEqual(Array.from(resumedBytes), Array.from(rawBytes));
+        assert.deepEqual(resumed.quarantined, []);
       } finally {
         await client2.close();
       }

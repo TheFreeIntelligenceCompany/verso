@@ -191,8 +191,7 @@ impl MaterializedWorkspace {
                 // Record relative symlinks in VFS via descriptor-anchored `safe_readlink`
                 // so `commit_to_host` fails closed consistently across `cow` and `hybrid` modes!
                 if let Ok(target_s) = safe_fs::safe_readlink(&self.root, rel)
-                    && !target_s.starts_with('/')
-                    && !target_s.split('/').any(|s| s == "..")
+                    && vfs.check_symlink_target(rel, &target_s).is_ok()
                 {
                     if vfs
                         .metadata(rel)
@@ -289,10 +288,9 @@ fn apply_overlay(vfs: &VirtualFs, root: &Path) -> VfsResult<()> {
                 }
             }
             OverlayEntry::Symlink { target, .. } => {
-                // Only materialize strictly relative non-escaping symlinks via `safe_fs`
-                if !target.starts_with('/') && !target.split('/').any(|s| s == "..") {
-                    let _ = safe_fs::safe_symlink(root, rel, target);
-                }
+                // Only materializes relative symlinks that resolve inside `root`
+                // (`safe_symlink` refuses absolute and escaping targets).
+                let _ = safe_fs::safe_symlink(root, rel, target);
             }
             OverlayEntry::Whiteout | OverlayEntry::Dir { .. } => {}
         }
@@ -854,7 +852,7 @@ fn walk_upper_dir(
             continue;
         }
 
-        // 3. Symlink: strictly relative non-escaping targets only; rejected symlinks NEVER
+        // 3. Symlink: only targets that pass `check_symlink_target`; rejected symlinks NEVER
         //    delete any pre-existing VFS entry!
         if ftype == libc::S_IFLNK {
             if !ctx.vfs.allows_deferred_exec_paths() && verso_policy::is_deferred_exec_path(&rel) {
@@ -865,10 +863,7 @@ fn walk_upper_dir(
                 continue;
             }
             if let Ok(target) = safe_fs::safe_readlink(ctx.upper_root, &rel)
-                && !target.is_empty()
-                && !target.starts_with('/')
-                && !target.split('/').any(|s| s == "..")
-                && !target.contains("..")
+                && ctx.vfs.check_symlink_target(&rel, &target).is_ok()
             {
                 if ctx
                     .vfs
@@ -1008,13 +1003,8 @@ impl PreparedOverlayUpper {
                     }
                 }
                 OverlayEntry::Symlink { target, .. } => {
-                    if !target.is_empty()
-                        && !target.starts_with('/')
-                        && !target.split('/').any(|s| s == "..")
-                        && !target.contains("..")
-                    {
-                        let _ = safe_fs::safe_symlink(&upper_dir, rel, target);
-                    }
+                    // `safe_symlink` refuses absolute and escaping targets.
+                    let _ = safe_fs::safe_symlink(&upper_dir, rel, target);
                 }
                 OverlayEntry::Dir { .. } | OverlayEntry::Whiteout => {}
             }

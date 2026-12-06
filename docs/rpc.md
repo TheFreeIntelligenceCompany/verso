@@ -225,7 +225,7 @@ Atomically persist a sandbox's policy, CoW overlay, named snapshots, and SHA-256
 - **`checkpoint` Request:** `{"id": 15, "op": "checkpoint", "sandbox_id": "sb-1", "checkpoint_dir": "/tmp/sb1-ckpt"}`
 - **`checkpoint` Result:** `{"checkpoint_dir": "/tmp/sb1-ckpt", "sandbox_id": "sb-1", "saved_at_secs": 1764420000, "schema_version": 1}`
 - **`resume` Request:** `{"id": 16, "op": "resume", "checkpoint_dir": "/tmp/sb1-ckpt"}` *(optional `base_dir`, `secrets`)*
-- **`resume` Result:** `{"sandbox_id": "sb-1", "virtual_mount": null}`
+- **`resume` Result:** `{"sandbox_id": "sb-1", "virtual_mount": null, "quarantined": []}` (`quarantined` lists symlinks, as `{"path", "target", "reason"}`, that were dropped because they no longer pass the symlink check, e.g. an absolute venv link whose `read_only_paths` grant `resume` strips; a quarantined link is left out of the sandbox, so the base file shows through and a later commit does not touch that host path). The SDKs expose it as `Sandbox.quarantined` (Python, TypeScript) and `Sandbox.Quarantined()` (Go).
 
 ### Persistent Sessions: `spawn`, `stdin`, `resize`, `signal`, `kill`, `wait`, `ps`
 Run long-lived background services, dev/preview servers, or interactive shells/PTYs that stay alive across turns and are reaped automatically on `destroy` or RPC shutdown (zero orphans).
@@ -238,7 +238,9 @@ Run long-lived background services, dev/preview servers, or interactive shells/P
 - **`wait`** *(Concurrent)*: `{"id": 25, "op": "wait", "sandbox_id": "sb-1", "session_id": "sess-1", "timeout_ms": 5000}` -> `SessionInfo` (`session_id`, `pid`, `pty`, `running`, `exit_code`, `timed_out`, `limit_exceeded`, `stdout`, `stderr`, `truncated`, `duration_ms`)
 - **`ps`**: `{"id": 26, "op": "ps", "sandbox_id": "sb-1"}` -> Array of `SessionInfo`
 
-> **Commit Gating:** `commit` writes overlay changes to `target_dir` (`{"committed": <usize>}`) **only** when `verso rpc` is started with `--allow-commit`; otherwise it fails closed. All host commits enforce symlink rejection, `..` rejection, `deny_paths`, and deferred-exec guards (unless `allow_deferred_exec_paths: true`).
+> **Commit Gating:** `commit` writes overlay changes to `target_dir` **only** when `verso rpc` is started with `--allow-commit`; otherwise it fails closed. All host commits enforce `deny_paths` and deferred-exec guards (unless `allow_deferred_exec_paths: true`); a violation fails the whole commit before anything is written.
+>
+> **Commit result:** `{"committed": <usize>, "skipped": [{"path": "venv/bin/python3", "target": "/opt/homebrew/bin/python3", "reason": "symlink target must be relative and reach its destination only through real directories inside the target directory (...)"}]}`. Relative symlinks that resolve inside `target_dir` (e.g. `node_modules/.bin/*`) are re-checked on the host and written as symlinks. Absolute or escaping symlinks, links whose target passes through any symlink or a protected/denied path, and links at a protected path or its parent (such as `.vscode`) are never written to the host; they are listed in `skipped` and the rest of the commit still applies. A skipped link never removes what was at its destination. `skipped` is `[]` when nothing was left out. The SDKs expose this as `commit_report()` (Python), `commitReport()` (TypeScript) and `CommitReport()` (Go); `commit` keeps returning the count. See [vfs.md](vfs.md) for the exact rule.
 
 ---
 

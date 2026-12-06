@@ -340,7 +340,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "verso-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "serde",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "verso-net"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rustls",
  "serde",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "verso-policy"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "thiserror",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "verso-runtime"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "serde",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "verso-sys"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "serde",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "verso-vfs"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "glob",
  "libc",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "verso-vm"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "serde",

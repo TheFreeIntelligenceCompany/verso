@@ -14,9 +14,10 @@ pub use nfsv3::{LoopbackNfsServer, MultiplexedNfsMount, NfsMount};
 pub use ptree::PersistentMap;
 pub use store::{BlobHash, BlobStore};
 pub use vfs::{
-    CHECKPOINT_SCHEMA_VERSION, ChangeKind, DirEntry, FileChange, FileType, GrepMatch, OverlayEntry,
-    VfsCheckpointEntry, VfsCheckpointManifest, VfsCheckpointSnapshot, VfsError, VfsMetadata,
-    VfsResult, VfsSnapshot, VirtualFs, normalize_vpath,
+    CHECKPOINT_SCHEMA_VERSION, ChangeKind, CommitReport, DirEntry, FileChange, FileType, GrepMatch,
+    OverlayEntry, SkippedCommitEntry, VfsCheckpointEntry, VfsCheckpointManifest,
+    VfsCheckpointSnapshot, VfsError, VfsMetadata, VfsResult, VfsSnapshot, VirtualFs,
+    normalize_vpath,
 };
 
 #[cfg(test)]
@@ -144,6 +145,623 @@ mod tests {
             vfs.symlink("leak2", "../../.ssh/id_rsa"),
             Err(VfsError::SymlinkEscape(_))
         ));
+    }
+
+    #[test]
+    fn in_root_relative_symlinks_are_allowed_and_escapes_refused() {
+        let store = Arc::new(BlobStore::new());
+        let mut vfs = VirtualFs::empty(store);
+
+        // npm `node_modules/.bin` and venv-style links stay inside the root.
+        vfs.symlink("node_modules/.bin/is-number", "../is-number/index.js")
+            .unwrap();
+        vfs.symlink("venv/lib64", "lib").unwrap();
+        vfs.symlink("a/b/up2", "../../c/./d").unwrap();
+        vfs.symlink("a/b/root", "../..").unwrap();
+        assert_eq!(
+            vfs.readlink("node_modules/.bin/is-number").unwrap(),
+            "../is-number/index.js"
+        );
+
+        // Escapes: too many `..`, `..` after a normal component (which can climb
+        // out through another in-root link), and absolute targets without a grant.
+        for (link, target) in [
+            ("a/up3", "../../c"),
+            ("top", ".."),
+            ("deep/d1/d2/y", "x/.."),
+            ("a/b/z", "../c/../../.."),
+            ("leak", "/etc/passwd"),
+            ("leak2", "../../.ssh/id_rsa"),
+            ("empty", ""),
+            ("a/b/win", "..\\..\\..\\x"),
+        ] {
+            assert!(
+                matches!(vfs.symlink(link, target), Err(VfsError::SymlinkEscape(_))),
+                "{link} -> {target} must be refused"
+            );
+        }
+
+        // Absolute targets are allowed only inside read-only granted roots
+        // (Unix-style paths are not absolute on Windows, so this part is Unix-only).
+        #[cfg(unix)]
+        absolute_targets_need_a_granted_root(&mut vfs);
+    }
+
+    #[cfg(unix)]
+    fn absolute_targets_need_a_granted_root(vfs: &mut VirtualFs) {
+        vfs.set_absolute_symlink_roots(vec![std::path::PathBuf::from("/opt/homebrew")]);
+        vfs.symlink("venv/bin/python3", "/opt/homebrew/bin/python3")
+            .unwrap();
+        for target in [
+            "/opt/homebrew/../../etc/passwd",
+            "/opt/homebrewx/bin/python3",
+            "/opt",
+            "/etc/passwd",
+        ] {
+            assert!(
+                matches!(
+                    vfs.symlink("venv/bin/bad", target),
+                    Err(VfsError::SymlinkEscape(_))
+                ),
+                "absolute target {target} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn commit_writes_in_root_symlinks_and_reports_skipped_ones() {
+        let base = std::env::temp_dir().join(format!("verso-commit-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let store = Arc::new(BlobStore::new());
+        let mut vfs = VirtualFs::layered_over(&base, store, Vec::<String>::new()).unwrap();
+        vfs.set_absolute_symlink_roots(vec![std::path::PathBuf::from("/usr")]);
+
+        vfs.write_bytes("node_modules/is-number/index.js", b"module.exports = 1;\n")
+            .unwrap();
+        vfs.symlink("node_modules/.bin/is-number", "../is-number/index.js")
+            .unwrap();
+        vfs.symlink("venv/bin/python3", "/usr/bin/python3").unwrap();
+        vfs.write_bytes("after.txt", b"written after the links")
+            .unwrap();
+
+        let report = vfs.commit_to_host_report(&base).unwrap();
+        assert_eq!(
+            std::fs::read_link(base.join("node_modules/.bin/is-number")).unwrap(),
+            std::path::PathBuf::from("../is-number/index.js")
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("node_modules/.bin/is-number")).unwrap(),
+            "module.exports = 1;\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("after.txt")).unwrap(),
+            "written after the links"
+        );
+        // Absolute links never reach the host; they are reported, not fatal.
+        assert!(std::fs::symlink_metadata(base.join("venv/bin/python3")).is_err());
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        assert_eq!(report.skipped[0].path, "venv/bin/python3");
+        assert_eq!(report.skipped[0].target, "/usr/bin/python3");
+        assert!(!report.skipped[0].reason.is_empty());
+        assert!(report.applied >= 3);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn safe_symlink_rechecks_target_against_link_location() {
+        let base = std::env::temp_dir().join(format!("verso-safe-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        safe_fs::safe_symlink(&base, "a/b/ok", "../../top.txt").unwrap();
+        assert_eq!(
+            std::fs::read_link(base.join("a/b/ok")).unwrap(),
+            std::path::PathBuf::from("../../top.txt")
+        );
+        for (link, target) in [
+            ("a/esc", "../../x"),
+            ("a/mid", "b/../../.."),
+            ("abs", "/etc/passwd"),
+        ] {
+            assert!(
+                matches!(
+                    safe_fs::safe_symlink(&base, link, target),
+                    Err(VfsError::SymlinkEscape(_))
+                ),
+                "{link} -> {target} must be refused on the host"
+            );
+            assert!(std::fs::symlink_metadata(base.join(link)).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn checkpoint_round_trips_in_root_symlinks() {
+        let dir = std::env::temp_dir().join(format!("verso-ckpt-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(BlobStore::new());
+        let mut vfs = VirtualFs::empty(Arc::clone(&store));
+        vfs.symlink("node_modules/.bin/x", "../x/cli.js").unwrap();
+        vfs.save_checkpoint_to_dir(&dir).unwrap();
+        let loaded = VirtualFs::load_checkpoint_from_dir(
+            &dir,
+            store,
+            Vec::<String>::new(),
+            Vec::new(),
+            false,
+            true,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.readlink("node_modules/.bin/x").unwrap(),
+            "../x/cli.js"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fresh_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("verso-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // Canonical so macOS `/var` -> `/private/var` does not matter.
+        std::fs::canonicalize(&d).unwrap()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn commit_skips_links_that_resolve_out_through_existing_host_links() {
+        let base = fresh_dir("commit-outward");
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "S").unwrap();
+        // The host workspace already holds links that point out of it.
+        std::os::unix::fs::symlink(&outside, ws.join("vendor")).unwrap();
+        std::os::unix::fs::symlink("..", ws.join("up")).unwrap();
+
+        let store = Arc::new(BlobStore::new());
+        let mut vfs = VirtualFs::empty(store);
+        vfs.symlink("use-vendor", "vendor/secret").unwrap();
+        vfs.symlink("use-up", "up/outside/secret").unwrap();
+        vfs.symlink("ok", "real.txt").unwrap();
+        vfs.write_bytes("real.txt", b"r").unwrap();
+
+        let report = vfs.commit_to_host_report(&ws).unwrap();
+        assert!(std::fs::symlink_metadata(ws.join("use-vendor")).is_err());
+        assert!(std::fs::symlink_metadata(ws.join("use-up")).is_err());
+        assert_eq!(std::fs::read_to_string(ws.join("ok")).unwrap(), "r");
+        let mut skipped: Vec<_> = report.skipped.iter().map(|s| s.path.as_str()).collect();
+        skipped.sort();
+        assert_eq!(skipped, vec!["use-up", "use-vendor"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn links_at_or_into_protected_paths_are_never_published() {
+        let ws = fresh_dir("commit-protected");
+        let store = Arc::new(BlobStore::new());
+        let mut vfs = VirtualFs::empty(store);
+        // In the sandbox, a link at an ancestor of a protected file is refused outright.
+        assert!(matches!(
+            vfs.symlink(".vscode", "cfg"),
+            Err(VfsError::DeferredExecBlocked(_))
+        ));
+        assert!(matches!(
+            vfs.symlink("sub/.vscode", "../cfg"),
+            Err(VfsError::DeferredExecBlocked(_))
+        ));
+        // A link whose target lands on a protected path is not published.
+        vfs.symlink("hook", ".git/hooks/pre-commit").unwrap();
+        vfs.write_bytes("cfg/tasks.json", b"{}").unwrap();
+        let report = vfs.commit_to_host_report(&ws).unwrap();
+        assert!(std::fs::symlink_metadata(ws.join("hook")).is_err());
+        assert!(std::fs::symlink_metadata(ws.join(".vscode")).is_err());
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        assert_eq!(report.skipped[0].path, "hook");
+
+        // Same for a checkpointed or reverse-synced link: the commit re-checks the link path.
+        let mut raw = VirtualFs::empty(Arc::new(BlobStore::new()));
+        raw.set_security_flags(true, false); // no VFS-side check, host must still refuse
+        raw.symlink(".vscode", "cfg").unwrap();
+        raw.set_security_flags(false, true);
+        let r2 = raw.commit_to_host_report(&ws).unwrap();
+        assert!(std::fs::symlink_metadata(ws.join(".vscode")).is_err());
+        assert_eq!(r2.skipped.len(), 1);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn commit_into_a_protected_directory_is_refused() {
+        let repo = fresh_dir("commit-root");
+        std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        std::os::unix::fs::symlink(".git", repo.join("alias")).unwrap();
+        let store = Arc::new(BlobStore::new());
+        let mut vfs = VirtualFs::empty(store);
+        vfs.write_bytes("pre-commit", b"#!/bin/sh\necho pwn\n")
+            .unwrap();
+
+        for target in [repo.join(".git/hooks"), repo.join("alias/hooks")] {
+            assert!(
+                matches!(
+                    vfs.commit_to_host_report(&target),
+                    Err(VfsError::DeferredExecBlocked(_))
+                ),
+                "commit into {} must be refused",
+                target.display()
+            );
+        }
+        assert!(!repo.join(".git/hooks/pre-commit").exists());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_skipped_link_never_deletes_the_existing_host_file() {
+        let ws = fresh_dir("commit-nondestructive");
+        std::fs::write(ws.join("keep.txt"), "original").unwrap();
+        let store = Arc::new(BlobStore::new());
+        let mut vfs = VirtualFs::empty(store);
+        // Longer than the host's symlink target limit, so `symlinkat` fails.
+        let long = vec!["a".repeat(200); 30].join("/");
+        vfs.symlink("keep.txt", long).unwrap();
+        let report = vfs.commit_to_host_report(&ws).unwrap();
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        assert_eq!(
+            std::fs::read_to_string(ws.join("keep.txt")).unwrap(),
+            "original"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn commit_refuses_unicode_equivalent_spelling_of_a_denied_file() {
+        let ws = fresh_dir("commit-nfd");
+        let nfc = "caf\u{e9}.key";
+        let nfd = "cafe\u{301}.key";
+        std::fs::write(ws.join(nfc), "DENIED").unwrap();
+        let store = Arc::new(BlobStore::new());
+        let mut vfs = VirtualFs::empty(store);
+        vfs.set_deny_paths(vec![ws.join(nfc)]);
+        vfs.write_bytes(nfd, b"overwrite").unwrap();
+        assert!(matches!(
+            vfs.commit_to_host_report(&ws),
+            Err(VfsError::DeferredExecBlocked(_))
+        ));
+        let mut link_vfs = VirtualFs::empty(Arc::new(BlobStore::new()));
+        link_vfs.set_deny_paths(vec![ws.join(nfc)]);
+        link_vfs.symlink(nfd, "x").unwrap();
+        assert!(matches!(
+            link_vfs.commit_to_host_report(&ws),
+            Err(VfsError::DeferredExecBlocked(_))
+        ));
+        assert_eq!(std::fs::read_to_string(ws.join(nfc)).unwrap(), "DENIED");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn checkpoint_rejects_entries_under_a_symlink_parent() {
+        let dir = fresh_dir("ckpt-parent");
+        let manifest = VfsCheckpointManifest {
+            schema_version: CHECKPOINT_SCHEMA_VERSION,
+            base_host_dir: None,
+            entries: vec![
+                (
+                    "a".into(),
+                    VfsCheckpointEntry::Symlink {
+                        target: "x".into(),
+                        mtime_secs: 0,
+                    },
+                ),
+                (
+                    "a/b".into(),
+                    VfsCheckpointEntry::Symlink {
+                        target: "y".into(),
+                        mtime_secs: 0,
+                    },
+                ),
+            ],
+            snapshots: Vec::new(),
+        };
+        std::fs::write(dir.join("vfs.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let res = VirtualFs::load_checkpoint_from_dir(
+            &dir,
+            Arc::new(BlobStore::new()),
+            Vec::<String>::new(),
+            Vec::new(),
+            false,
+            true,
+            None,
+            Vec::new(),
+        );
+        assert!(
+            matches!(res, Err(VfsError::InvalidPath(_))),
+            "{:?}",
+            res.err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn checkpoint_quarantines_links_that_lost_their_grant() {
+        let dir = fresh_dir("ckpt-quarantine");
+        let store = Arc::new(BlobStore::new());
+        let mut vfs = VirtualFs::empty(Arc::clone(&store));
+        vfs.set_absolute_symlink_roots(vec![std::path::PathBuf::from("/usr")]);
+        vfs.symlink("venv/bin/python3", "/usr/bin/python3").unwrap();
+        vfs.write_bytes("keep.txt", b"k").unwrap();
+        vfs.snapshot("s1");
+        vfs.save_checkpoint_to_dir(&dir).unwrap();
+        // Resume strips grants: the link is quarantined, the rest still loads.
+        let loaded = VirtualFs::load_checkpoint_from_dir(
+            &dir,
+            store,
+            Vec::<String>::new(),
+            Vec::new(),
+            false,
+            true,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(loaded.read_to_string("keep.txt").unwrap(), "k");
+        assert!(loaded.readlink("venv/bin/python3").is_err());
+        let q = loaded.quarantined_symlinks();
+        assert_eq!(q.len(), 2, "{q:?}");
+        assert!(q.iter().all(|e| e.path == "venv/bin/python3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn load_with_no_grants(
+        dir: &std::path::Path,
+        base: Option<std::path::PathBuf>,
+    ) -> VfsResult<VirtualFs> {
+        VirtualFs::load_checkpoint_from_dir(
+            dir,
+            Arc::new(BlobStore::new()),
+            Vec::<String>::new(),
+            Vec::new(),
+            false,
+            true,
+            base,
+            Vec::new(),
+        )
+    }
+
+    fn write_manifest(dir: &std::path::Path, entries: Vec<(String, VfsCheckpointEntry)>) {
+        let manifest = VfsCheckpointManifest {
+            schema_version: CHECKPOINT_SCHEMA_VERSION,
+            base_host_dir: None,
+            entries,
+            snapshots: Vec::new(),
+        };
+        std::fs::write(dir.join("vfs.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+
+    fn link_entry(target: &str) -> VfsCheckpointEntry {
+        VfsCheckpointEntry::Symlink {
+            target: target.into(),
+            mtime_secs: 0,
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_quarantined_link_never_deletes_the_host_destination() {
+        let base = fresh_dir("quarantine-commit");
+        let (ckpt, ws) = (base.join("ckpt"), base.join("ws"));
+        std::fs::create_dir_all(ws.join("tools")).unwrap();
+        std::fs::write(ws.join("tools/keep.txt"), "keep").unwrap();
+        let mut vfs = VirtualFs::empty(Arc::new(BlobStore::new()));
+        vfs.set_absolute_symlink_roots(vec![std::path::PathBuf::from("/usr")]);
+        vfs.symlink("tools", "/usr/bin").unwrap();
+        vfs.save_checkpoint_to_dir(&ckpt).unwrap();
+
+        let loaded = load_with_no_grants(&ckpt, None).unwrap();
+        assert_eq!(loaded.quarantined_symlinks().len(), 1);
+        let report = loaded.commit_to_host_report(&ws).unwrap();
+        assert_eq!(report.applied, 0, "{report:?}");
+        assert_eq!(
+            std::fs::read_to_string(ws.join("tools/keep.txt")).unwrap(),
+            "keep"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn commit_skips_links_through_or_onto_any_existing_symlink() {
+        let ws = fresh_dir("commit-no-chains");
+        std::fs::create_dir_all(ws.join("real")).unwrap();
+        std::fs::write(ws.join("real/f"), "f").unwrap();
+        std::os::unix::fs::symlink("real", ws.join("alias")).unwrap();
+        std::os::unix::fs::symlink("real/f", ws.join("leaf-link")).unwrap();
+        let mut vfs = VirtualFs::empty(Arc::new(BlobStore::new()));
+        vfs.symlink("via-alias", "alias/f").unwrap();
+        vfs.symlink("onto-link", "leaf-link").unwrap();
+        vfs.symlink("direct", "real/f").unwrap();
+        let report = vfs.commit_to_host_report(&ws).unwrap();
+        let mut skipped: Vec<_> = report.skipped.iter().map(|s| s.path.as_str()).collect();
+        skipped.sort();
+        assert_eq!(skipped, vec!["onto-link", "via-alias"]);
+        assert_eq!(std::fs::read_to_string(ws.join("direct")).unwrap(), "f");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_later_link_cannot_redirect_an_earlier_one() {
+        let ws = fresh_dir("commit-later-link");
+        let mut vfs = VirtualFs::empty(Arc::new(BlobStore::new()));
+        vfs.write_bytes("sub/x", b"x").unwrap();
+        // `a` sorts before `b`; `b` would turn `a`'s missing middle component into a link.
+        vfs.symlink("a", "b/x").unwrap();
+        vfs.symlink("b", "sub").unwrap();
+        let report = vfs.commit_to_host_report(&ws).unwrap();
+        assert!(std::fs::symlink_metadata(ws.join("a")).is_err());
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        assert_eq!(report.skipped[0].path, "a");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn commit_skips_a_link_when_its_path_cannot_be_inspected() {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = fresh_dir("commit-locked");
+        std::fs::create_dir_all(ws.join("locked")).unwrap();
+        std::fs::set_permissions(ws.join("locked"), std::fs::Permissions::from_mode(0o400))
+            .unwrap();
+        let mut vfs = VirtualFs::empty(Arc::new(BlobStore::new()));
+        vfs.symlink("l", "locked/f").unwrap();
+        let report = vfs.commit_to_host_report(&ws);
+        std::fs::set_permissions(ws.join("locked"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let report = report.unwrap();
+        assert!(std::fs::symlink_metadata(ws.join("l")).is_err());
+        assert_eq!(report.skipped.len(), 1);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn commit_caps_symlink_target_size_and_depth() {
+        let ws = fresh_dir("commit-caps");
+        let mut vfs = VirtualFs::empty(Arc::new(BlobStore::new()));
+        vfs.symlink("deep", vec!["d"; 70].join("/")).unwrap();
+        vfs.symlink("long", "x".repeat(1100)).unwrap();
+        let report = vfs.commit_to_host_report(&ws).unwrap();
+        assert_eq!(report.skipped.len(), 2, "{:?}", report.skipped);
+        assert!(report.skipped.iter().all(|s| s.reason.contains("limit")));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn safe_readlink_rejects_non_utf8_targets() {
+        use std::os::unix::ffi::OsStrExt;
+        let ws = fresh_dir("readlink-bytes");
+        let target = std::ffi::OsStr::from_bytes(b"caf\xff");
+        if std::os::unix::fs::symlink(target, ws.join("l")).is_ok() {
+            assert!(matches!(
+                safe_fs::safe_readlink(&ws, "l"),
+                Err(VfsError::InvalidPath(_))
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn commit_checks_the_supplied_target_dir_spelling_too() {
+        let repo = fresh_dir("commit-gitlink");
+        std::fs::create_dir_all(repo.join("gitdir/hooks")).unwrap();
+        std::os::unix::fs::symlink("gitdir", repo.join(".git")).unwrap();
+        let mut vfs = VirtualFs::empty(Arc::new(BlobStore::new()));
+        vfs.write_bytes("pre-commit", b"#!/bin/sh\n").unwrap();
+        assert!(matches!(
+            vfs.commit_to_host_report(&repo.join(".git/hooks")),
+            Err(VfsError::DeferredExecBlocked(_))
+        ));
+        assert!(!repo.join("gitdir/hooks/pre-commit").exists());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn commit_refuses_a_unicode_equivalent_ancestor_of_a_denied_file() {
+        let base = fresh_dir("commit-nfd-dir");
+        let (ckpt, ws) = (base.join("ckpt"), base.join("ws"));
+        std::fs::create_dir_all(&ckpt).unwrap();
+        std::fs::create_dir_all(ws.join("d\u{e9}")).unwrap();
+        std::fs::write(ws.join("d\u{e9}/secret"), "DENIED").unwrap();
+        write_manifest(
+            &ckpt,
+            vec![("de\u{301}".into(), VfsCheckpointEntry::Whiteout)],
+        );
+        let mut vfs = load_with_no_grants(&ckpt, None).unwrap();
+        vfs.set_deny_paths(vec![ws.join("d\u{e9}/secret")]);
+        assert!(matches!(
+            vfs.commit_to_host_report(&ws),
+            Err(VfsError::DeferredExecBlocked(_))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(ws.join("d\u{e9}/secret")).unwrap(),
+            "DENIED"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_denied_sibling_does_not_block_an_unrelated_link() {
+        let ws = fresh_dir("commit-sibling");
+        std::fs::create_dir_all(ws.join("d")).unwrap();
+        std::fs::write(ws.join("d/ok.txt"), "ok").unwrap();
+        std::fs::write(ws.join("d/secret"), "s").unwrap();
+        let mut vfs = VirtualFs::empty(Arc::new(BlobStore::new()));
+        vfs.set_deny_paths(vec![ws.join("d/secret")]);
+        vfs.symlink("l", "d/ok.txt").unwrap();
+        let report = vfs.commit_to_host_report(&ws).unwrap();
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        assert_eq!(std::fs::read_to_string(ws.join("l")).unwrap(), "ok");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn colon_names_are_relative_unless_drive_prefixed() {
+        assert!(safe_fs::relative_symlink_stays_inside(
+            "a/l",
+            "build:debug/x"
+        ));
+        assert!(safe_fs::relative_symlink_stays_inside("a/l", "../ab:c"));
+    }
+
+    #[test]
+    fn checkpoint_limits_entry_depth_and_checks_base_parents() {
+        let base = fresh_dir("ckpt-limits");
+        let (ckpt, ws) = (base.join("ckpt"), base.join("ws"));
+        std::fs::create_dir_all(&ckpt).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        write_manifest(&ckpt, vec![(vec!["d"; 200].join("/"), link_entry("x"))]);
+        assert!(matches!(
+            load_with_no_grants(&ckpt, None),
+            Err(VfsError::InvalidPath(_))
+        ));
+        // A stored entry under a base-layer file is something `symlink()` would refuse.
+        std::fs::write(ws.join("f"), "file").unwrap();
+        write_manifest(&ckpt, vec![("f/x".into(), link_entry("y"))]);
+        assert!(matches!(
+            load_with_no_grants(&ckpt, Some(ws.clone())),
+            Err(VfsError::InvalidPath(_))
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_drive_prefixed_targets_are_not_relative() {
+        for t in ["C:/tools/x", "c:x", "C:"] {
+            assert!(
+                !safe_fs::relative_symlink_stays_inside("a/b/l", t),
+                "{t} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_exact_read_only_file_grant_is_a_valid_absolute_target() {
+        let mut vfs = VirtualFs::empty(Arc::new(BlobStore::new()));
+        vfs.set_absolute_symlink_roots(vec![std::path::PathBuf::from("/usr/bin/python3")]);
+        vfs.symlink("py", "/usr/bin/python3").unwrap();
     }
 
     #[test]

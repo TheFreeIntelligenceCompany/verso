@@ -827,26 +827,81 @@ pub fn safe_readlink(root_dir: &Path, rel_path: &str) -> VfsResult<String> {
         if n < 0 {
             return Err(VfsError::Io(std::io::Error::last_os_error()));
         }
+        if n as usize >= buf.len() {
+            return Err(VfsError::InvalidPath(format!(
+                "symlink target too long at '{norm}'"
+            )));
+        }
         buf.truncate(n as usize);
-        Ok(String::from_utf8_lossy(&buf).into_owned())
+        // Exact bytes only: a lossy conversion would name a different path than the kernel uses.
+        String::from_utf8(buf)
+            .map_err(|_| VfsError::InvalidPath(format!("non-UTF-8 symlink target at '{norm}'")))
     }
     #[cfg(not(unix))]
     {
         let p = validate_no_symlink_or_reparse_components(root_dir, &norm, false)?;
         let target = fs::read_link(p)?;
-        Ok(target.to_string_lossy().into_owned())
+        target
+            .to_str()
+            .map(str::to_string)
+            .ok_or_else(|| VfsError::InvalidPath(format!("non-UTF-8 symlink target at '{norm}'")))
     }
 }
 
-/// Safely create a strictly-relative symlink beneath `root_dir` anchored via `openat(..., O_NOFOLLOW)`
-/// + `symlinkat`, refusing intermediate symlinks or absolute/`..` targets.
+/// Returns `true` if the relative symlink `target`, stored at root-relative `link_rel`,
+/// resolves inside the root.
+///
+/// Rule: `..` may appear only as a leading prefix, and there may be no more leading `..`
+/// than the link's parent directory is deep. Leading `..` climbs real directories (link
+/// parents are opened with `O_NOFOLLOW`), and the remaining components only descend.
+/// A `..` after a normal component is refused because that component may itself be a
+/// symlink, and real `..` resolution then differs from the lexical one (`d/y -> x/..`
+/// where `d/x -> ..` would climb above the root). Since every link inside the root obeys
+/// this rule, chains of links stay inside too.
+pub fn relative_symlink_stays_inside(link_rel: &str, target: &str) -> bool {
+    // Backslashes are refused so a Windows-style `..\..` can never pass as one component,
+    // and a drive prefix (`C:/x`, `c:x`) in the first component is never relative.
+    if target.is_empty()
+        || target.starts_with('/')
+        || target.contains('\0')
+        || target.contains('\\')
+        || target.split('/').next().is_some_and(|s| {
+            s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':'
+        })
+    {
+        return false;
+    }
+    let Ok(norm) = normalize_vpath(link_rel) else {
+        return false;
+    };
+    if norm.is_empty() {
+        return false;
+    }
+    let parent_depth = norm.split('/').count() - 1;
+    let mut ups = 0usize;
+    let mut descended = false;
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." if descended => return false,
+            ".." => ups += 1,
+            _ => descended = true,
+        }
+    }
+    ups <= parent_depth
+}
+
+/// Safely create a relative symlink beneath `root_dir`: the parent is opened with
+/// `openat(..., O_NOFOLLOW)` and the link created with `symlinkat`. Refuses intermediate
+/// symlinks, absolute targets, and targets that would resolve outside `root_dir`
+/// ([`relative_symlink_stays_inside`]).
 pub fn safe_symlink(root_dir: &Path, rel_path: &str, target: &str) -> VfsResult<()> {
     let norm = normalize_vpath(rel_path)?;
     if norm.is_empty() {
         return Err(VfsError::InvalidPath("cannot symlink root".into()));
     }
-    if target.is_empty() || target.starts_with('/') || target.split('/').any(|s| s == "..") {
-        return Err(VfsError::SymlinkEscape(target.to_string()));
+    if !relative_symlink_stays_inside(&norm, target) {
+        return Err(VfsError::SymlinkEscape(format!("{norm} -> {target}")));
     }
     #[cfg(unix)]
     {
@@ -855,11 +910,44 @@ pub fn safe_symlink(root_dir: &Path, rel_path: &str, target: &str) -> VfsResult<
         let (parent_fd, name) = open_parent_dir_nofollow(root_fd.as_raw_fd(), &norm, true)?;
         let cname = CString::new(name).map_err(|_| VfsError::InvalidPath(norm.clone()))?;
         let ctarget = CString::new(target).map_err(|_| VfsError::InvalidPath(target.into()))?;
-        unsafe {
-            let _ = libc::unlinkat(parent_fd.as_raw_fd(), cname.as_ptr(), 0);
-            if libc::symlinkat(ctarget.as_ptr(), parent_fd.as_raw_fd(), cname.as_ptr()) != 0 {
-                return Err(VfsError::Io(std::io::Error::last_os_error()));
+        // Create under a unique temp name in the pinned parent, then `renameat` over the
+        // destination, so a failure never removes what was there before. `renameat` replaces
+        // a file or link atomically and fails on a directory.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LINK_SEQ: AtomicU64 = AtomicU64::new(1);
+        let pfd = parent_fd.as_raw_fd();
+        let mut created: Option<CString> = None;
+        for _ in 0..16 {
+            let seq = LINK_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut rnd = [0u8; 8];
+            let _ = File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut rnd));
+            let tmp = format!(
+                ".verso-lnk-{}-{:016x}",
+                std::process::id(),
+                u64::from_le_bytes(rnd) ^ seq
+            );
+            let ctmp = CString::new(tmp).map_err(|_| VfsError::InvalidPath(norm.clone()))?;
+            if unsafe { libc::symlinkat(ctarget.as_ptr(), pfd, ctmp.as_ptr()) } == 0 {
+                created = Some(ctmp);
+                break;
             }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EEXIST) {
+                return Err(VfsError::Io(err));
+            }
+        }
+        let ctmp = created.ok_or_else(|| {
+            VfsError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to create unique temp symlink",
+            ))
+        })?;
+        if unsafe { libc::renameat(pfd, ctmp.as_ptr(), pfd, cname.as_ptr()) } != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                let _ = libc::unlinkat(pfd, ctmp.as_ptr(), 0);
+            }
+            return Err(VfsError::Io(err));
         }
         Ok(())
     }
@@ -871,6 +959,173 @@ pub fn safe_symlink(root_dir: &Path, rel_path: &str, target: &str) -> VfsResult<
             "symlink creation requires unix",
         )))
     }
+}
+
+/// A path checked on the host for a symlink target, with the `(st_dev, st_ino)` of the
+/// entry if it exists.
+pub type VisitedPath = (String, Option<(u64, u64)>);
+
+/// Longest symlink target (in bytes) `commit` will publish.
+pub const MAX_LINK_TARGET_BYTES: usize = 1024;
+/// Most `/`-separated components a symlink target `commit` will publish may have.
+pub const MAX_LINK_TARGET_COMPONENTS: usize = 64;
+
+/// Host-side rule for publishing the relative symlink `link_rel -> target` under `root_dir`.
+///
+/// Deliberately simple: the target must be within the size limits and pass
+/// [`relative_symlink_stays_inside`]; then, on the real tree, every component before the
+/// last must be an existing real directory (checked with `fstatat(AT_SYMLINK_NOFOLLOW)` and
+/// opened with `O_NOFOLLOW`), and the last component must be missing or anything but a
+/// symlink. No symlink anywhere on the path is followed or allowed, so a link written by this
+/// check resolves exactly where the lexical rule says. Any inspection error is an error.
+/// Returns each checked root-relative path so callers can apply name and identity policy.
+#[cfg(unix)]
+pub fn check_link_target_on_host(
+    root_dir: &Path,
+    link_rel: &str,
+    target: &str,
+) -> VfsResult<Vec<VisitedPath>> {
+    use std::os::unix::io::AsRawFd;
+    if target.len() > MAX_LINK_TARGET_BYTES
+        || target.split('/').count() > MAX_LINK_TARGET_COMPONENTS
+    {
+        return Err(VfsError::InvalidPath(format!(
+            "symlink target exceeds the size limit ({MAX_LINK_TARGET_BYTES} bytes, {MAX_LINK_TARGET_COMPONENTS} components)"
+        )));
+    }
+    let norm = normalize_vpath(link_rel)?;
+    if !relative_symlink_stays_inside(&norm, target) {
+        return Err(VfsError::SymlinkEscape(format!("{norm} -> {target}")));
+    }
+    let parent = norm.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+    let resolved = normalize_vpath(&format!("{parent}/{target}"))
+        .map_err(|_| VfsError::SymlinkEscape(format!("{norm} -> {target}")))?;
+    if resolved.is_empty() {
+        return Ok(vec![(String::new(), None)]);
+    }
+    let comps: Vec<&str> = resolved.split('/').collect();
+    let mut cur = open_root_dir_existing(root_dir)?;
+    let mut visited = Vec::with_capacity(comps.len());
+    for (i, comp) in comps.iter().enumerate() {
+        let prefix = comps[..=i].join("/");
+        let last = i + 1 == comps.len();
+        let cname =
+            CString::new(comp.as_bytes()).map_err(|_| VfsError::InvalidPath(prefix.clone()))?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                cur.as_raw_fd(),
+                cname.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if last && err.raw_os_error() == Some(libc::ENOENT) {
+                visited.push((prefix, None));
+                return Ok(visited);
+            }
+            return Err(VfsError::SymlinkEscape(format!(
+                "cannot inspect '{prefix}' on the host: {err}"
+            )));
+        }
+        let kind = st.st_mode & libc::S_IFMT;
+        visited.push((prefix.clone(), Some((st.st_dev as u64, st.st_ino as u64))));
+        if kind == libc::S_IFLNK {
+            return Err(VfsError::SymlinkEscape(format!("'{prefix}' is a symlink")));
+        }
+        if last {
+            break;
+        }
+        if kind != libc::S_IFDIR {
+            return Err(VfsError::SymlinkEscape(format!(
+                "'{prefix}' is not an existing directory"
+            )));
+        }
+        let fd = unsafe {
+            libc::openat(
+                cur.as_raw_fd(),
+                cname.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(VfsError::SymlinkEscape(format!(
+                "cannot open '{prefix}' on the host: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        cur = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    Ok(visited)
+}
+
+/// `(st_dev, st_ino)` of `root_dir` and of every existing component of `rel_path` beneath
+/// it, walked without following links (`fstatat(AT_SYMLINK_NOFOLLOW)` + `openat(O_NOFOLLOW)`),
+/// plus whether the walk reached the final component. Stops at the first missing component
+/// or non-directory; any other inspection error is returned. Used to compare destinations
+/// with denied host paths by file identity, which also catches spellings the filesystem
+/// treats as equal (APFS Unicode normalization, case).
+#[cfg(unix)]
+pub fn existing_component_ids(
+    root_dir: &Path,
+    rel_path: &str,
+) -> VfsResult<(Vec<(u64, u64)>, bool)> {
+    use std::os::unix::io::AsRawFd;
+    let norm = normalize_vpath(rel_path)?;
+    let root_fd = match open_root_dir_existing(root_dir) {
+        Ok(fd) => fd,
+        Err(VfsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), false));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut ids = Vec::new();
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(root_fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(VfsError::Io(std::io::Error::last_os_error()));
+    }
+    ids.push((st.st_dev as u64, st.st_ino as u64));
+    let mut cur = root_fd;
+    let comps: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    for (i, seg) in comps.iter().enumerate() {
+        let cname = CString::new(*seg).map_err(|_| VfsError::InvalidPath(norm.clone()))?;
+        let rc = unsafe {
+            libc::fstatat(
+                cur.as_raw_fd(),
+                cname.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok((ids, false));
+            }
+            return Err(VfsError::Io(err));
+        }
+        ids.push((st.st_dev as u64, st.st_ino as u64));
+        if i + 1 == comps.len() {
+            return Ok((ids, true));
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Ok((ids, false));
+        }
+        let fd = unsafe {
+            libc::openat(
+                cur.as_raw_fd(),
+                cname.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(VfsError::Io(std::io::Error::last_os_error()));
+        }
+        cur = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    Ok((ids, comps.is_empty()))
 }
 
 /// Safely unlink a file or recursively remove a directory strictly beneath `root_dir` without following symlinks.

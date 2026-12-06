@@ -93,7 +93,7 @@ PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests -v
 Requires Go 1.22+ (stdlib only), full `context.Context` support, race-free goroutine multiplexing, and `errors.Is`/`errors.As` error types (`*RPCError`, `ErrClosed`, `ErrBinaryNotFound`).
 
 ```bash
-go get github.com/TheFreeIntelligenceCompany/verso/sdks/go@v0.1.1
+go get github.com/TheFreeIntelligenceCompany/verso/sdks/go@v0.1.2
 ```
 
 ```go

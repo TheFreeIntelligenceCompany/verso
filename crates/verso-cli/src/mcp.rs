@@ -1455,6 +1455,7 @@ fn handle_fast_tool(
                 .map_err(|e| e.to_string())?;
             let sid = sb.id().to_string();
             let mount = sb.virtual_mount_path().map(|p| p.display().to_string());
+            let quarantined = sb.quarantined_symlinks();
             let sessions = sb.sessions_handle();
             sandboxes.lock().unwrap_or_else(|e| e.into_inner()).insert(
                 sid.clone(),
@@ -1465,7 +1466,7 @@ fn handle_fast_tool(
                     inflight_ops: AtomicUsize::new(0),
                 }),
             );
-            Ok(json!({ "sandbox_id": sid, "virtual_mount": mount }))
+            Ok(json!({ "sandbox_id": sid, "virtual_mount": mount, "quarantined": quarantined }))
         }
         "sandbox_spawn" => {
             let args: SandboxSpawnArgs = serde_json::from_value(arguments)
@@ -1651,11 +1652,11 @@ fn handle_fast_tool(
                     }
                 },
             };
-            let committed = with_live_sandbox(sandboxes, &args.sandbox_id, |sb| {
+            let report = with_live_sandbox(sandboxes, &args.sandbox_id, |sb| {
                 let _ = sb.sync_eager_workspace();
                 commit_sandbox_to_target(sb, &target_dir)
             })?;
-            Ok(json!({ "committed": committed }))
+            Ok(json!({ "committed": report.applied, "skipped": report.skipped }))
         }
         other => Err(format!("unknown tool '{other}'")),
     }

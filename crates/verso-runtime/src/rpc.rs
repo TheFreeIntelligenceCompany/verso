@@ -1226,11 +1226,11 @@ fn handle_fast_request(
             }
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
             let target_dir = req.target_dir.ok_or("missing target_dir")?;
-            let committed = with_live_sandbox(sandboxes, &sid, |sb| {
+            let report = with_live_sandbox(sandboxes, &sid, |sb| {
                 let _ = sb.sync_eager_workspace();
                 commit_sandbox_to_target(sb, &target_dir)
             })?;
-            Ok(json!({ "committed": committed }))
+            Ok(json!({ "committed": report.applied, "skipped": report.skipped }))
         }
         "ls" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
@@ -1318,6 +1318,7 @@ fn handle_fast_request(
                 .map_err(|e| e.to_string())?;
             let sid = sb.id().to_string();
             let mount = sb.virtual_mount_path().map(|p| p.display().to_string());
+            let quarantined = sb.quarantined_symlinks();
             let sessions = sb.sessions_handle();
             sandboxes.lock().unwrap_or_else(|e| e.into_inner()).insert(
                 sid.clone(),
@@ -1328,7 +1329,7 @@ fn handle_fast_request(
                     inflight_ops: AtomicUsize::new(0),
                 }),
             );
-            Ok(json!({ "sandbox_id": sid, "virtual_mount": mount }))
+            Ok(json!({ "sandbox_id": sid, "virtual_mount": mount, "quarantined": quarantined }))
         }
         "spawn" => {
             let sid = req.sandbox_id.ok_or("missing sandbox_id")?;
@@ -1934,10 +1935,14 @@ pub fn check_commit_diff_deny_paths(
 
 /// Validate `raw_target_dir` and all overlay diff destinations against `sb.policy().fs.deny_paths`,
 /// then commit the sandbox overlay to the host directory via [`Sandbox::commit_to_host`].
-pub fn commit_sandbox_to_target(sb: &Sandbox, raw_target_dir: &str) -> Result<usize, String> {
+pub fn commit_sandbox_to_target(
+    sb: &Sandbox,
+    raw_target_dir: &str,
+) -> Result<verso_vfs::CommitReport, String> {
     let deny_paths = &sb.policy().fs.deny_paths;
     let target_canon = validate_commit_target_dir(raw_target_dir, deny_paths)?;
     let changes = sb.diff();
     check_commit_diff_deny_paths(&target_canon, &changes, deny_paths)?;
-    sb.commit_to_host(&target_canon).map_err(|e| e.to_string())
+    sb.commit_to_host_report(&target_canon)
+        .map_err(|e| e.to_string())
 }

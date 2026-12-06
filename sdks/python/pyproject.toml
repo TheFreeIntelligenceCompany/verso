@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "verso-sdk"
-version = "0.1.1"
+version = "0.1.2"
 description = "Zero-dependency Python SDK (and optional bundled CLI) for Verso OS sandboxes over `verso rpc`."
 readme = "README.md"
 requires-python = ">=3.10"

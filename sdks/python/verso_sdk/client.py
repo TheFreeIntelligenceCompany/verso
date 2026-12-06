@@ -135,6 +135,23 @@ class GrepMatch:
 
 
 @dataclass(frozen=True, slots=True)
+class SkippedSymlink:
+    """A symlink `commit` did not write to the host, with the reason."""
+
+    path: str
+    target: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class CommitReport:
+    """Result of `commit_report`: applied entries and symlinks left out."""
+
+    committed: int
+    skipped: list[SkippedSymlink]
+
+
+@dataclass(frozen=True, slots=True)
 class FileChange:
     """Single overlay change entry returned by `diff`."""
 
@@ -720,12 +737,17 @@ class VersoClient:
                 sec.to_wire() if isinstance(sec, SecretSpec) else dict(sec) for sec in secrets
             ]
         res = self.call("resume", **params)
-        return Sandbox(
+        sandbox = Sandbox(
             client=self,
             sandbox_id=str(res["sandbox_id"]),
             virtual_mount=res.get("virtual_mount"),
             base_dir=base_dir_str,
         )
+        sandbox.quarantined = [
+            SkippedSymlink(path=s["path"], target=s["target"], reason=s["reason"])
+            for s in res.get("quarantined") or []
+        ]
+        return sandbox
 
     def fork(self, sandbox_id: str) -> Sandbox:
         res = self.call("fork", sandbox_id=sandbox_id)
@@ -1023,8 +1045,17 @@ class VersoClient:
         return [self._parse_session_info(item) for item in res]
 
     def commit(self, sandbox_id: str, target_dir: str | os.PathLike[str]) -> int:
+        return self.commit_report(sandbox_id, target_dir).committed
+
+    def commit_report(
+        self, sandbox_id: str, target_dir: str | os.PathLike[str]
+    ) -> CommitReport:
         res = self.call("commit", sandbox_id=sandbox_id, target_dir=os.fspath(target_dir))
-        return int(res["committed"])
+        skipped = [
+            SkippedSymlink(path=s["path"], target=s["target"], reason=s["reason"])
+            for s in res.get("skipped", [])
+        ]
+        return CommitReport(committed=int(res["committed"]), skipped=skipped)
 
     def stats(self) -> RuntimeStats:
         res = self.call("stats")
@@ -1095,6 +1126,8 @@ class Sandbox:
         self.id = sandbox_id
         self.virtual_mount = virtual_mount
         self.base_dir = base_dir
+        # Set by `resume`: checkpoint symlinks left out because they are no longer allowed.
+        self.quarantined: list[SkippedSymlink] = []
 
     def __enter__(self) -> Sandbox:
         return self
@@ -1186,9 +1219,13 @@ class Sandbox:
         return self._client.ps(self.id)
 
     def commit(self, target_dir: str | os.PathLike[str] | None = None) -> int:
+        return self.commit_report(target_dir).committed
+
+    def commit_report(self, target_dir: str | os.PathLike[str] | None = None) -> CommitReport:
+        """Like `commit`, but also returns the symlinks that were not written."""
         resolved = target_dir if target_dir is not None else self.base_dir
         if resolved is None:
             raise VersoError(
                 "commit() requires target_dir when the sandbox was not created with base_dir"
             )
-        return self._client.commit(self.id, resolved)
+        return self._client.commit_report(self.id, resolved)

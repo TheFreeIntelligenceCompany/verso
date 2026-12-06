@@ -24,7 +24,7 @@ Verso is written in Rust (`edition = "2024"`, MSRV `1.89`) and is **100% harness
 
 > [!IMPORTANT]
 > **Pre-1.0 / Unaudited Status & Platform Caveats:**
-> Verso (`v0.1.1`) is pre-1.0 software and has **not** undergone an independent third-party human security audit.
+> Verso (`v0.1.2`) is pre-1.0 software and has **not** undergone an independent third-party human security audit.
 > - **macOS (`arm64`)** enforces precompiled Seatbelt + loopback NFSv3 confinement + native `<libproc.h>` process-tree physical memory (`ri_phys_footprint`) & PID watchdogs. macOS `x86_64` is not verified in CI.
 > - **Linux (`>= 5.13`, `>= 6.12` recommended for Landlock ABI v6)** enforces Landlock + Seccomp-BPF + user/net/ipc/uts namespaces, automatic unprivileged userns OverlayFS zero-repo-walk execution, and delegated cgroup v2 (`pids.max`, `memory.max`, `cgroup.kill`) when available.
 > - **Windows** enforces per-exec Win32 **AppContainer** filesystem/network isolation + race-free `CREATE_SUSPENDED` Job Object limits (with least-privilege Modify DACLs excluding `WRITE_DAC`/`WRITE_OWNER` and NTFS junction protection). Per-port loopback egress proxy confinement inside AppContainer fails closed rather than widening to unrestricted internet (see [SECURITY.md](SECURITY.md)).

@@ -482,6 +482,13 @@ func TestCommitGatedByDefaultAndAllowedWhenOptedIn(t *testing.T) {
 	if committed < 3 {
 		t.Fatalf("expected >= 3 committed changes, got %d", committed)
 	}
+	report, err := sbAllowed.CommitReport(ctx, "")
+	if err != nil {
+		t.Fatalf("CommitReport failed: %v", err)
+	}
+	if report.Committed < 3 || report.Skipped == nil || len(report.Skipped) != 0 {
+		t.Fatalf("unexpected commit report: %+v", report)
+	}
 
 	gotKeep, _ = os.ReadFile(filepath.Join(baseDir, "keep.txt"))
 	if string(gotKeep) != "v2\n" {
@@ -705,6 +712,9 @@ func TestBinaryIOStreamingSessionsAndCrossRestartCheckpoint(t *testing.T) {
 	resumed, err := client2.Resume(ctx, ckptDir, "")
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
+	}
+	if q := resumed.Quarantined(); q == nil || len(q) != 0 {
+		t.Fatalf("Quarantined: want empty non-nil slice, got %#v", q)
 	}
 	resumedBytes, err := resumed.ReadBytes(ctx, "blob.bin")
 	if err != nil {
