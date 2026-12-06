@@ -4,7 +4,7 @@ description: Run commands, tests, dev servers, and multi-turn coding tasks insid
 license: MIT
 compatibility: macOS (Seatbelt + NFSv3), Linux (Landlock + Seccomp + namespaces + OverlayFS + cgroup v2), Windows (AppContainer + Job Objects); requires the `verso` binary on PATH.
 metadata:
-  version: "0.1.1"
+  version: "0.1.2"
   repository: "https://github.com/TheFreeIntelligenceCompany/verso"
 ---
 

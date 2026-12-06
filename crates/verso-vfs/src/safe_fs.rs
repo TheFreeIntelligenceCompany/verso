@@ -838,15 +838,56 @@ pub fn safe_readlink(root_dir: &Path, rel_path: &str) -> VfsResult<String> {
     }
 }
 
-/// Safely create a strictly-relative symlink beneath `root_dir` anchored via `openat(..., O_NOFOLLOW)`
-/// + `symlinkat`, refusing intermediate symlinks or absolute/`..` targets.
+/// Returns `true` if the relative symlink `target`, stored at root-relative `link_rel`,
+/// resolves inside the root.
+///
+/// Rule: `..` may appear only as a leading prefix, and there may be no more leading `..`
+/// than the link's parent directory is deep. Leading `..` climbs real directories (link
+/// parents are opened with `O_NOFOLLOW`), and the remaining components only descend.
+/// A `..` after a normal component is refused because that component may itself be a
+/// symlink, and real `..` resolution then differs from the lexical one (`d/y -> x/..`
+/// where `d/x -> ..` would climb above the root). Since every link inside the root obeys
+/// this rule, chains of links stay inside too.
+pub fn relative_symlink_stays_inside(link_rel: &str, target: &str) -> bool {
+    // Backslashes are refused so a Windows-style `..\\..` can never pass as one component.
+    if target.is_empty()
+        || target.starts_with('/')
+        || target.contains('\0')
+        || target.contains('\\')
+    {
+        return false;
+    }
+    let Ok(norm) = normalize_vpath(link_rel) else {
+        return false;
+    };
+    if norm.is_empty() {
+        return false;
+    }
+    let parent_depth = norm.split('/').count() - 1;
+    let mut ups = 0usize;
+    let mut descended = false;
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." if descended => return false,
+            ".." => ups += 1,
+            _ => descended = true,
+        }
+    }
+    ups <= parent_depth
+}
+
+/// Safely create a relative symlink beneath `root_dir`: the parent is opened with
+/// `openat(..., O_NOFOLLOW)` and the link created with `symlinkat`. Refuses intermediate
+/// symlinks, absolute targets, and targets that would resolve outside `root_dir`
+/// ([`relative_symlink_stays_inside`]).
 pub fn safe_symlink(root_dir: &Path, rel_path: &str, target: &str) -> VfsResult<()> {
     let norm = normalize_vpath(rel_path)?;
     if norm.is_empty() {
         return Err(VfsError::InvalidPath("cannot symlink root".into()));
     }
-    if target.is_empty() || target.starts_with('/') || target.split('/').any(|s| s == "..") {
-        return Err(VfsError::SymlinkEscape(target.to_string()));
+    if !relative_symlink_stays_inside(&norm, target) {
+        return Err(VfsError::SymlinkEscape(format!("{norm} -> {target}")));
     }
     #[cfg(unix)]
     {

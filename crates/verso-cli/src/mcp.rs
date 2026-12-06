@@ -1651,11 +1651,11 @@ fn handle_fast_tool(
                     }
                 },
             };
-            let committed = with_live_sandbox(sandboxes, &args.sandbox_id, |sb| {
+            let report = with_live_sandbox(sandboxes, &args.sandbox_id, |sb| {
                 let _ = sb.sync_eager_workspace();
                 commit_sandbox_to_target(sb, &target_dir)
             })?;
-            Ok(json!({ "committed": committed }))
+            Ok(json!({ "committed": report.applied, "skipped": report.skipped }))
         }
         other => Err(format!("unknown tool '{other}'")),
     }

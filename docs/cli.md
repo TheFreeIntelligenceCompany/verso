@@ -101,7 +101,7 @@ verso run [OPTIONS] -- <COMMAND> [ARGS...]
 | `--stream` | `false` | Stream child `stdout`/`stderr` live as chunks arrive instead of buffering until exit. |
 | `--strip-ansi` | `false` | Strips ANSI CSI, OSC (including OSC 52 clipboard hijack), DCS/APC/PM/SOS, UTF-8 C1 controls, DEL (`0x7F`), and C0 control bytes from stdout/stderr before printing. |
 | `-D, --diff` | `false` | Prints structured filesystem changes (`Created` / `Modified` / `Deleted`, path, size) to `stderr` after execution. |
-| `-c, --commit` | `false` | If exit code is `0` (and not timed out/interrupted) and `--dir <PATH>` was provided, commits overlay changes back to `<PATH>` via confused-deputy-proof `safe_fs` (rejects symlinks & deferred-exec paths unless `--allow-deferred-exec`). Prints a skip notice on non-zero exit. |
+| `-c, --commit` | `false` | If exit code is `0` (and not timed out/interrupted) and `--dir <PATH>` was provided, commits overlay changes back to `<PATH>` via confused-deputy-proof `safe_fs` (refuses deferred-exec paths unless `--allow-deferred-exec`; writes relative symlinks that resolve inside `<PATH>` and skips, with a stderr notice, absolute or escaping ones). Prints a skip notice on non-zero exit. |
 | `-j, --json` | `false` | Emits structured JSON (`exit_code`, `timed_out`, `limit_exceeded`, `duration_ms`, `truncated`, `stdout`, `stderr`, `diff`, `committed`) to `stdout` instead of raw child output. |
 | `-v, --verbose` | `false` | Prints sandbox tier, mode, duration, exit code, and truncation summary to `stderr`. |
 

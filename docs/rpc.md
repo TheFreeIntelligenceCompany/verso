@@ -238,7 +238,9 @@ Run long-lived background services, dev/preview servers, or interactive shells/P
 - **`wait`** *(Concurrent)*: `{"id": 25, "op": "wait", "sandbox_id": "sb-1", "session_id": "sess-1", "timeout_ms": 5000}` -> `SessionInfo` (`session_id`, `pid`, `pty`, `running`, `exit_code`, `timed_out`, `limit_exceeded`, `stdout`, `stderr`, `truncated`, `duration_ms`)
 - **`ps`**: `{"id": 26, "op": "ps", "sandbox_id": "sb-1"}` -> Array of `SessionInfo`
 
-> **Commit Gating:** `commit` writes overlay changes to `target_dir` (`{"committed": <usize>}`) **only** when `verso rpc` is started with `--allow-commit`; otherwise it fails closed. All host commits enforce symlink rejection, `..` rejection, `deny_paths`, and deferred-exec guards (unless `allow_deferred_exec_paths: true`).
+> **Commit Gating:** `commit` writes overlay changes to `target_dir` **only** when `verso rpc` is started with `--allow-commit`; otherwise it fails closed. All host commits enforce `deny_paths` and deferred-exec guards (unless `allow_deferred_exec_paths: true`); a violation fails the whole commit before anything is written.
+>
+> **Commit result:** `{"committed": <usize>, "skipped": [{"path": "venv/bin/python3", "target": "/opt/homebrew/bin/python3", "reason": "symlink target is absolute or resolves outside the target directory"}]}`. Relative symlinks that resolve inside `target_dir` (e.g. `node_modules/.bin/*`) are re-checked on the host and written as symlinks. Absolute or escaping symlinks are never written to the host; they are listed in `skipped` and the rest of the commit still applies. `skipped` is `[]` when nothing was left out. See [vfs.md](vfs.md) for the exact rule.
 
 ---
 

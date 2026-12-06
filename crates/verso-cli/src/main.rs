@@ -131,7 +131,8 @@ OUTPUT & COMMIT:
   -D, --diff                Print changed file paths, kinds (Created/Modified/Deleted), and byte
                             sizes to stderr after execution
   -c, --commit              Atomically & symlink-safely commit overlay changes back to --dir on
-                            exit code 0 (requires --dir; rejects symlinks & deferred-exec paths)
+                            exit code 0 (requires --dir; refuses deferred-exec paths; skips and
+                            reports symlinks that are absolute or resolve outside --dir)
   --strip-ansi              Strip ANSI/CSI/OSC (incl. OSC 52) and C0 control bytes (incl. NUL)
                             from stdout/stderr before printing
   -j, --json                Emit structured JSON result (exit_code, stdout, stderr, diff,
@@ -235,7 +236,8 @@ OPERATIONS (26) & RESULT SHAPES:
   snapshot   -> {{"snapshot": "<name>", "created_at_secs": u64}}  (req: `sandbox_id`, `snapshot`)
   restore    -> {{"restored": true}}                    (req: `sandbox_id`, `snapshot`)
   diff       -> [{{"path","kind","file_type","size"}}]  (req: `sandbox_id`)
-  commit     -> {{"committed": <usize>}}                (req: `sandbox_id`, `target_dir`; requires
+  commit     -> {{"committed": <usize>, "skipped": [{{"path","target","reason"}}]}}
+                (req: `sandbox_id`, `target_dir`; requires
                 `--allow-commit` flag; symlink-safe atomic commit respecting deny paths)
   checkpoint -> {{"checkpoint_dir","sandbox_id","saved_at_secs","schema_version"}}
                 (req: `sandbox_id`, `checkpoint_dir`; atomic SHA-256 disk checkpoint, never saves secrets)
@@ -1781,8 +1783,15 @@ fn cmd_run(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if commit {
         if out.success() && !verso_sys::process::is_interrupted() {
             if let Some(ref target) = dir {
-                let n = sb.commit_to_host(target)?;
+                let report = sb.commit_to_host_report(target)?;
+                let n = report.applied;
                 committed_count = Some(n);
+                for s in &report.skipped {
+                    eprintln!(
+                        "[verso skipped symlink {} -> {}: {}]",
+                        s.path, s.target, s.reason
+                    );
+                }
                 if !as_json {
                     eprintln!("[verso committed {n} changes to {}]", target.display());
                 }

@@ -14,9 +14,10 @@ pub use nfsv3::{LoopbackNfsServer, MultiplexedNfsMount, NfsMount};
 pub use ptree::PersistentMap;
 pub use store::{BlobHash, BlobStore};
 pub use vfs::{
-    CHECKPOINT_SCHEMA_VERSION, ChangeKind, DirEntry, FileChange, FileType, GrepMatch, OverlayEntry,
-    VfsCheckpointEntry, VfsCheckpointManifest, VfsCheckpointSnapshot, VfsError, VfsMetadata,
-    VfsResult, VfsSnapshot, VirtualFs, normalize_vpath,
+    CHECKPOINT_SCHEMA_VERSION, ChangeKind, CommitReport, DirEntry, FileChange, FileType, GrepMatch,
+    OverlayEntry, SkippedCommitEntry, VfsCheckpointEntry, VfsCheckpointManifest,
+    VfsCheckpointSnapshot, VfsError, VfsMetadata, VfsResult, VfsSnapshot, VirtualFs,
+    normalize_vpath,
 };
 
 #[cfg(test)]
@@ -144,6 +145,155 @@ mod tests {
             vfs.symlink("leak2", "../../.ssh/id_rsa"),
             Err(VfsError::SymlinkEscape(_))
         ));
+    }
+
+    #[test]
+    fn in_root_relative_symlinks_are_allowed_and_escapes_refused() {
+        let store = Arc::new(BlobStore::new());
+        let mut vfs = VirtualFs::empty(store);
+
+        // npm `node_modules/.bin` and venv-style links stay inside the root.
+        vfs.symlink("node_modules/.bin/is-number", "../is-number/index.js")
+            .unwrap();
+        vfs.symlink("venv/lib64", "lib").unwrap();
+        vfs.symlink("a/b/up2", "../../c/./d").unwrap();
+        vfs.symlink("a/b/root", "../..").unwrap();
+        assert_eq!(
+            vfs.readlink("node_modules/.bin/is-number").unwrap(),
+            "../is-number/index.js"
+        );
+
+        // Escapes: too many `..`, `..` after a normal component (which can climb
+        // out through another in-root link), and absolute targets without a grant.
+        for (link, target) in [
+            ("a/up3", "../../c"),
+            ("top", ".."),
+            ("deep/d1/d2/y", "x/.."),
+            ("a/b/z", "../c/../../.."),
+            ("leak", "/etc/passwd"),
+            ("leak2", "../../.ssh/id_rsa"),
+            ("empty", ""),
+            ("a/b/win", "..\\..\\..\\x"),
+        ] {
+            assert!(
+                matches!(vfs.symlink(link, target), Err(VfsError::SymlinkEscape(_))),
+                "{link} -> {target} must be refused"
+            );
+        }
+
+        // Absolute targets are allowed only inside read-only granted roots.
+        vfs.set_absolute_symlink_roots(vec![std::path::PathBuf::from("/opt/homebrew")]);
+        vfs.symlink("venv/bin/python3", "/opt/homebrew/bin/python3")
+            .unwrap();
+        for target in [
+            "/opt/homebrew/../../etc/passwd",
+            "/opt/homebrewx/bin/python3",
+            "/opt",
+            "/etc/passwd",
+        ] {
+            assert!(
+                matches!(
+                    vfs.symlink("venv/bin/bad", target),
+                    Err(VfsError::SymlinkEscape(_))
+                ),
+                "absolute target {target} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn commit_writes_in_root_symlinks_and_reports_skipped_ones() {
+        let base = std::env::temp_dir().join(format!("verso-commit-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let store = Arc::new(BlobStore::new());
+        let mut vfs = VirtualFs::layered_over(&base, store, Vec::<String>::new()).unwrap();
+        vfs.set_absolute_symlink_roots(vec![std::path::PathBuf::from("/usr")]);
+
+        vfs.write_bytes("node_modules/is-number/index.js", b"module.exports = 1;\n")
+            .unwrap();
+        vfs.symlink("node_modules/.bin/is-number", "../is-number/index.js")
+            .unwrap();
+        vfs.symlink("venv/bin/python3", "/usr/bin/python3").unwrap();
+        vfs.write_bytes("after.txt", b"written after the links")
+            .unwrap();
+
+        let report = vfs.commit_to_host_report(&base).unwrap();
+        assert_eq!(
+            std::fs::read_link(base.join("node_modules/.bin/is-number")).unwrap(),
+            std::path::PathBuf::from("../is-number/index.js")
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("node_modules/.bin/is-number")).unwrap(),
+            "module.exports = 1;\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("after.txt")).unwrap(),
+            "written after the links"
+        );
+        // Absolute links never reach the host; they are reported, not fatal.
+        assert!(std::fs::symlink_metadata(base.join("venv/bin/python3")).is_err());
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        assert_eq!(report.skipped[0].path, "venv/bin/python3");
+        assert_eq!(report.skipped[0].target, "/usr/bin/python3");
+        assert!(!report.skipped[0].reason.is_empty());
+        assert!(report.applied >= 3);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn safe_symlink_rechecks_target_against_link_location() {
+        let base = std::env::temp_dir().join(format!("verso-safe-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        safe_fs::safe_symlink(&base, "a/b/ok", "../../top.txt").unwrap();
+        assert_eq!(
+            std::fs::read_link(base.join("a/b/ok")).unwrap(),
+            std::path::PathBuf::from("../../top.txt")
+        );
+        for (link, target) in [
+            ("a/esc", "../../x"),
+            ("a/mid", "b/../../.."),
+            ("abs", "/etc/passwd"),
+        ] {
+            assert!(
+                matches!(
+                    safe_fs::safe_symlink(&base, link, target),
+                    Err(VfsError::SymlinkEscape(_))
+                ),
+                "{link} -> {target} must be refused on the host"
+            );
+            assert!(std::fs::symlink_metadata(base.join(link)).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn checkpoint_round_trips_in_root_symlinks() {
+        let dir = std::env::temp_dir().join(format!("verso-ckpt-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(BlobStore::new());
+        let mut vfs = VirtualFs::empty(Arc::clone(&store));
+        vfs.symlink("node_modules/.bin/x", "../x/cli.js").unwrap();
+        vfs.save_checkpoint_to_dir(&dir).unwrap();
+        let loaded = VirtualFs::load_checkpoint_from_dir(
+            &dir,
+            store,
+            Vec::<String>::new(),
+            Vec::new(),
+            false,
+            true,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.readlink("node_modules/.bin/x").unwrap(),
+            "../x/cli.js"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

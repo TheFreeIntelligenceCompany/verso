@@ -118,6 +118,23 @@ pub struct FileChange {
     pub size: u64,
 }
 
+/// Result of [`VirtualFs::commit_to_host_report`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CommitReport {
+    /// Overlay entries written to the host (whiteouts, directories, files, symlinks).
+    pub applied: usize,
+    /// Symlinks left out of the commit, with the reason.
+    pub skipped: Vec<SkippedCommitEntry>,
+}
+
+/// A symlink that `commit_to_host_report` did not write to the host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkippedCommitEntry {
+    pub path: String,
+    pub target: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrepMatch {
     pub path: String,
@@ -287,6 +304,8 @@ pub struct VirtualFs {
     snapshots: PersistentMap<String, VfsSnapshot>,
     allow_deferred_exec_paths: bool,
     reject_symlink_writes: bool,
+    /// Host paths an absolute symlink target may point into (read-only grants).
+    absolute_symlink_roots: Arc<Vec<PathBuf>>,
 }
 
 impl VirtualFs {
@@ -302,6 +321,7 @@ impl VirtualFs {
             snapshots: PersistentMap::new(),
             allow_deferred_exec_paths: false,
             reject_symlink_writes: true,
+            absolute_symlink_roots: Arc::new(Vec::new()),
         }
     }
 
@@ -328,12 +348,53 @@ impl VirtualFs {
             snapshots: PersistentMap::new(),
             allow_deferred_exec_paths: false,
             reject_symlink_writes: true,
+            absolute_symlink_roots: Arc::new(Vec::new()),
         })
     }
 
     pub fn set_security_flags(&mut self, allow_deferred_exec: bool, reject_symlink_writes: bool) {
         self.allow_deferred_exec_paths = allow_deferred_exec;
         self.reject_symlink_writes = reject_symlink_writes;
+    }
+
+    /// Set the read-only host paths an in-sandbox absolute symlink may point into
+    /// (e.g. `/opt/homebrew` so a venv can link to its interpreter). Empty by default.
+    /// Absolute links are never written to the host by `commit_to_host`.
+    pub fn set_absolute_symlink_roots(&mut self, roots: Vec<PathBuf>) {
+        self.absolute_symlink_roots = Arc::new(roots);
+    }
+
+    /// Check whether a symlink `norm -> target` may be recorded under the current policy:
+    /// relative targets must resolve inside the root
+    /// ([`safe_fs::relative_symlink_stays_inside`]); absolute targets must be free of
+    /// `.`/`..` components, lie under an absolute-symlink root, and not touch `deny_paths`.
+    pub fn check_symlink_target(&self, norm: &str, target: &str) -> VfsResult<()> {
+        if target.contains('\0') {
+            return Err(VfsError::InvalidPath(format!("{norm} -> <NUL>")));
+        }
+        if !self.reject_symlink_writes {
+            return Ok(());
+        }
+        let ok = if target.starts_with('/') {
+            let t = Path::new(target);
+            t.components()
+                .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+                && !target.split('/').any(|s| s == "." || s == "..")
+                && self
+                    .absolute_symlink_roots
+                    .iter()
+                    .any(|root| root.is_absolute() && t.starts_with(root) && t != root)
+                && !self.deny_paths.iter().any(|deny| {
+                    Self::path_starts_with_policy(t, deny) || Self::path_starts_with_policy(deny, t)
+                })
+        } else {
+            safe_fs::relative_symlink_stays_inside(norm, target)
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(VfsError::SymlinkEscape(format!("{norm} -> {target}")))
+        }
     }
 
     /// Returns `true` if deferred host-execution paths (e.g. `.git/hooks`, `.bashrc`) are permitted.
@@ -1051,12 +1112,7 @@ impl VirtualFs {
             return Err(VfsError::IsADirectory(norm));
         }
         let target = target.into();
-        if self.reject_symlink_writes {
-            // Reject absolute symlinks or parent-escaping symlinks that could target host paths!
-            if target.starts_with('/') || target.contains("..") {
-                return Err(VfsError::SymlinkEscape(format!("{norm} -> {target}")));
-            }
-        }
+        self.check_symlink_target(&norm, &target)?;
         self.ensure_parents(&norm)?;
         self.record_overlay(
             norm,
@@ -1509,10 +1565,19 @@ impl VirtualFs {
     }
 
     /// Confused-deputy-proof commit of the sandbox's overlay diff onto a target host directory.
+    /// Returns the number of applied entries; see [`VirtualFs::commit_to_host_report`].
+    pub fn commit_to_host(&self, target_dir: &Path) -> VfsResult<usize> {
+        Ok(self.commit_to_host_report(target_dir)?.applied)
+    }
+
+    /// Confused-deputy-proof commit of the sandbox's overlay diff onto a target host directory.
     ///
     /// Uses descriptor-relative `safe_fs` (`openat` + `O_NOFOLLOW`) and refuses deferred-exec
-    /// paths and symlink escapes!
-    pub fn commit_to_host(&self, target_dir: &Path) -> VfsResult<usize> {
+    /// paths. Relative symlinks that resolve inside `target_dir` are re-checked on the host and
+    /// created with `symlinkat` under an `O_NOFOLLOW` parent; every other symlink (absolute,
+    /// escaping, or failing to create) is left out and listed in [`CommitReport::skipped`]
+    /// instead of failing the whole commit.
+    pub fn commit_to_host_report(&self, target_dir: &Path) -> VfsResult<CommitReport> {
         let mut entries = self.overlay.entries();
         entries.sort_by(|a, b| a.0.cmp(b.0));
 
@@ -1549,18 +1614,10 @@ impl VirtualFs {
                     )));
                 }
             }
-            match entry {
-                OverlayEntry::File { hash, .. } => {
-                    if self.store.get(hash).is_none() {
-                        return Err(VfsError::NotFound(format!("missing CAS blob for '{rel}'")));
-                    }
-                }
-                OverlayEntry::Symlink { target, .. } if self.reject_symlink_writes => {
-                    return Err(VfsError::SymlinkEscape(format!(
-                        "refusing to commit symlink {rel} -> {target}"
-                    )));
-                }
-                _ => {}
+            if let OverlayEntry::File { hash, .. } = entry
+                && self.store.get(hash).is_none()
+            {
+                return Err(VfsError::NotFound(format!("missing CAS blob for '{rel}'")));
             }
         }
 
@@ -1590,6 +1647,7 @@ impl VirtualFs {
         // 2) Directories (including `opaque` replacements, shortest-first)
         // 3) Regular files & symlinks
         let mut applied = 0usize;
+        let mut skipped = Vec::new();
         for (rel, entry) in &entries {
             if matches!(entry, OverlayEntry::Whiteout) {
                 safe_fs::safe_remove_entry(target_dir, rel)?;
@@ -1616,12 +1674,24 @@ impl VirtualFs {
                     applied += 1;
                 }
                 OverlayEntry::Symlink { target, .. } => {
-                    safe_fs::safe_symlink(target_dir, rel, target)?;
-                    applied += 1;
+                    // `safe_symlink` re-checks the target against `target_dir` on the host.
+                    match safe_fs::safe_symlink(target_dir, rel, target) {
+                        Ok(()) => applied += 1,
+                        Err(e) => skipped.push(SkippedCommitEntry {
+                            path: rel.clone(),
+                            target: target.clone(),
+                            reason: match e {
+                                VfsError::SymlinkEscape(_) => {
+                                    "symlink target is absolute or resolves outside the target directory".to_string()
+                                }
+                                other => other.to_string(),
+                            },
+                        }),
+                    }
                 }
             }
         }
-        Ok(applied)
+        Ok(CommitReport { applied, skipped })
     }
 
     /// Persist this `VirtualFs` (live CoW overlay + all snapshots + content-addressed blobs)
@@ -1692,6 +1762,7 @@ impl VirtualFs {
     /// Fail-closed loader restoring a `VirtualFs` from a checkpoint directory produced by
     /// [`VirtualFs::save_checkpoint_to_dir`]. Verifies schema version, path normalization,
     /// deferred-exec / symlink / FIFO guards, file size caps, and SHA-256 integrity of every blob.
+    #[allow(clippy::too_many_arguments)]
     pub fn load_checkpoint_from_dir(
         dir: &Path,
         store: Arc<BlobStore>,
@@ -1700,6 +1771,7 @@ impl VirtualFs {
         allow_deferred_exec_paths: bool,
         reject_symlink_writes: bool,
         override_base_dir: Option<PathBuf>,
+        absolute_symlink_roots: Vec<PathBuf>,
     ) -> VfsResult<Self> {
         const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
         const MAX_ENTRIES: usize = 262_144;
@@ -1756,6 +1828,7 @@ impl VirtualFs {
         vfs.deny_paths = Arc::new(deny_paths);
         vfs.allow_deferred_exec_paths = allow_deferred_exec_paths;
         vfs.reject_symlink_writes = reject_symlink_writes;
+        vfs.absolute_symlink_roots = Arc::new(absolute_symlink_roots);
 
         let mut verified_hashes: HashSet<BlobHash> = HashSet::new();
         type DecodedOverlay = (
@@ -1849,16 +1922,11 @@ impl VirtualFs {
                             opaque: *opaque,
                         },
                         VfsCheckpointEntry::Symlink { target, mtime_secs } => {
-                            if reject_symlink_writes {
-                                return Err(VfsError::SymlinkEscape(format!(
+                            vfs.check_symlink_target(&norm, target).map_err(|_| {
+                                VfsError::SymlinkEscape(format!(
                                     "checkpoint contains symlink '{norm}' -> '{target}' blocked by policy"
-                                )));
-                            }
-                            if target.contains('\0') {
-                                return Err(VfsError::InvalidPath(format!(
-                                    "checkpoint symlink '{norm}' contains NUL"
-                                )));
-                            }
+                                ))
+                            })?;
                             OverlayEntry::Symlink {
                                 target: target.clone(),
                                 mtime_secs: *mtime_secs,
