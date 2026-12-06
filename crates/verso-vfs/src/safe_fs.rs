@@ -849,7 +849,7 @@ pub fn safe_readlink(root_dir: &Path, rel_path: &str) -> VfsResult<String> {
 /// where `d/x -> ..` would climb above the root). Since every link inside the root obeys
 /// this rule, chains of links stay inside too.
 pub fn relative_symlink_stays_inside(link_rel: &str, target: &str) -> bool {
-    // Backslashes are refused so a Windows-style `..\\..` can never pass as one component.
+    // Backslashes are refused so a Windows-style `..\..` can never pass as one component.
     if target.is_empty()
         || target.starts_with('/')
         || target.contains('\0')
