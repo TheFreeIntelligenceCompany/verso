@@ -894,6 +894,12 @@ impl Sandbox {
         Ok(self.vfs.read().unwrap().commit_to_host(target_dir)?)
     }
 
+    /// Symlinks dropped while resuming from a checkpoint because they no longer pass the
+    /// symlink check (see [`verso_vfs::VirtualFs::quarantined_symlinks`]).
+    pub fn quarantined_symlinks(&self) -> Vec<verso_vfs::SkippedCommitEntry> {
+        self.vfs.read().unwrap().quarantined_symlinks().to_vec()
+    }
+
     /// Like [`Sandbox::commit_to_host`], but also lists symlinks left out of the commit.
     pub fn commit_to_host_report(
         &self,

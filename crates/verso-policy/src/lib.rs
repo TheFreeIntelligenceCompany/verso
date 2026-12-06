@@ -237,6 +237,27 @@ fn fold_path_for_security_check(norm_vpath: &str) -> String {
 /// trap (e.g. `.git` indirection files, `.git/hooks/*`, `.git/config*`, `.git/commondir`,
 /// `.git/modules/**`, `.git/worktrees/**`, `.vscode/tasks.json`, shell init files)
 /// that could execute arbitrary code unsandboxed on the host if later committed or opened.
+/// `true` if `norm_vpath` is a deferred-exec path or a directory that would contain one
+/// (e.g. `.vscode`, whose `tasks.json` is protected). A symlink at such a path would let
+/// unprotected content appear at a protected pathname, so links there are refused.
+pub fn is_deferred_exec_path_or_ancestor(norm_vpath: &str) -> bool {
+    const PROTECTED_CHILDREN: &[&str] = &[
+        "config",
+        "config.worktree",
+        "commondir",
+        "hooks",
+        "modules",
+        "worktrees",
+        "tasks.json",
+        "settings.json",
+        "launch.json",
+    ];
+    is_deferred_exec_path(norm_vpath)
+        || PROTECTED_CHILDREN
+            .iter()
+            .any(|c| is_deferred_exec_path(&format!("{norm_vpath}/{c}")))
+}
+
 pub fn is_deferred_exec_path(norm_vpath: &str) -> bool {
     let lower = fold_path_for_security_check(norm_vpath);
     if lower.is_empty() {

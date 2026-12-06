@@ -135,6 +135,23 @@ class GrepMatch:
 
 
 @dataclass(frozen=True, slots=True)
+class SkippedSymlink:
+    """A symlink `commit` did not write to the host, with the reason."""
+
+    path: str
+    target: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class CommitReport:
+    """Result of `commit_report`: applied entries and symlinks left out."""
+
+    committed: int
+    skipped: list[SkippedSymlink]
+
+
+@dataclass(frozen=True, slots=True)
 class FileChange:
     """Single overlay change entry returned by `diff`."""
 
@@ -1023,8 +1040,17 @@ class VersoClient:
         return [self._parse_session_info(item) for item in res]
 
     def commit(self, sandbox_id: str, target_dir: str | os.PathLike[str]) -> int:
+        return self.commit_report(sandbox_id, target_dir).committed
+
+    def commit_report(
+        self, sandbox_id: str, target_dir: str | os.PathLike[str]
+    ) -> CommitReport:
         res = self.call("commit", sandbox_id=sandbox_id, target_dir=os.fspath(target_dir))
-        return int(res["committed"])
+        skipped = [
+            SkippedSymlink(path=s["path"], target=s["target"], reason=s["reason"])
+            for s in res.get("skipped", [])
+        ]
+        return CommitReport(committed=int(res["committed"]), skipped=skipped)
 
     def stats(self) -> RuntimeStats:
         res = self.call("stats")
@@ -1186,9 +1212,13 @@ class Sandbox:
         return self._client.ps(self.id)
 
     def commit(self, target_dir: str | os.PathLike[str] | None = None) -> int:
+        return self.commit_report(target_dir).committed
+
+    def commit_report(self, target_dir: str | os.PathLike[str] | None = None) -> CommitReport:
+        """Like `commit`, but also returns the symlinks that were not written."""
         resolved = target_dir if target_dir is not None else self.base_dir
         if resolved is None:
             raise VersoError(
                 "commit() requires target_dir when the sandbox was not created with base_dir"
             )
-        return self._client.commit(self.id, resolved)
+        return self._client.commit_report(self.id, resolved)

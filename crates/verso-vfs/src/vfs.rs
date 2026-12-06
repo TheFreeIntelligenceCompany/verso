@@ -118,6 +118,10 @@ pub struct FileChange {
     pub size: u64,
 }
 
+/// Checks a commit-relative path with a policy predicate against every suffix of the
+/// commit destination (see `commit_to_host_report`).
+type UnderTails<'a> = dyn Fn(&str, fn(&str) -> bool) -> bool + 'a;
+
 /// Result of [`VirtualFs::commit_to_host_report`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CommitReport {
@@ -306,6 +310,8 @@ pub struct VirtualFs {
     reject_symlink_writes: bool,
     /// Host paths an absolute symlink target may point into (read-only grants).
     absolute_symlink_roots: Arc<Vec<PathBuf>>,
+    /// Symlinks dropped while loading a checkpoint because they no longer pass the check.
+    quarantined_symlinks: Arc<Vec<SkippedCommitEntry>>,
 }
 
 impl VirtualFs {
@@ -322,6 +328,7 @@ impl VirtualFs {
             allow_deferred_exec_paths: false,
             reject_symlink_writes: true,
             absolute_symlink_roots: Arc::new(Vec::new()),
+            quarantined_symlinks: Arc::new(Vec::new()),
         }
     }
 
@@ -349,12 +356,20 @@ impl VirtualFs {
             allow_deferred_exec_paths: false,
             reject_symlink_writes: true,
             absolute_symlink_roots: Arc::new(Vec::new()),
+            quarantined_symlinks: Arc::new(Vec::new()),
         })
     }
 
     pub fn set_security_flags(&mut self, allow_deferred_exec: bool, reject_symlink_writes: bool) {
         self.allow_deferred_exec_paths = allow_deferred_exec;
         self.reject_symlink_writes = reject_symlink_writes;
+    }
+
+    /// Symlinks that `load_checkpoint_from_dir` dropped (replaced by a whiteout) because
+    /// they no longer pass [`VirtualFs::check_symlink_target`], e.g. an absolute link whose
+    /// read-only grant was stripped on resume. Snapshot entries name the snapshot in `reason`.
+    pub fn quarantined_symlinks(&self) -> &[SkippedCommitEntry] {
+        &self.quarantined_symlinks
     }
 
     /// Set the read-only host paths an in-sandbox absolute symlink may point into
@@ -367,10 +382,19 @@ impl VirtualFs {
     /// Check whether a symlink `norm -> target` may be recorded under the current policy:
     /// relative targets must resolve inside the root
     /// ([`safe_fs::relative_symlink_stays_inside`]); absolute targets must be free of
-    /// `.`/`..` components, lie under an absolute-symlink root, and not touch `deny_paths`.
+    /// `.`/`..` components, lie under (or equal) an absolute-symlink root, and not touch
+    /// `deny_paths`. Independently of `reject_symlink_writes`, a link may never sit at a
+    /// deferred-exec path or a directory that would contain one (e.g. `.vscode`), unless
+    /// `allow_deferred_exec_paths` is set.
     pub fn check_symlink_target(&self, norm: &str, target: &str) -> VfsResult<()> {
         if target.contains('\0') {
             return Err(VfsError::InvalidPath(format!("{norm} -> <NUL>")));
+        }
+        if !self.allow_deferred_exec_paths && verso_policy::is_deferred_exec_path_or_ancestor(norm)
+        {
+            return Err(VfsError::DeferredExecBlocked(format!(
+                "symlink at protected path or its parent: {norm}"
+            )));
         }
         if !self.reject_symlink_writes {
             return Ok(());
@@ -383,7 +407,7 @@ impl VirtualFs {
                 && self
                     .absolute_symlink_roots
                     .iter()
-                    .any(|root| root.is_absolute() && t.starts_with(root) && t != root)
+                    .any(|root| root.is_absolute() && t.starts_with(root))
                 && !self.deny_paths.iter().any(|deny| {
                     Self::path_starts_with_policy(t, deny) || Self::path_starts_with_policy(deny, t)
                 })
@@ -1581,8 +1605,42 @@ impl VirtualFs {
         let mut entries = self.overlay.entries();
         entries.sort_by(|a, b| a.0.cmp(b.0));
 
+        // Resolve links in the parent chain of `target_dir` (so an earlier committed link such
+        // as `repo/alias -> .git` cannot hide where we write) but never follow the final
+        // component (`open_root_dir` refuses a symlinked root). Every later step uses `root`.
+        let root: PathBuf = match (target_dir.parent(), target_dir.file_name()) {
+            (Some(p), Some(name)) if !p.as_os_str().is_empty() => fs::canonicalize(p)
+                .map(|c| c.join(name))
+                .unwrap_or_else(|_| target_dir.to_path_buf()),
+            _ => target_dir.to_path_buf(),
+        };
+        let target_dir = root.as_path();
         let canon_target =
             canonicalize_with_missing_tail(target_dir).unwrap_or_else(|| target_dir.to_path_buf());
+        // Every suffix of the destination path, so a protected directory used as the commit
+        // root (e.g. `repo/.git/hooks`) is caught: `.git/hooks` + `/pre-commit` is protected.
+        let root_comps: Vec<String> = canon_target
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        let tails: Vec<String> = (0..=root_comps.len())
+            .map(|i| root_comps[i..].join("/"))
+            .collect();
+        let under_tails = |rel: &str, check: fn(&str) -> bool| -> bool {
+            !self.allow_deferred_exec_paths
+                && tails.iter().any(|t| {
+                    let full = match (t.is_empty(), rel.is_empty()) {
+                        (true, _) => rel.to_string(),
+                        (false, true) => t.clone(),
+                        (false, false) => format!("{t}/{rel}"),
+                    };
+                    !full.is_empty() && check(&full)
+                })
+        };
+        let denied_ids = self.denied_host_ids();
         if !self.deny_paths.is_empty()
             && self
                 .deny_paths
@@ -1600,6 +1658,24 @@ impl VirtualFs {
         // never leave half-committed host state!
         for (rel, entry) in &entries {
             self.check_deferred_exec_write(rel)?;
+            if under_tails(rel, is_deferred_exec_path) {
+                return Err(VfsError::DeferredExecBlocked(format!(
+                    "commit destination is a protected path: {}/{rel}",
+                    canon_target.display()
+                )));
+            }
+            // Compare by file identity too, so a spelling the filesystem treats as equal
+            // (APFS Unicode normalization) cannot reach a denied file.
+            #[cfg(unix)]
+            if !denied_ids.is_empty()
+                && safe_fs::existing_component_ids(target_dir, rel)?
+                    .iter()
+                    .any(|id| denied_ids.contains(id))
+            {
+                return Err(VfsError::DeferredExecBlocked(format!(
+                    "commit target is a denied host path: {rel}"
+                )));
+            }
             if !self.deny_paths.is_empty() {
                 let mut target_host = canon_target.clone();
                 for seg in rel.split('/').filter(|s| !s.is_empty()) {
@@ -1674,8 +1750,17 @@ impl VirtualFs {
                     applied += 1;
                 }
                 OverlayEntry::Symlink { target, .. } => {
-                    // `safe_symlink` re-checks the target against `target_dir` on the host.
-                    match safe_fs::safe_symlink(target_dir, rel, target) {
+                    let res = self
+                        .check_link_on_host(
+                            target_dir,
+                            &canon_target,
+                            &under_tails,
+                            &denied_ids,
+                            rel,
+                            target,
+                        )
+                        .and_then(|()| safe_fs::safe_symlink(target_dir, rel, target));
+                    match res {
                         Ok(()) => applied += 1,
                         Err(e) => skipped.push(SkippedCommitEntry {
                             path: rel.clone(),
@@ -1684,6 +1769,7 @@ impl VirtualFs {
                                 VfsError::SymlinkEscape(_) => {
                                     "symlink target is absolute or resolves outside the target directory".to_string()
                                 }
+                                VfsError::DeferredExecBlocked(msg) => msg,
                                 other => other.to_string(),
                             },
                         }),
@@ -1692,6 +1778,79 @@ impl VirtualFs {
             }
         }
         Ok(CommitReport { applied, skipped })
+    }
+
+    /// `(st_dev, st_ino)` of every existing `deny_paths` entry (and what it links to).
+    fn denied_host_ids(&self) -> Vec<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mut ids = Vec::new();
+            for d in self.deny_paths.iter() {
+                for m in [fs::symlink_metadata(d), fs::metadata(d)]
+                    .into_iter()
+                    .flatten()
+                {
+                    ids.push((m.dev(), m.ino()));
+                }
+            }
+            ids
+        }
+        #[cfg(not(unix))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Host-side check before a symlink is published by `commit_to_host_report`: the link
+    /// may not sit at a protected path or a parent of one, and its target, resolved against
+    /// the real destination tree without following anything implicitly
+    /// ([`safe_fs::resolve_symlink_target_nofollow`]), must stay inside `root` and never pass
+    /// through or land on a protected or denied path (by name or by file identity).
+    fn check_link_on_host(
+        &self,
+        root: &Path,
+        canon_root: &Path,
+        under_tails: &UnderTails<'_>,
+        denied_ids: &[(u64, u64)],
+        rel: &str,
+        target: &str,
+    ) -> VfsResult<()> {
+        if under_tails(rel, verso_policy::is_deferred_exec_path_or_ancestor) {
+            return Err(VfsError::DeferredExecBlocked(
+                "symlink path is a protected path or contains one".into(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            for (p, id) in safe_fs::resolve_symlink_target_nofollow(root, rel, target)? {
+                let mut host = canon_root.to_path_buf();
+                for seg in p.split('/').filter(|s| !s.is_empty()) {
+                    host.push(seg);
+                }
+                if under_tails(&p, is_deferred_exec_path)
+                    || id.is_some_and(|id| denied_ids.contains(&id))
+                    || self.deny_paths.iter().any(|deny| {
+                        Self::path_starts_with_policy(&host, deny)
+                            || Self::path_starts_with_policy(deny, &host)
+                    })
+                {
+                    return Err(VfsError::DeferredExecBlocked(
+                        "symlink target passes through or lands on a protected or denied path"
+                            .into(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (root, canon_root, denied_ids, target);
+            Err(VfsError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "symlink creation requires unix",
+            )))
+        }
     }
 
     /// Persist this `VirtualFs` (live CoW overlay + all snapshots + content-addressed blobs)
@@ -1835,118 +1994,150 @@ impl VirtualFs {
             PersistentMap<String, OverlayEntry>,
             PersistentMap<String, PersistentMap<String, bool>>,
         );
-        let mut decode_entries =
-            |raw_entries: &[(String, VfsCheckpointEntry)]| -> VfsResult<DecodedOverlay> {
-                if raw_entries.len() > MAX_ENTRIES {
+        let mut quarantined: Vec<SkippedCommitEntry> = Vec::new();
+        let mut decode_entries = |raw_entries: &[(String, VfsCheckpointEntry)],
+                                  label: &str|
+         -> VfsResult<DecodedOverlay> {
+            if raw_entries.len() > MAX_ENTRIES {
+                return Err(VfsError::InvalidPath(format!(
+                    "checkpoint entry count ({}) exceeds limit ({MAX_ENTRIES})",
+                    raw_entries.len()
+                )));
+            }
+            let mut overlay = PersistentMap::new();
+            let mut dir_children: PersistentMap<String, PersistentMap<String, bool>> =
+                PersistentMap::new();
+            for (raw_path, ck) in raw_entries {
+                let norm = normalize_vpath(raw_path)?;
+                if norm.is_empty() {
+                    return Err(VfsError::InvalidPath(
+                        "checkpoint entry path cannot be root".into(),
+                    ));
+                }
+                if norm != *raw_path {
                     return Err(VfsError::InvalidPath(format!(
-                        "checkpoint entry count ({}) exceeds limit ({MAX_ENTRIES})",
-                        raw_entries.len()
+                        "non-canonical checkpoint path: {raw_path:?}"
                     )));
                 }
-                let mut overlay = PersistentMap::new();
-                let mut dir_children: PersistentMap<String, PersistentMap<String, bool>> =
-                    PersistentMap::new();
-                for (raw_path, ck) in raw_entries {
-                    let norm = normalize_vpath(raw_path)?;
-                    if norm.is_empty() {
-                        return Err(VfsError::InvalidPath(
-                            "checkpoint entry path cannot be root".into(),
-                        ));
-                    }
-                    if norm != *raw_path {
-                        return Err(VfsError::InvalidPath(format!(
-                            "non-canonical checkpoint path: {raw_path:?}"
-                        )));
-                    }
-                    vfs.check_deferred_exec_write(&norm)?;
+                vfs.check_deferred_exec_write(&norm)?;
 
-                    let entry = match ck {
-                        VfsCheckpointEntry::File {
-                            sha256,
-                            size,
-                            mode,
-                            mtime_secs,
-                        } => {
-                            if *size > MAX_VFS_FILE_BYTES {
-                                return Err(VfsError::InvalidPath(format!(
-                                    "checkpoint file '{norm}' exceeds {MAX_VFS_FILE_BYTES} byte cap"
-                                )));
-                            }
-                            let expected_hash = BlobHash::from_hex(sha256).ok_or_else(|| {
-                                VfsError::InvalidPath(format!(
-                                    "invalid sha256 '{sha256}' for '{norm}'"
-                                ))
-                            })?;
-                            if !verified_hashes.contains(&expected_hash) {
-                                let blob_path = blobs_dir.join(expected_hash.to_hex());
-                                let bytes = safe_fs::read_regular_file_bounded(
-                                    &blob_path,
-                                    MAX_VFS_FILE_BYTES,
-                                )?;
-                                let actual_hash = BlobHash::of(&bytes);
-                                if actual_hash != expected_hash {
-                                    return Err(VfsError::InvalidPath(format!(
-                                        "checkpoint blob SHA-256 mismatch for '{norm}': expected {sha256}, got {}",
-                                        actual_hash.to_hex()
-                                    )));
-                                }
-                                if bytes.len() as u64 != *size {
-                                    return Err(VfsError::InvalidPath(format!(
-                                        "checkpoint file size mismatch for '{norm}': expected {size}, got {}",
-                                        bytes.len()
-                                    )));
-                                }
-                                store.put(&bytes);
-                                verified_hashes.insert(expected_hash);
-                            } else if let Some(b) = store.get(&expected_hash)
-                                && b.len() as u64 != *size
-                            {
-                                return Err(VfsError::InvalidPath(format!(
-                                    "checkpoint file size mismatch for '{norm}'"
-                                )));
-                            }
-                            OverlayEntry::File {
-                                hash: expected_hash,
-                                size: *size,
-                                mode: *mode & 0o777,
-                                mtime_secs: *mtime_secs,
-                            }
+                let entry = match ck {
+                    VfsCheckpointEntry::File {
+                        sha256,
+                        size,
+                        mode,
+                        mtime_secs,
+                    } => {
+                        if *size > MAX_VFS_FILE_BYTES {
+                            return Err(VfsError::InvalidPath(format!(
+                                "checkpoint file '{norm}' exceeds {MAX_VFS_FILE_BYTES} byte cap"
+                            )));
                         }
-                        VfsCheckpointEntry::Dir {
-                            mode,
-                            mtime_secs,
-                            opaque,
-                        } => OverlayEntry::Dir {
+                        let expected_hash = BlobHash::from_hex(sha256).ok_or_else(|| {
+                            VfsError::InvalidPath(format!("invalid sha256 '{sha256}' for '{norm}'"))
+                        })?;
+                        if !verified_hashes.contains(&expected_hash) {
+                            let blob_path = blobs_dir.join(expected_hash.to_hex());
+                            let bytes =
+                                safe_fs::read_regular_file_bounded(&blob_path, MAX_VFS_FILE_BYTES)?;
+                            let actual_hash = BlobHash::of(&bytes);
+                            if actual_hash != expected_hash {
+                                return Err(VfsError::InvalidPath(format!(
+                                    "checkpoint blob SHA-256 mismatch for '{norm}': expected {sha256}, got {}",
+                                    actual_hash.to_hex()
+                                )));
+                            }
+                            if bytes.len() as u64 != *size {
+                                return Err(VfsError::InvalidPath(format!(
+                                    "checkpoint file size mismatch for '{norm}': expected {size}, got {}",
+                                    bytes.len()
+                                )));
+                            }
+                            store.put(&bytes);
+                            verified_hashes.insert(expected_hash);
+                        } else if let Some(b) = store.get(&expected_hash)
+                            && b.len() as u64 != *size
+                        {
+                            return Err(VfsError::InvalidPath(format!(
+                                "checkpoint file size mismatch for '{norm}'"
+                            )));
+                        }
+                        OverlayEntry::File {
+                            hash: expected_hash,
+                            size: *size,
                             mode: *mode & 0o777,
                             mtime_secs: *mtime_secs,
-                            opaque: *opaque,
-                        },
-                        VfsCheckpointEntry::Symlink { target, mtime_secs } => {
-                            vfs.check_symlink_target(&norm, target).map_err(|_| {
-                                VfsError::SymlinkEscape(format!(
-                                    "checkpoint contains symlink '{norm}' -> '{target}' blocked by policy"
-                                ))
-                            })?;
-                            OverlayEntry::Symlink {
+                        }
+                    }
+                    VfsCheckpointEntry::Dir {
+                        mode,
+                        mtime_secs,
+                        opaque,
+                    } => OverlayEntry::Dir {
+                        mode: *mode & 0o777,
+                        mtime_secs: *mtime_secs,
+                        opaque: *opaque,
+                    },
+                    VfsCheckpointEntry::Symlink { target, mtime_secs } => {
+                        // A link that no longer passes (e.g. its read-only grant was
+                        // stripped on resume) is quarantined as a whiteout and reported,
+                        // instead of making the whole checkpoint unrestorable.
+                        match vfs.check_symlink_target(&norm, target) {
+                            Ok(()) => OverlayEntry::Symlink {
                                 target: target.clone(),
                                 mtime_secs: *mtime_secs,
+                            },
+                            Err(VfsError::InvalidPath(m)) => {
+                                return Err(VfsError::InvalidPath(m));
+                            }
+                            Err(e) => {
+                                quarantined.push(SkippedCommitEntry {
+                                    path: norm.clone(),
+                                    target: target.clone(),
+                                    reason: format!("{label}: {e}"),
+                                });
+                                OverlayEntry::Whiteout
                             }
                         }
-                        VfsCheckpointEntry::Whiteout => OverlayEntry::Whiteout,
-                    };
-
-                    let present = !matches!(entry, OverlayEntry::Whiteout);
-                    if let Some((parent, child)) = split_parent_child(&norm) {
-                        let mut kids = dir_children.get(parent).cloned().unwrap_or_default();
-                        kids.insert(child.to_string(), present);
-                        dir_children.insert(parent.to_string(), kids);
                     }
-                    overlay.insert(norm, entry);
-                }
-                Ok((overlay, dir_children))
-            };
+                    VfsCheckpointEntry::Whiteout => OverlayEntry::Whiteout,
+                };
 
-        let (live_overlay, live_dir_children) = decode_entries(&manifest.entries)?;
+                let present = !matches!(entry, OverlayEntry::Whiteout);
+                if let Some((parent, child)) = split_parent_child(&norm) {
+                    let mut kids = dir_children.get(parent).cloned().unwrap_or_default();
+                    kids.insert(child.to_string(), present);
+                    dir_children.insert(parent.to_string(), kids);
+                }
+                overlay.insert(norm, entry);
+            }
+            // Every stored ancestor of an entry must be a directory: `symlink()` and
+            // `ensure_parents()` never build anything else, so this is a crafted manifest.
+            let mut bad: Option<String> = None;
+            overlay.for_each(|path: &String, _| {
+                if bad.is_some() {
+                    return;
+                }
+                let mut cur = path.as_str();
+                while let Some((parent, _)) = cur.rsplit_once('/') {
+                    if let Some(e) = overlay.get(parent)
+                        && !matches!(e, OverlayEntry::Dir { .. })
+                    {
+                        bad = Some(path.clone());
+                        return;
+                    }
+                    cur = parent;
+                }
+            });
+            if let Some(path) = bad {
+                return Err(VfsError::InvalidPath(format!(
+                    "checkpoint entry '{path}' has a non-directory parent"
+                )));
+            }
+            Ok((overlay, dir_children))
+        };
+
+        let (live_overlay, live_dir_children) = decode_entries(&manifest.entries, "live")?;
         let mut snaps = PersistentMap::new();
         for s in &manifest.snapshots {
             if s.id.is_empty() || s.id.len() > 256 || s.id.contains('\0') {
@@ -1955,7 +2146,8 @@ impl VirtualFs {
                     s.id
                 )));
             }
-            let (snap_overlay, snap_dir_children) = decode_entries(&s.entries)?;
+            let (snap_overlay, snap_dir_children) =
+                decode_entries(&s.entries, &format!("snapshot {}", s.id))?;
             snaps.insert(
                 s.id.clone(),
                 VfsSnapshot {
@@ -1970,6 +2162,7 @@ impl VirtualFs {
         vfs.overlay = live_overlay;
         vfs.dir_children = live_dir_children;
         vfs.snapshots = snaps;
+        vfs.quarantined_symlinks = Arc::new(quarantined);
         Ok(vfs)
     }
 }

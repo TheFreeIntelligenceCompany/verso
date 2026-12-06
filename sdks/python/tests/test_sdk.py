@@ -227,6 +227,9 @@ class VersoSdkTests(unittest.TestCase):
 
                     committed = sb.commit()
                     self.assertGreaterEqual(committed, 3)
+                    report = sb.commit_report()
+                    self.assertGreaterEqual(report.committed, 3)
+                    self.assertEqual(report.skipped, [])
 
             self.assertEqual((base_dir / "keep.txt").read_text(encoding="utf-8"), "v2\n")
             self.assertEqual((base_dir / "added.txt").read_text(encoding="utf-8"), "fresh\n")

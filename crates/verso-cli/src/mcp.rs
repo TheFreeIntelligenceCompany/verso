@@ -1455,6 +1455,7 @@ fn handle_fast_tool(
                 .map_err(|e| e.to_string())?;
             let sid = sb.id().to_string();
             let mount = sb.virtual_mount_path().map(|p| p.display().to_string());
+            let quarantined = sb.quarantined_symlinks();
             let sessions = sb.sessions_handle();
             sandboxes.lock().unwrap_or_else(|e| e.into_inner()).insert(
                 sid.clone(),
@@ -1465,7 +1466,7 @@ fn handle_fast_tool(
                     inflight_ops: AtomicUsize::new(0),
                 }),
             );
-            Ok(json!({ "sandbox_id": sid, "virtual_mount": mount }))
+            Ok(json!({ "sandbox_id": sid, "virtual_mount": mount, "quarantined": quarantined }))
         }
         "sandbox_spawn" => {
             let args: SandboxSpawnArgs = serde_json::from_value(arguments)

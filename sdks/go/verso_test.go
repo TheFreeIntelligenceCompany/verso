@@ -482,6 +482,13 @@ func TestCommitGatedByDefaultAndAllowedWhenOptedIn(t *testing.T) {
 	if committed < 3 {
 		t.Fatalf("expected >= 3 committed changes, got %d", committed)
 	}
+	report, err := sbAllowed.CommitReport(ctx, "")
+	if err != nil {
+		t.Fatalf("CommitReport failed: %v", err)
+	}
+	if report.Committed < 3 || report.Skipped == nil || len(report.Skipped) != 0 {
+		t.Fatalf("unexpected commit report: %+v", report)
+	}
 
 	gotKeep, _ = os.ReadFile(filepath.Join(baseDir, "keep.txt"))
 	if string(gotKeep) != "v2\n" {
