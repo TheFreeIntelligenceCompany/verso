@@ -852,7 +852,7 @@ fn walk_upper_dir(
             continue;
         }
 
-        // 3. Symlink: strictly relative non-escaping targets only; rejected symlinks NEVER
+        // 3. Symlink: only targets that pass `check_symlink_target`; rejected symlinks NEVER
         //    delete any pre-existing VFS entry!
         if ftype == libc::S_IFLNK {
             if !ctx.vfs.allows_deferred_exec_paths() && verso_policy::is_deferred_exec_path(&rel) {
@@ -863,10 +863,7 @@ fn walk_upper_dir(
                 continue;
             }
             if let Ok(target) = safe_fs::safe_readlink(ctx.upper_root, &rel)
-                && !target.is_empty()
-                && !target.starts_with('/')
-                && !target.split('/').any(|s| s == "..")
-                && !target.contains("..")
+                && ctx.vfs.check_symlink_target(&rel, &target).is_ok()
             {
                 if ctx
                     .vfs
@@ -1006,13 +1003,8 @@ impl PreparedOverlayUpper {
                     }
                 }
                 OverlayEntry::Symlink { target, .. } => {
-                    if !target.is_empty()
-                        && !target.starts_with('/')
-                        && !target.split('/').any(|s| s == "..")
-                        && !target.contains("..")
-                    {
-                        let _ = safe_fs::safe_symlink(&upper_dir, rel, target);
-                    }
+                    // `safe_symlink` refuses absolute and escaping targets.
+                    let _ = safe_fs::safe_symlink(&upper_dir, rel, target);
                 }
                 OverlayEntry::Dir { .. } | OverlayEntry::Whiteout => {}
             }
