@@ -181,7 +181,14 @@ mod tests {
             );
         }
 
-        // Absolute targets are allowed only inside read-only granted roots.
+        // Absolute targets are allowed only inside read-only granted roots
+        // (Unix-style paths are not absolute on Windows, so this part is Unix-only).
+        #[cfg(unix)]
+        absolute_targets_need_a_granted_root(&mut vfs);
+    }
+
+    #[cfg(unix)]
+    fn absolute_targets_need_a_granted_root(vfs: &mut VirtualFs) {
         vfs.set_absolute_symlink_roots(vec![std::path::PathBuf::from("/opt/homebrew")]);
         vfs.symlink("venv/bin/python3", "/opt/homebrew/bin/python3")
             .unwrap();
