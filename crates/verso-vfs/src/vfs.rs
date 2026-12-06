@@ -120,6 +120,9 @@ pub struct FileChange {
 
 /// Checks a commit-relative path with a policy predicate against every suffix of the
 /// commit destination (see `commit_to_host_report`).
+/// `(st_dev, st_ino)` of a host file.
+type FileId = (u64, u64);
+
 type UnderTails<'a> = dyn Fn(&str, fn(&str) -> bool) -> bool + 'a;
 
 /// Result of [`VirtualFs::commit_to_host_report`].
@@ -1614,21 +1617,29 @@ impl VirtualFs {
                 .unwrap_or_else(|_| target_dir.to_path_buf()),
             _ => target_dir.to_path_buf(),
         };
+        let supplied = target_dir;
         let target_dir = root.as_path();
         let canon_target =
             canonicalize_with_missing_tail(target_dir).unwrap_or_else(|| target_dir.to_path_buf());
-        // Every suffix of the destination path, so a protected directory used as the commit
-        // root (e.g. `repo/.git/hooks`) is caught: `.git/hooks` + `/pre-commit` is protected.
-        let root_comps: Vec<String> = canon_target
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-                _ => None,
-            })
-            .collect();
-        let tails: Vec<String> = (0..=root_comps.len())
-            .map(|i| root_comps[i..].join("/"))
-            .collect();
+        // Every suffix of the destination path, in both the supplied and the resolved
+        // spelling, so a protected directory used as the commit root (e.g. `repo/.git/hooks`,
+        // even when `.git` links elsewhere) is caught: `.git/hooks` + `/pre-commit`.
+        let mut tails: Vec<String> = Vec::new();
+        for p in [supplied, canon_target.as_path()] {
+            let comps: Vec<String> = p
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            for i in 0..=comps.len() {
+                let t = comps[i..].join("/");
+                if !tails.contains(&t) {
+                    tails.push(t);
+                }
+            }
+        }
         let under_tails = |rel: &str, check: fn(&str) -> bool| -> bool {
             !self.allow_deferred_exec_paths
                 && tails.iter().any(|t| {
@@ -1640,7 +1651,7 @@ impl VirtualFs {
                     !full.is_empty() && check(&full)
                 })
         };
-        let denied_ids = self.denied_host_ids();
+        let (denied_ids, denied_ancestor_ids) = self.denied_host_ids();
         if !self.deny_paths.is_empty()
             && self
                 .deny_paths
@@ -1666,15 +1677,21 @@ impl VirtualFs {
             }
             // Compare by file identity too, so a spelling the filesystem treats as equal
             // (APFS Unicode normalization) cannot reach a denied file.
+            // Checks every existing ancestor and the leaf, and also refuses a leaf that is an
+            // ancestor of a denied path (a whiteout or opaque dir would delete it recursively).
             #[cfg(unix)]
-            if !denied_ids.is_empty()
-                && safe_fs::existing_component_ids(target_dir, rel)?
-                    .iter()
-                    .any(|id| denied_ids.contains(id))
-            {
-                return Err(VfsError::DeferredExecBlocked(format!(
-                    "commit target is a denied host path: {rel}"
-                )));
+            if !denied_ids.is_empty() {
+                let (ids, reached_leaf) = safe_fs::existing_component_ids(target_dir, rel)?;
+                if ids.iter().any(|id| denied_ids.contains(id))
+                    || (reached_leaf
+                        && ids
+                            .last()
+                            .is_some_and(|id| denied_ancestor_ids.contains(id)))
+                {
+                    return Err(VfsError::DeferredExecBlocked(format!(
+                        "commit target is or contains a denied host path: {rel}"
+                    )));
+                }
             }
             if !self.deny_paths.is_empty() {
                 let mut target_host = canon_target.clone();
@@ -1739,16 +1756,20 @@ impl VirtualFs {
                 applied += 1;
             }
         }
+        for (rel, entry) in &entries {
+            if let OverlayEntry::File { hash, mode, .. } = entry {
+                let bytes = self
+                    .store
+                    .get(hash)
+                    .ok_or_else(|| VfsError::NotFound(format!("missing CAS blob for '{rel}'")))?;
+                safe_fs::safe_write_file(target_dir, rel, &bytes, *mode)?;
+                applied += 1;
+            }
+        }
+        // Symlinks last, each checked against the final tree right before it is created.
         for (rel, entry) in entries {
             match entry {
-                OverlayEntry::Whiteout | OverlayEntry::Dir { .. } => {}
-                OverlayEntry::File { hash, mode, .. } => {
-                    let bytes = self.store.get(hash).ok_or_else(|| {
-                        VfsError::NotFound(format!("missing CAS blob for '{rel}'"))
-                    })?;
-                    safe_fs::safe_write_file(target_dir, rel, &bytes, *mode)?;
-                    applied += 1;
-                }
+                OverlayEntry::Whiteout | OverlayEntry::Dir { .. } | OverlayEntry::File { .. } => {}
                 OverlayEntry::Symlink { target, .. } => {
                     let res = self
                         .check_link_on_host(
@@ -1766,9 +1787,9 @@ impl VirtualFs {
                             path: rel.clone(),
                             target: target.clone(),
                             reason: match e {
-                                VfsError::SymlinkEscape(_) => {
-                                    "symlink target is absolute or resolves outside the target directory".to_string()
-                                }
+                                VfsError::SymlinkEscape(detail) => format!(
+                                    "symlink target must be relative and reach its destination only through real directories inside the target directory ({detail})"
+                                ),
                                 VfsError::DeferredExecBlocked(msg) => msg,
                                 other => other.to_string(),
                             },
@@ -1780,12 +1801,13 @@ impl VirtualFs {
         Ok(CommitReport { applied, skipped })
     }
 
-    /// `(st_dev, st_ino)` of every existing `deny_paths` entry (and what it links to).
-    fn denied_host_ids(&self) -> Vec<(u64, u64)> {
+    /// `(st_dev, st_ino)` of every existing `deny_paths` entry (and what it links to), and of
+    /// every existing ancestor directory of a denied path.
+    fn denied_host_ids(&self) -> (Vec<FileId>, Vec<FileId>) {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let mut ids = Vec::new();
+            let (mut ids, mut ancestors) = (Vec::new(), Vec::new());
             for d in self.deny_paths.iter() {
                 for m in [fs::symlink_metadata(d), fs::metadata(d)]
                     .into_iter()
@@ -1793,20 +1815,25 @@ impl VirtualFs {
                 {
                     ids.push((m.dev(), m.ino()));
                 }
+                for a in d.ancestors().skip(1) {
+                    if let Ok(m) = fs::symlink_metadata(a) {
+                        ancestors.push((m.dev(), m.ino()));
+                    }
+                }
             }
-            ids
+            (ids, ancestors)
         }
         #[cfg(not(unix))]
         {
-            Vec::new()
+            (Vec::new(), Vec::new())
         }
     }
 
     /// Host-side check before a symlink is published by `commit_to_host_report`: the link
-    /// may not sit at a protected path or a parent of one, and its target, resolved against
-    /// the real destination tree without following anything implicitly
-    /// ([`safe_fs::resolve_symlink_target_nofollow`]), must stay inside `root` and never pass
-    /// through or land on a protected or denied path (by name or by file identity).
+    /// may not sit at a protected path or a parent of one, its target must pass
+    /// [`safe_fs::check_link_target_on_host`] (relative, inside `root`, reached only through
+    /// existing real directories, no symlink on the path), and no checked path may be
+    /// protected or lie inside a denied path (by name or by file identity).
     fn check_link_on_host(
         &self,
         root: &Path,
@@ -1823,17 +1850,17 @@ impl VirtualFs {
         }
         #[cfg(unix)]
         {
-            for (p, id) in safe_fs::resolve_symlink_target_nofollow(root, rel, target)? {
+            for (p, id) in safe_fs::check_link_target_on_host(root, rel, target)? {
                 let mut host = canon_root.to_path_buf();
                 for seg in p.split('/').filter(|s| !s.is_empty()) {
                     host.push(seg);
                 }
                 if under_tails(&p, is_deferred_exec_path)
                     || id.is_some_and(|id| denied_ids.contains(&id))
-                    || self.deny_paths.iter().any(|deny| {
-                        Self::path_starts_with_policy(&host, deny)
-                            || Self::path_starts_with_policy(deny, &host)
-                    })
+                    || self
+                        .deny_paths
+                        .iter()
+                        .any(|deny| Self::path_starts_with_policy(&host, deny))
                 {
                     return Err(VfsError::DeferredExecBlocked(
                         "symlink target passes through or lands on a protected or denied path"
@@ -1935,6 +1962,8 @@ impl VirtualFs {
         const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
         const MAX_ENTRIES: usize = 262_144;
         const MAX_SNAPSHOTS: usize = 4_096;
+        const MAX_ENTRY_PATH_BYTES: usize = 4_096;
+        const MAX_ENTRY_PATH_DEPTH: usize = 128;
 
         let dir_meta = fs::symlink_metadata(dir)?;
         if safe_fs::is_symlink_or_reparse(&dir_meta) {
@@ -2019,6 +2048,13 @@ impl VirtualFs {
                         "non-canonical checkpoint path: {raw_path:?}"
                     )));
                 }
+                if norm.len() > MAX_ENTRY_PATH_BYTES
+                    || norm.split('/').count() > MAX_ENTRY_PATH_DEPTH
+                {
+                    return Err(VfsError::InvalidPath(format!(
+                        "checkpoint path exceeds {MAX_ENTRY_PATH_BYTES} bytes or {MAX_ENTRY_PATH_DEPTH} levels"
+                    )));
+                }
                 vfs.check_deferred_exec_write(&norm)?;
 
                 let entry = match ck {
@@ -2096,7 +2132,9 @@ impl VirtualFs {
                                     target: target.clone(),
                                     reason: format!("{label}: {e}"),
                                 });
-                                OverlayEntry::Whiteout
+                                // Dropped, not turned into a whiteout: a quarantined link
+                                // must never authorize deleting anything on the host.
+                                continue;
                             }
                         }
                     }
@@ -2111,18 +2149,33 @@ impl VirtualFs {
                 }
                 overlay.insert(norm, entry);
             }
-            // Every stored ancestor of an entry must be a directory: `symlink()` and
-            // `ensure_parents()` never build anything else, so this is a crafted manifest.
+            // Every ancestor of an entry, stored or inherited from the base, must be a
+            // directory: `symlink()` and `ensure_parents()` never build anything else, so this is
+            // a crafted (or stale) manifest. Paths are bounded above; each distinct ancestor is
+            // checked once.
             let mut bad: Option<String> = None;
+            let mut checked: HashSet<String> = HashSet::new();
             overlay.for_each(|path: &String, _| {
                 if bad.is_some() {
                     return;
                 }
                 let mut cur = path.as_str();
                 while let Some((parent, _)) = cur.rsplit_once('/') {
-                    if let Some(e) = overlay.get(parent)
-                        && !matches!(e, OverlayEntry::Dir { .. })
-                    {
+                    if !checked.insert(parent.to_string()) {
+                        break;
+                    }
+                    let parent_ok = match overlay.get(parent) {
+                        Some(e) => matches!(e, OverlayEntry::Dir { .. }),
+                        None => {
+                            vfs.base_host_dir.as_ref().is_none_or(|b| {
+                                match fs::symlink_metadata(b.join(parent)) {
+                                    Ok(m) => m.is_dir() && !m.file_type().is_symlink(),
+                                    Err(_) => true,
+                                }
+                            })
+                        }
+                    };
+                    if !parent_ok {
                         bad = Some(path.clone());
                         return;
                     }

@@ -827,14 +827,24 @@ pub fn safe_readlink(root_dir: &Path, rel_path: &str) -> VfsResult<String> {
         if n < 0 {
             return Err(VfsError::Io(std::io::Error::last_os_error()));
         }
+        if n as usize >= buf.len() {
+            return Err(VfsError::InvalidPath(format!(
+                "symlink target too long at '{norm}'"
+            )));
+        }
         buf.truncate(n as usize);
-        Ok(String::from_utf8_lossy(&buf).into_owned())
+        // Exact bytes only: a lossy conversion would name a different path than the kernel uses.
+        String::from_utf8(buf)
+            .map_err(|_| VfsError::InvalidPath(format!("non-UTF-8 symlink target at '{norm}'")))
     }
     #[cfg(not(unix))]
     {
         let p = validate_no_symlink_or_reparse_components(root_dir, &norm, false)?;
         let target = fs::read_link(p)?;
-        Ok(target.to_string_lossy().into_owned())
+        target
+            .to_str()
+            .map(str::to_string)
+            .ok_or_else(|| VfsError::InvalidPath(format!("non-UTF-8 symlink target at '{norm}'")))
     }
 }
 
@@ -850,12 +860,14 @@ pub fn safe_readlink(root_dir: &Path, rel_path: &str) -> VfsResult<String> {
 /// this rule, chains of links stay inside too.
 pub fn relative_symlink_stays_inside(link_rel: &str, target: &str) -> bool {
     // Backslashes are refused so a Windows-style `..\..` can never pass as one component,
-    // and a `:` in the first component so a drive prefix (`C:/x`, `c:x`) is never relative.
+    // and a drive prefix (`C:/x`, `c:x`) in the first component is never relative.
     if target.is_empty()
         || target.starts_with('/')
         || target.contains('\0')
         || target.contains('\\')
-        || target.split('/').next().is_some_and(|s| s.contains(':'))
+        || target.split('/').next().is_some_and(|s| {
+            s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':'
+        })
     {
         return false;
     }
@@ -949,140 +961,132 @@ pub fn safe_symlink(root_dir: &Path, rel_path: &str, target: &str) -> VfsResult<
     }
 }
 
-/// A path visited while resolving a symlink target on the host, with the `(st_dev, st_ino)`
-/// of the entry if it exists.
+/// A path checked on the host for a symlink target, with the `(st_dev, st_ino)` of the
+/// entry if it exists.
 pub type VisitedPath = (String, Option<(u64, u64)>);
 
-/// Resolve the relative symlink target `target` of a link at `link_rel` against the real
-/// tree under `root_dir`, component by component, never following anything implicitly
-/// (`fstatat(AT_SYMLINK_NOFOLLOW)` + `openat(O_NOFOLLOW)`). Existing links met on the way
-/// are expanded only if they themselves obey [`relative_symlink_stays_inside`]; any other
-/// link (absolute, escaping), a resolution deeper than 16 links, or a target that leaves the
-/// root returns `VfsError::SymlinkEscape`. Returns every root-relative path visited (each
-/// prefix, every link location and the final path) so callers can check them against policy.
-/// Resolution stops early, still `Ok`, at the first missing or non-directory component.
+/// Longest symlink target (in bytes) `commit` will publish.
+pub const MAX_LINK_TARGET_BYTES: usize = 1024;
+/// Most `/`-separated components a symlink target `commit` will publish may have.
+pub const MAX_LINK_TARGET_COMPONENTS: usize = 64;
+
+/// Host-side rule for publishing the relative symlink `link_rel -> target` under `root_dir`.
+///
+/// Deliberately simple: the target must be within the size limits and pass
+/// [`relative_symlink_stays_inside`]; then, on the real tree, every component before the
+/// last must be an existing real directory (checked with `fstatat(AT_SYMLINK_NOFOLLOW)` and
+/// opened with `O_NOFOLLOW`), and the last component must be missing or anything but a
+/// symlink. No symlink anywhere on the path is followed or allowed, so a link written by this
+/// check resolves exactly where the lexical rule says. Any inspection error is an error.
+/// Returns each checked root-relative path so callers can apply name and identity policy.
 #[cfg(unix)]
-pub fn resolve_symlink_target_nofollow(
+pub fn check_link_target_on_host(
     root_dir: &Path,
     link_rel: &str,
     target: &str,
 ) -> VfsResult<Vec<VisitedPath>> {
     use std::os::unix::io::AsRawFd;
+    if target.len() > MAX_LINK_TARGET_BYTES
+        || target.split('/').count() > MAX_LINK_TARGET_COMPONENTS
+    {
+        return Err(VfsError::InvalidPath(format!(
+            "symlink target exceeds the size limit ({MAX_LINK_TARGET_BYTES} bytes, {MAX_LINK_TARGET_COMPONENTS} components)"
+        )));
+    }
     let norm = normalize_vpath(link_rel)?;
     if !relative_symlink_stays_inside(&norm, target) {
         return Err(VfsError::SymlinkEscape(format!("{norm} -> {target}")));
     }
     let parent = norm.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-    let mut path = normalize_vpath(&format!("{parent}/{target}"))
+    let resolved = normalize_vpath(&format!("{parent}/{target}"))
         .map_err(|_| VfsError::SymlinkEscape(format!("{norm} -> {target}")))?;
-    let root_fd = open_root_dir_existing(root_dir)?;
-    let mut visited: Vec<VisitedPath> = Vec::new();
-    let mut hops = 0usize;
-    'restart: loop {
-        let comps: Vec<String> = path
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        if comps.is_empty() {
-            visited.push((String::new(), None));
-            return Ok(visited);
-        }
-        let dup = unsafe { libc::fcntl(root_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-        if dup < 0 {
-            return Err(VfsError::Io(std::io::Error::last_os_error()));
-        }
-        let mut cur = unsafe { OwnedFd::from_raw_fd(dup) };
-        for i in 0..comps.len() {
-            let prefix = comps[..=i].join("/");
-            let cname = CString::new(comps[i].as_str())
-                .map_err(|_| VfsError::InvalidPath(prefix.clone()))?;
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            let rc = unsafe {
-                libc::fstatat(
-                    cur.as_raw_fd(),
-                    cname.as_ptr(),
-                    &mut st,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            };
-            if rc != 0 {
-                // Missing (or unreadable) from here on: nothing below can redirect the link.
-                for j in i..comps.len() {
-                    visited.push((comps[..=j].join("/"), None));
-                }
+    if resolved.is_empty() {
+        return Ok(vec![(String::new(), None)]);
+    }
+    let comps: Vec<&str> = resolved.split('/').collect();
+    let mut cur = open_root_dir_existing(root_dir)?;
+    let mut visited = Vec::with_capacity(comps.len());
+    for (i, comp) in comps.iter().enumerate() {
+        let prefix = comps[..=i].join("/");
+        let last = i + 1 == comps.len();
+        let cname =
+            CString::new(comp.as_bytes()).map_err(|_| VfsError::InvalidPath(prefix.clone()))?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                cur.as_raw_fd(),
+                cname.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if last && err.raw_os_error() == Some(libc::ENOENT) {
+                visited.push((prefix, None));
                 return Ok(visited);
             }
-            let id = Some((st.st_dev as u64, st.st_ino as u64));
-            visited.push((prefix.clone(), id));
-            match st.st_mode & libc::S_IFMT {
-                libc::S_IFLNK => {
-                    hops += 1;
-                    if hops > 16 {
-                        return Err(VfsError::SymlinkEscape(format!(
-                            "symlink loop at '{prefix}'"
-                        )));
-                    }
-                    let inner = safe_readlink(root_dir, &prefix)?;
-                    if !relative_symlink_stays_inside(&prefix, &inner) {
-                        return Err(VfsError::SymlinkEscape(format!("{prefix} -> {inner}")));
-                    }
-                    let lparent = prefix.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-                    let mut next = normalize_vpath(&format!("{lparent}/{inner}"))
-                        .map_err(|_| VfsError::SymlinkEscape(format!("{prefix} -> {inner}")))?;
-                    for rest in &comps[i + 1..] {
-                        next.push('/');
-                        next.push_str(rest);
-                    }
-                    path = normalize_vpath(&next)
-                        .map_err(|_| VfsError::SymlinkEscape(format!("{prefix} -> {inner}")))?;
-                    continue 'restart;
-                }
-                libc::S_IFDIR if i + 1 < comps.len() => {
-                    let fd = unsafe {
-                        libc::openat(
-                            cur.as_raw_fd(),
-                            cname.as_ptr(),
-                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                        )
-                    };
-                    if fd < 0 {
-                        return Err(VfsError::SymlinkEscape(prefix));
-                    }
-                    cur = unsafe { OwnedFd::from_raw_fd(fd) };
-                }
-                _ => {
-                    // Final component, or a non-directory in the middle (a broken link).
-                    for j in i + 1..comps.len() {
-                        visited.push((comps[..=j].join("/"), None));
-                    }
-                    return Ok(visited);
-                }
-            }
+            return Err(VfsError::SymlinkEscape(format!(
+                "cannot inspect '{prefix}' on the host: {err}"
+            )));
         }
-        return Ok(visited);
+        let kind = st.st_mode & libc::S_IFMT;
+        visited.push((prefix.clone(), Some((st.st_dev as u64, st.st_ino as u64))));
+        if kind == libc::S_IFLNK {
+            return Err(VfsError::SymlinkEscape(format!("'{prefix}' is a symlink")));
+        }
+        if last {
+            break;
+        }
+        if kind != libc::S_IFDIR {
+            return Err(VfsError::SymlinkEscape(format!(
+                "'{prefix}' is not an existing directory"
+            )));
+        }
+        let fd = unsafe {
+            libc::openat(
+                cur.as_raw_fd(),
+                cname.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(VfsError::SymlinkEscape(format!(
+                "cannot open '{prefix}' on the host: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        cur = unsafe { OwnedFd::from_raw_fd(fd) };
     }
+    Ok(visited)
 }
 
 /// `(st_dev, st_ino)` of `root_dir` and of every existing component of `rel_path` beneath
-/// it, walked without following links (`fstatat(AT_SYMLINK_NOFOLLOW)` + `openat(O_NOFOLLOW)`).
-/// Stops at the first missing component or non-directory. Used to compare destinations with
-/// denied host paths by file identity, which also catches spellings the filesystem treats as
-/// equal (APFS Unicode normalization, case).
+/// it, walked without following links (`fstatat(AT_SYMLINK_NOFOLLOW)` + `openat(O_NOFOLLOW)`),
+/// plus whether the walk reached the final component. Stops at the first missing component
+/// or non-directory; any other inspection error is returned. Used to compare destinations
+/// with denied host paths by file identity, which also catches spellings the filesystem
+/// treats as equal (APFS Unicode normalization, case).
 #[cfg(unix)]
-pub fn existing_component_ids(root_dir: &Path, rel_path: &str) -> VfsResult<Vec<(u64, u64)>> {
+pub fn existing_component_ids(
+    root_dir: &Path,
+    rel_path: &str,
+) -> VfsResult<(Vec<(u64, u64)>, bool)> {
     use std::os::unix::io::AsRawFd;
     let norm = normalize_vpath(rel_path)?;
     let root_fd = match open_root_dir_existing(root_dir) {
         Ok(fd) => fd,
-        Err(VfsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(VfsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), false));
+        }
         Err(e) => return Err(e),
     };
     let mut ids = Vec::new();
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(root_fd.as_raw_fd(), &mut st) } == 0 {
-        ids.push((st.st_dev as u64, st.st_ino as u64));
+    if unsafe { libc::fstat(root_fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(VfsError::Io(std::io::Error::last_os_error()));
     }
+    ids.push((st.st_dev as u64, st.st_ino as u64));
     let mut cur = root_fd;
     let comps: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
     for (i, seg) in comps.iter().enumerate() {
@@ -1096,11 +1100,18 @@ pub fn existing_component_ids(root_dir: &Path, rel_path: &str) -> VfsResult<Vec<
             )
         };
         if rc != 0 {
-            break;
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok((ids, false));
+            }
+            return Err(VfsError::Io(err));
         }
         ids.push((st.st_dev as u64, st.st_ino as u64));
-        if i + 1 == comps.len() || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-            break;
+        if i + 1 == comps.len() {
+            return Ok((ids, true));
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Ok((ids, false));
         }
         let fd = unsafe {
             libc::openat(
@@ -1110,11 +1121,11 @@ pub fn existing_component_ids(root_dir: &Path, rel_path: &str) -> VfsResult<Vec<
             )
         };
         if fd < 0 {
-            break;
+            return Err(VfsError::Io(std::io::Error::last_os_error()));
         }
         cur = unsafe { OwnedFd::from_raw_fd(fd) };
     }
-    Ok(ids)
+    Ok((ids, comps.is_empty()))
 }
 
 /// Safely unlink a file or recursively remove a directory strictly beneath `root_dir` without following symlinks.
