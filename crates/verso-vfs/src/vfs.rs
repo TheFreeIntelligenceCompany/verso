@@ -1652,6 +1652,8 @@ impl VirtualFs {
                 })
         };
         let (denied_ids, denied_ancestor_ids) = self.denied_host_ids();
+        #[cfg(not(unix))]
+        let _ = &denied_ancestor_ids;
         if !self.deny_paths.is_empty()
             && self
                 .deny_paths
