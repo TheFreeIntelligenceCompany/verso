@@ -713,6 +713,9 @@ func TestBinaryIOStreamingSessionsAndCrossRestartCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
+	if q := resumed.Quarantined(); q == nil || len(q) != 0 {
+		t.Fatalf("Quarantined: want empty non-nil slice, got %#v", q)
+	}
 	resumedBytes, err := resumed.ReadBytes(ctx, "blob.bin")
 	if err != nil {
 		t.Fatalf("ReadBytes after resume: %v", err)

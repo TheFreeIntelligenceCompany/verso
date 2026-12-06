@@ -841,11 +841,19 @@ export class VersoClient implements AsyncDisposable {
         return wire;
       });
     }
-    const res = await this.call<{ sandbox_id: string; virtual_mount?: string | null }>(
-      "resume",
-      params,
+    const res = await this.call<{
+      sandbox_id: string;
+      virtual_mount?: string | null;
+      quarantined?: SkippedSymlink[];
+    }>("resume", params);
+    const sandbox = new Sandbox(
+      this,
+      res.sandbox_id,
+      res.virtual_mount ?? null,
+      options.baseDir ?? null,
     );
-    return new Sandbox(this, res.sandbox_id, res.virtual_mount ?? null, options.baseDir ?? null);
+    sandbox.quarantined = res.quarantined ?? [];
+    return sandbox;
   }
 
   async checkpoint(sandboxId: string, checkpointDir: string): Promise<CheckpointInfo> {
@@ -1199,6 +1207,8 @@ export class Sandbox implements AsyncDisposable {
   readonly id: string;
   readonly virtualMount: string | null;
   readonly baseDir: string | null;
+  /** Set by `resume`: checkpoint symlinks left out because they are no longer allowed. */
+  quarantined: SkippedSymlink[] = [];
 
   constructor(
     client: VersoClient,

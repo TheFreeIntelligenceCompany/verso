@@ -737,12 +737,17 @@ class VersoClient:
                 sec.to_wire() if isinstance(sec, SecretSpec) else dict(sec) for sec in secrets
             ]
         res = self.call("resume", **params)
-        return Sandbox(
+        sandbox = Sandbox(
             client=self,
             sandbox_id=str(res["sandbox_id"]),
             virtual_mount=res.get("virtual_mount"),
             base_dir=base_dir_str,
         )
+        sandbox.quarantined = [
+            SkippedSymlink(path=s["path"], target=s["target"], reason=s["reason"])
+            for s in res.get("quarantined") or []
+        ]
+        return sandbox
 
     def fork(self, sandbox_id: str) -> Sandbox:
         res = self.call("fork", sandbox_id=sandbox_id)
@@ -1121,6 +1126,8 @@ class Sandbox:
         self.id = sandbox_id
         self.virtual_mount = virtual_mount
         self.base_dir = base_dir
+        # Set by `resume`: checkpoint symlinks left out because they are no longer allowed.
+        self.quarantined: list[SkippedSymlink] = []
 
     def __enter__(self) -> Sandbox:
         return self

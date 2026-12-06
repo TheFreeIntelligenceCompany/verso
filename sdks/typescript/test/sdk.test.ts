@@ -392,6 +392,7 @@ describe("@verso/sdk", () => {
         const resumed = await client2.resume(ckptDir);
         const resumedBytes = await resumed.readBytes("blob.bin");
         assert.deepEqual(Array.from(resumedBytes), Array.from(rawBytes));
+        assert.deepEqual(resumed.quarantined, []);
       } finally {
         await client2.close();
       }

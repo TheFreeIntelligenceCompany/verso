@@ -323,6 +323,7 @@ class VersoSdkTests(unittest.TestCase):
             with VersoClient(max_concurrent=4) as client2:
                 with client2.resume(ckpt_dir) as resumed:
                     self.assertEqual(resumed.read_bytes("blob.bin"), raw_bytes)
+                    self.assertEqual(resumed.quarantined, [])
 
 
 if __name__ == "__main__":

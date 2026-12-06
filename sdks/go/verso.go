@@ -1006,17 +1006,22 @@ func (c *Client) Resume(ctx context.Context, checkpointDir string, baseDir strin
 		params["secrets"] = secrets
 	}
 	var res struct {
-		SandboxID    string `json:"sandbox_id"`
-		VirtualMount string `json:"virtual_mount"`
+		SandboxID    string           `json:"sandbox_id"`
+		VirtualMount string           `json:"virtual_mount"`
+		Quarantined  []SkippedSymlink `json:"quarantined"`
 	}
 	if err := c.Call(ctx, "resume", params, &res); err != nil {
 		return nil, err
+	}
+	if res.Quarantined == nil {
+		res.Quarantined = []SkippedSymlink{}
 	}
 	return &Sandbox{
 		client:       c,
 		id:           res.SandboxID,
 		virtualMount: res.VirtualMount,
 		baseDir:      baseDir,
+		quarantined:  res.Quarantined,
 	}, nil
 }
 
@@ -1321,6 +1326,7 @@ type Sandbox struct {
 	id           string
 	virtualMount string
 	baseDir      string
+	quarantined  []SkippedSymlink
 }
 
 // ID returns the sandbox's server-assigned identifier.
@@ -1331,6 +1337,10 @@ func (s *Sandbox) VirtualMount() string { return s.virtualMount }
 
 // BaseDir returns the host base directory passed to Create (if any).
 func (s *Sandbox) BaseDir() string { return s.baseDir }
+
+// Quarantined lists checkpoint symlinks Resume left out because they are no
+// longer allowed. Empty for sandboxes not created by Resume.
+func (s *Sandbox) Quarantined() []SkippedSymlink { return s.quarantined }
 
 // Fork creates an O(1) CoW fork of this sandbox, inheriting BaseDir.
 func (s *Sandbox) Fork(ctx context.Context) (*Sandbox, error) {
