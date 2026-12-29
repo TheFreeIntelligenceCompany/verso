@@ -817,8 +817,14 @@ impl BrokerStream for std::os::unix::net::UnixStream {
 }
 
 fn send_error<S: Write>(stream: &mut S, code: u16, reason: &str, body: &str) -> io::Result<()> {
+    // RFC 9110 requires the challenge. Clients that wait for it (git, curl --proxy-anyauth) fail without it.
+    let challenge = if code == 407 {
+        "Proxy-Authenticate: Basic realm=\"Verso\"\r\n"
+    } else {
+        ""
+    };
     let resp = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {code} {reason}\r\n{challenge}Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(resp.as_bytes())?;
