@@ -372,6 +372,7 @@ impl PristineWorker {
             policy,
             req,
             None,
+            None,
             #[cfg(target_os = "linux")]
             None,
         )
