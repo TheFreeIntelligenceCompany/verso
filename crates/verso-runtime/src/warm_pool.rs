@@ -386,6 +386,7 @@ impl PristineWorker {
 
     /// Spawn a dedicated one-shot confined `verso-worker` with optional Linux userns
     /// OverlayFS mount spec and delegated cgroup v2 attachment.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_one_shot_in_dir_with_options(
         worker_bin: &Path,
         workspace_dir: &Path,
