@@ -14,7 +14,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use verso_policy::SandboxPolicy;
 use verso_runtime::{WorkerExecRequest, WorkerExecResponse};
-use verso_sys::process::wait_with_limits;
+use verso_sys::process::{ProcessWatchdogLimits, wait_with_limits_streaming};
+use verso_sys::{StreamKind, StreamSink};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_POLICY_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -346,8 +347,8 @@ fn main() {
         std::process::exit(3);
     }
 
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
+    // Not locked for the whole loop: a streaming request writes its chunks from other threads.
+    let mut out = io::stdout();
     if writeln!(out, "VERSO_WORKER_READY").is_err() || out.flush().is_err() {
         std::process::exit(1);
     }
@@ -613,12 +614,26 @@ fn run_request(workspace: &PathBuf, req: WorkerExecRequest) -> WorkerExecRespons
         None
     };
 
-    let res = wait_with_limits(
+    let on_output = req.stream.then(|| {
+        StreamSink(std::sync::Arc::new(|kind, bytes| {
+            let tag = match kind {
+                StreamKind::Stdout => 1,
+                StreamKind::Stderr => 2,
+            };
+            let mut out = io::stdout().lock();
+            let _ = writeln!(out, "{tag} {}", verso_policy::base64::encode(bytes));
+            let _ = out.flush();
+        }))
+    });
+    let res = wait_with_limits_streaming(
         child,
         Duration::from_millis(req.timeout_ms),
         req.max_output_bytes,
         req.strip_ansi,
         started,
+        ProcessWatchdogLimits::default(),
+        on_output,
+        || {},
     );
     if let Some(t) = stdin_writer {
         let _ = t.join();
