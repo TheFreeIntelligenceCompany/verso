@@ -817,8 +817,31 @@ impl BrokerStream for std::os::unix::net::UnixStream {
 }
 
 fn send_error<S: Write>(stream: &mut S, code: u16, reason: &str, body: &str) -> io::Result<()> {
+    send_error_with(stream, code, reason, "", body)
+}
+
+/// The 407 for a proxy request. RFC 9110 requires the challenge, and clients that wait for it
+/// (git, `curl --proxy-anyauth`) fail without it. The bus and TLS gateway take their token from
+/// the URL, so their 407 has no challenge.
+fn send_proxy_auth_required<S: Write>(stream: &mut S, body: &str) -> io::Result<()> {
+    send_error_with(
+        stream,
+        407,
+        "Proxy Authentication Required",
+        "Proxy-Authenticate: Basic realm=\"Verso\"\r\n",
+        body,
+    )
+}
+
+fn send_error_with<S: Write>(
+    stream: &mut S,
+    code: u16,
+    reason: &str,
+    header: &str,
+    body: &str,
+) -> io::Result<()> {
     let resp = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {code} {reason}\r\n{header}Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(resp.as_bytes())?;
@@ -1423,18 +1446,11 @@ fn handle_broker_client<S: BrokerStream>(
             .find(|(k, _)| k.eq_ignore_ascii_case("proxy-authorization"))
             .map(|(_, v)| v.as_str());
         let Some(token) = auth_hdr.and_then(decode_basic_token) else {
-            return send_error(
-                &mut client,
-                407,
-                "Proxy Authentication Required",
-                "missing Verso sandbox proxy token",
-            );
+            return send_proxy_auth_required(&mut client, "missing Verso sandbox proxy token");
         };
         let Some(p) = policies.read().unwrap().get(&token).cloned() else {
-            return send_error(
+            return send_proxy_auth_required(
                 &mut client,
-                407,
-                "Proxy Authentication Required",
                 "invalid or revoked Verso sandbox proxy token",
             );
         };
@@ -2102,6 +2118,7 @@ mod tests {
                 resp.starts_with("HTTP/1.1 407"),
                 "bad token must be rejected: {resp}"
             );
+            assert!(!resp.contains("Proxy-Authenticate"), "{resp}");
         }
 
         // 2. Unlisted domain -> 403
