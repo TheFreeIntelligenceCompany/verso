@@ -235,6 +235,7 @@ pub fn kill_macos_tree(root_pid: i32) {
     macos_proc::kill_tree(root_pid);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_bounded<R: Read>(
     mut reader: R,
     max_bytes: usize,
