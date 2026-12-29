@@ -392,6 +392,7 @@ impl PristineWorker {
         policy: &SandboxPolicy,
         req: &WorkerExecRequest,
         overlay: Option<&verso_sys::OverlayMountSpec>,
+        on_output: Option<&verso_sys::StreamSink>,
         #[cfg(target_os = "linux")] cgroup_v2: Option<&verso_sys::CgroupV2Info>,
     ) -> verso_sys::SysResult<ExecOutput> {
         let mut sanitized = policy.clone();
@@ -471,15 +472,29 @@ impl PristineWorker {
             stdin.flush()?;
             drop(stdin);
 
-            let resp_line = read_line_capped(&mut stdout, MAX_WORKER_LINE_BYTES)?;
-            if resp_line.is_empty() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "one-shot worker exited unexpectedly",
-                )
-                .into());
+            loop {
+                let line = read_line_capped(&mut stdout, MAX_WORKER_LINE_BYTES)?;
+                if line.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "one-shot worker exited unexpectedly",
+                    )
+                    .into());
+                }
+                let (kind, chunk) = if let Some(c) = line.strip_prefix("1 ") {
+                    (verso_sys::StreamKind::Stdout, c)
+                } else if let Some(c) = line.strip_prefix("2 ") {
+                    (verso_sys::StreamKind::Stderr, c)
+                } else {
+                    return Ok(line);
+                };
+                if let Some(sink) = on_output {
+                    let bytes =
+                        verso_policy::base64::decode(chunk.trim_end(), MAX_WORKER_LINE_BYTES)
+                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                    (sink.0)(kind, &bytes);
+                }
             }
-            Ok(resp_line)
         })();
 
         // Cancel & join watchdog BEFORE reaping PID (eliminates PID-reuse signal race!)

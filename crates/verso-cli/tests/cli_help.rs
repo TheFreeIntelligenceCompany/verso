@@ -910,6 +910,42 @@ fn cli_task_container_flags_stream_limits_and_validation() {
 
 #[test]
 #[cfg(unix)]
+fn stream_shows_output_while_the_command_runs_and_does_not_cut_it() {
+    use std::io::Read;
+    let dir = std::env::temp_dir().join(format!("verso-stream-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // `--allow-domain` selects the worker path on Linux, which used to hold everything back.
+    let mut child = Command::new(verso_bin())
+        .args(["run", "--stream", "--allow-domain", "example.com"])
+        .arg("--allow-rw")
+        .arg(&dir)
+        .arg("-e")
+        .arg(format!("GO={}", dir.join("go").display()))
+        .args(["--", "/bin/sh", "-c"])
+        .arg("echo first; while [ ! -f \"$GO\" ]; do sleep 0.1; done; head -c 5000000 /dev/zero; exit 7")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = child.stdout.take().unwrap();
+    let mut first = [0u8; 6];
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        out.read_exact(&mut first).unwrap();
+        tx.send(first).unwrap();
+        let mut rest = Vec::new();
+        out.read_to_end(&mut rest).unwrap();
+        rest.len()
+    });
+    let early = rx.recv_timeout(std::time::Duration::from_secs(20));
+    std::fs::write(dir.join("go"), "").unwrap();
+    assert_eq!(early.as_ref().ok(), Some(b"first\n"));
+    assert_eq!(reader.join().unwrap(), 5_000_000);
+    assert_eq!(child.wait().unwrap().code(), Some(7));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(unix)]
 fn allow_rw_writes_in_place_and_nowhere_else() {
     let root = std::env::temp_dir().join(format!("verso-allow-rw-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

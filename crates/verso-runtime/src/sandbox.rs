@@ -1548,6 +1548,7 @@ impl Sandbox {
                 max_output_bytes: eff_policy.limits.max_output_bytes,
                 strip_ansi: eff_policy.limits.strip_ansi_output,
                 stdin,
+                stream: false,
             };
             let out = worker.exec_once(&req)?;
             worker.kill_and_reap();
@@ -1758,26 +1759,20 @@ fn exec_via_runtime(runtime: &VersoRuntime, spec: ExecSpec) -> RuntimeResult<Exe
             max_output_bytes: spec.policy.limits.max_output_bytes,
             strip_ansi: spec.policy.limits.strip_ansi_output,
             stdin: spec.stdin,
+            stream: spec.on_output.is_some(),
         };
-        let out = PristineWorker::run_one_shot_in_dir_with_options(
+        return PristineWorker::run_one_shot_in_dir_with_options(
             bin,
             &spec.workspace_root,
             &spec.tmp_dir,
             &spec.policy,
             &req,
             spec.overlay.as_ref(),
+            spec.on_output.as_ref(),
             #[cfg(target_os = "linux")]
             runtime.cgroup_v2.as_ref(),
-        )?;
-        if let Some(ref sink) = spec.on_output {
-            if !out.stdout.is_empty() {
-                (sink.0)(verso_sys::StreamKind::Stdout, &out.stdout);
-            }
-            if !out.stderr.is_empty() {
-                (sink.0)(verso_sys::StreamKind::Stderr, &out.stderr);
-            }
-        }
-        return Ok(out);
+        )
+        .map_err(Into::into);
     }
     Ok(runtime.backend.exec(&spec)?)
 }
