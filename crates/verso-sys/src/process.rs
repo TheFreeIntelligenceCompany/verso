@@ -621,11 +621,10 @@ pub fn wait_with_limits_streaming<F: FnMut()>(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn a_slow_consumer_still_gets_the_end_of_the_output() {
         let started = Instant::now();
