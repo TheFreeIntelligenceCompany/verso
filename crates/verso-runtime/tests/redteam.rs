@@ -227,6 +227,11 @@ fn redteam_07_egress_broker_blocks_ssrf_smuggling_unauth_and_secret_exfil() {
             resp.starts_with("HTTP/1.1 407"),
             "expected 407, got: {resp}"
         );
+        // Without this challenge git never sends the proxy token it was given.
+        assert!(
+            resp.contains("\r\nProxy-Authenticate: Basic realm=\"Verso\"\r\n"),
+            "407 must name the auth scheme, got: {resp}"
+        );
     }
 
     // Register a sandbox with strict anti-SSRF (allow_private_ips = false)
