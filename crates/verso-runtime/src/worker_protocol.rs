@@ -1,4 +1,7 @@
 //! Minimal JSONL IPC protocol between `WarmWorkerPool` and `verso-worker`.
+//!
+//! With `stream`, the worker also writes one line per output chunk before its response:
+//! `1 <base64>` for stdout and `2 <base64>` for stderr.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -15,6 +18,9 @@ pub struct WorkerExecRequest {
     #[serde(default)]
     pub strip_ansi: bool,
     pub stdin: Option<Vec<u8>>,
+    /// Only for one-shot workers; `PristineWorker::exec_once` reads a single response.
+    #[serde(default)]
+    pub stream: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
