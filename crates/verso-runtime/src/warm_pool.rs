@@ -539,12 +539,18 @@ impl PristineWorker {
         if let Some(err) = resp.error {
             return Err(std::io::Error::other(err).into());
         }
-        // The worker's own message, when the command could not start: it never came as a chunk.
+        // Nothing came as a chunk: the command could not start, or the worker is an older one.
         if let Some(sink) = on_output
             && !streamed
-            && !resp.stderr.is_empty()
         {
-            (sink.0)(verso_sys::StreamKind::Stderr, &resp.stderr);
+            for (kind, bytes) in [
+                (verso_sys::StreamKind::Stdout, &resp.stdout),
+                (verso_sys::StreamKind::Stderr, &resp.stderr),
+            ] {
+                if !bytes.is_empty() {
+                    (sink.0)(kind, bytes);
+                }
+            }
         }
         Ok(ExecOutput {
             exit_code: resp.exit_code,

@@ -242,6 +242,7 @@ fn read_bounded<R: Read>(
     detached: Arc<AtomicBool>,
     stream_kind: StreamKind,
     sink: Option<StreamSink>,
+    in_sink: Arc<AtomicBool>,
     strip_ansi_live: bool,
 ) {
     let mut buf = [0u8; 8192];
@@ -255,6 +256,7 @@ fn read_bounded<R: Read>(
                     continue;
                 }
                 if let Some(ref cb) = sink {
+                    in_sink.store(true, Ordering::Release);
                     if strip_ansi_live {
                         let clean = strip_ansi_escapes(&buf[..n]);
                         if !clean.is_empty() {
@@ -263,6 +265,7 @@ fn read_bounded<R: Read>(
                     } else {
                         (cb.0)(stream_kind, &buf[..n]);
                     }
+                    in_sink.store(false, Ordering::Release);
                 }
                 if let Ok(mut guard) = shared.lock() {
                     if detached.load(Ordering::Acquire) {
@@ -290,21 +293,29 @@ fn read_bounded<R: Read>(
 /// Join a pipe-reader thread up to `grace`; prevents an escaped `setsid` grandchild
 /// holding stdout/stderr open from hanging the host runtime or leaking a governor permit,
 /// while STILL preserving all output captured before the grace deadline!
+/// Time spent in the output callback does not count: the reader then waits for a slow
+/// consumer, and the end of the output is still in the pipe.
 fn join_with_timeout(
     handle: thread::JoinHandle<()>,
     shared: Arc<Mutex<(Vec<u8>, bool)>>,
     detached: Arc<AtomicBool>,
+    in_sink: Arc<AtomicBool>,
     grace: Duration,
 ) -> (Vec<u8>, bool) {
-    let deadline = Instant::now() + grace;
+    let mut waited = Duration::ZERO;
     while !handle.is_finished() {
-        if Instant::now() >= deadline {
+        if waited >= grace {
             detached.store(true, Ordering::Release);
             let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
             let out = std::mem::take(&mut guard.0);
             return (out, true);
         }
+        let tick = Instant::now();
+        let consuming = in_sink.load(Ordering::Acquire);
         thread::sleep(Duration::from_millis(1));
+        if !consuming {
+            waited += tick.elapsed();
+        }
     }
     let _ = handle.join();
     let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -406,6 +417,9 @@ pub fn wait_with_limits_streaming<F: FnMut()>(
     let err_buf = Arc::new(Mutex::new((Vec::new(), false)));
     let out_detached = Arc::new(AtomicBool::new(false));
     let err_detached = Arc::new(AtomicBool::new(false));
+    let out_in_sink = Arc::new(AtomicBool::new(false));
+    let err_in_sink = Arc::new(AtomicBool::new(false));
+    let (out_busy, err_busy) = (Arc::clone(&out_in_sink), Arc::clone(&err_in_sink));
     let out_shared = Arc::clone(&out_buf);
     let err_shared = Arc::clone(&err_buf);
     let out_det = Arc::clone(&out_detached);
@@ -422,6 +436,7 @@ pub fn wait_with_limits_streaming<F: FnMut()>(
                 out_det,
                 StreamKind::Stdout,
                 out_sink,
+                out_busy,
                 strip_ansi,
             );
         }
@@ -435,6 +450,7 @@ pub fn wait_with_limits_streaming<F: FnMut()>(
                 err_det,
                 StreamKind::Stderr,
                 err_sink,
+                err_busy,
                 strip_ansi,
             );
         }
@@ -519,10 +535,20 @@ pub fn wait_with_limits_streaming<F: FnMut()>(
                 kill_process_tree(&mut child);
                 on_kill_tree();
                 let _ = child.wait();
-                let _ =
-                    join_with_timeout(out_handle, out_buf, out_detached, Duration::from_millis(50));
-                let _ =
-                    join_with_timeout(err_handle, err_buf, err_detached, Duration::from_millis(50));
+                let _ = join_with_timeout(
+                    out_handle,
+                    out_buf,
+                    out_detached,
+                    out_in_sink,
+                    Duration::from_millis(50),
+                );
+                let _ = join_with_timeout(
+                    err_handle,
+                    err_buf,
+                    err_detached,
+                    err_in_sink,
+                    Duration::from_millis(50),
+                );
                 return Err(SysError::Io(e));
             }
         }
@@ -539,12 +565,14 @@ pub fn wait_with_limits_streaming<F: FnMut()>(
         out_handle,
         out_buf,
         out_detached,
+        out_in_sink,
         Duration::from_millis(150),
     );
     let (raw_stderr, err_trunc) = join_with_timeout(
         err_handle,
         err_buf,
         err_detached,
+        err_in_sink,
         Duration::from_millis(150),
     );
 
@@ -590,4 +618,43 @@ pub fn wait_with_limits_streaming<F: FnMut()>(
         truncated: out_trunc || err_trunc,
         limit_exceeded,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_consumer_still_gets_the_end_of_the_output() {
+        let started = Instant::now();
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "head -c 60000 /dev/zero"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let got = Arc::new(Mutex::new(0usize));
+        let seen = Arc::clone(&got);
+        let sink = StreamSink(Arc::new(move |_, bytes: &[u8]| {
+            let mut n = seen.lock().unwrap();
+            if *n == 0 {
+                thread::sleep(Duration::from_millis(600));
+            }
+            *n += bytes.len();
+        }));
+        let out = wait_with_limits_streaming(
+            child,
+            Duration::from_secs(20),
+            1 << 20,
+            false,
+            started,
+            ProcessWatchdogLimits::default(),
+            Some(sink),
+            || {},
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(*got.lock().unwrap(), 60_000);
+    }
 }

@@ -18,6 +18,7 @@ pub struct WorkerExecRequest {
     #[serde(default)]
     pub strip_ansi: bool,
     pub stdin: Option<Vec<u8>>,
+    /// Only for one-shot workers; `PristineWorker::exec_once` reads a single response.
     #[serde(default)]
     pub stream: bool,
 }
