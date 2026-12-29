@@ -907,3 +907,41 @@ fn cli_task_container_flags_stream_limits_and_validation() {
         assert!(!bad.status.success(), "expected failure for {bad_args:?}");
     }
 }
+
+#[test]
+#[cfg(unix)]
+fn allow_rw_writes_in_place_and_nowhere_else() {
+    let root = std::env::temp_dir().join(format!("verso-allow-rw-{}", std::process::id()));
+    let (mine, other) = (root.join("mine"), root.join("other"));
+    std::fs::create_dir_all(&mine).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("secret"), "x").unwrap();
+    let run = |script: &str| {
+        Command::new(verso_bin())
+            .arg("run")
+            .arg("--allow-rw")
+            .arg(&mine)
+            .arg("-e")
+            .arg(format!("HOME={}", mine.display()))
+            .args(["--", "/bin/sh", "-c", script])
+            .output()
+            .unwrap()
+    };
+    // Kept after a failing run, and seen by the next one.
+    assert_eq!(run("echo one > \"$HOME/a\"; exit 3").status.code(), Some(3));
+    assert_eq!(run("cat \"$HOME/a\"").stdout, b"one\n");
+    // The folder next to it can be neither read nor written.
+    assert!(!run("cat \"$HOME/../other/secret\"").status.success());
+    assert!(!run("echo two > \"$HOME/../other/b\"").status.success());
+    assert!(!other.join("b").exists());
+
+    for bad in ["/", "/no/such/dir"] {
+        let out = Command::new(verso_bin())
+            .args(["run", "--allow-rw", bad, "--", "/bin/sh", "-c", "true"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("existing directory"));
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
