@@ -675,7 +675,7 @@ impl SandboxPolicy {
         if self.tier == IsolationTier::MicroVm {
             if !self.fs.read_only_paths.is_empty() || !self.fs.read_write_paths.is_empty() {
                 return Err(PolicyError::Invalid(
-                    "host read_only_paths / read_write_paths (--allow-ro / --profile) are not supported on IsolationTier::MicroVm".into(),
+                    "host read_only_paths / read_write_paths (--allow-ro / --allow-rw / --profile) are not supported on IsolationTier::MicroVm".into(),
                 ));
             }
             if self.network.allow_direct_network {

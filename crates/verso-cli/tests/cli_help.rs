@@ -912,6 +912,7 @@ fn cli_task_container_flags_stream_limits_and_validation() {
 #[cfg(unix)]
 fn allow_rw_writes_in_place_and_nowhere_else() {
     let root = std::env::temp_dir().join(format!("verso-allow-rw-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
     let (mine, other) = (root.join("mine"), root.join("other"));
     std::fs::create_dir_all(&mine).unwrap();
     std::fs::create_dir_all(&other).unwrap();
@@ -928,7 +929,10 @@ fn allow_rw_writes_in_place_and_nowhere_else() {
             .unwrap()
     };
     // Kept after a failing run, and seen by the next one.
-    assert_eq!(run("echo one > \"$HOME/a\"; exit 3").status.code(), Some(3));
+    assert_eq!(
+        run("echo one > \"$HOME/a\" && exit 3").status.code(),
+        Some(3)
+    );
     assert_eq!(run("cat \"$HOME/a\"").stdout, b"one\n");
     // The folder next to it can be neither read nor written.
     assert!(!run("cat \"$HOME/../other/secret\"").status.success());
@@ -942,6 +946,19 @@ fn allow_rw_writes_in_place_and_nowhere_else() {
             .unwrap();
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("existing directory"));
+    }
+    for (base, rw) in [(&root, &mine), (&mine, &root)] {
+        let out = Command::new(verso_bin())
+            .arg("run")
+            .arg("--dir")
+            .arg(base)
+            .arg("--allow-rw")
+            .arg(rw)
+            .args(["--", "/bin/sh", "-c", "true"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("overlaps"));
     }
     std::fs::remove_dir_all(&root).unwrap();
 }

@@ -92,7 +92,9 @@ WORKSPACE & ISOLATION:
                             Landlock avoid passing $HOME directly; unsupported on --tier microvm)
   --allow-rw <DIR>          Let the command read and write an existing host directory in place
                             (repeatable). Writes stay after the run, whatever the exit code, and
-                            are not part of --diff or --commit; unsupported on --tier microvm
+                            are not part of --diff or --commit. Paths such as .git/hooks and
+                            .envrc are writable there. Must not overlap --dir; unsupported on
+                            Windows and on --tier microvm
 
 NETWORK & SECRETS:
   --allow-domain <HOST>     Allow outbound domain via zero-trust egress broker (repeatable;
@@ -1720,7 +1722,26 @@ fn cmd_run(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     for ro in allow_ro {
         policy = policy.allow_read_only(ro);
     }
-    policy.fs.read_write_paths.extend(allow_rw);
+    if !allow_rw.is_empty() {
+        // On Windows the grant would be an ACL change on the folder that can outlive the run.
+        if cfg!(windows) {
+            return Err("--allow-rw is not supported on Windows".into());
+        }
+        // A folder that is both the overlay's base and written in place could lose the in-place edit at --commit.
+        if let Some(base) = dir.as_ref().and_then(|d| std::fs::canonicalize(d).ok())
+            && let Some(rw) = allow_rw
+                .iter()
+                .find(|rw| rw.starts_with(&base) || base.starts_with(rw))
+        {
+            return Err(format!(
+                "--allow-rw '{}' overlaps --dir '{}'; use two separate directories",
+                rw.display(),
+                base.display()
+            )
+            .into());
+        }
+        policy.fs.read_write_paths.extend(allow_rw);
+    }
     for d in allow_domains {
         policy = policy.allow_domain(d);
     }
