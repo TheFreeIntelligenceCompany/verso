@@ -1,6 +1,6 @@
 # Verso Security Architecture & Threat Model
 
-> **Status:** Verso (`v0.1.2`) is **pre-1.0, unaudited software**. It has not undergone an independent third-party human security audit. Security properties are continuously tested via automated red-team, fuzz, and property suites in CI, alongside internal multi-model adversarial reviews. See Section 5 for honest platform caveats (notably Windows and Linux Firecracker).
+> **Status:** Verso (`v0.1.3`) is **pre-1.0, unaudited software**. It has not undergone an independent third-party human security audit. Security properties are continuously tested via automated red-team, fuzz, and property suites in CI, alongside internal multi-model adversarial reviews. See Section 5 for honest platform caveats (notably Windows and Linux Firecracker).
 
 Verso is designed around **defense-in-depth, fail-closed OS kernel confinement, zero cross-tenant process reuse, zero-exposure host secret injection, and confused-deputy-proof host brokers**.
 
