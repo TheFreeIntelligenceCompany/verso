@@ -90,6 +90,11 @@ WORKSPACE & ISOLATION:
                             Run `verso profiles` to inspect exact paths/domains on this machine.
   --allow-ro <PATH>         Grant read-only access to an extra host path (repeatable; on Linux
                             Landlock avoid passing $HOME directly; unsupported on --tier microvm)
+  --allow-rw <DIR>          Let the command read and write an existing host directory in place
+                            (repeatable). Writes stay after the run, whatever the exit code, and
+                            are not part of --diff or --commit. Paths such as .git/hooks and
+                            .envrc are writable there. Must not overlap --dir; unsupported on
+                            Windows and on --tier microvm
 
 NETWORK & SECRETS:
   --allow-domain <HOST>     Allow outbound domain via zero-trust egress broker (repeatable;
@@ -1426,6 +1431,7 @@ fn cmd_run(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut profiles: Vec<String> = Vec::new();
     let mut secrets: Vec<SecretSpec> = Vec::new();
     let mut allow_ro: Vec<PathBuf> = Vec::new();
+    let mut allow_rw: Vec<PathBuf> = Vec::new();
     let mut allow_domains: Vec<String> = Vec::new();
     let mut allow_private_ips = false;
     let mut allow_loopback_bind = false;
@@ -1517,6 +1523,17 @@ fn cmd_run(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             "--allow-ro" => {
                 allow_ro.push(PathBuf::from(next_arg(&args, i, "--allow-ro", "run")?));
+                i += 2;
+            }
+            "--allow-rw" => {
+                let arg = next_arg(&args, i, "--allow-rw", "run")?;
+                let dir = std::fs::canonicalize(arg)
+                    .ok()
+                    .filter(|p| p.is_dir() && p.parent().is_some())
+                    .ok_or_else(|| {
+                        format!("--allow-rw '{arg}' must be an existing directory other than /")
+                    })?;
+                allow_rw.push(dir);
                 i += 2;
             }
             "--allow-domain" => {
@@ -1704,6 +1721,26 @@ fn cmd_run(raw_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     for ro in allow_ro {
         policy = policy.allow_read_only(ro);
+    }
+    if !allow_rw.is_empty() {
+        // On Windows the grant would be an ACL change on the folder that can outlive the run.
+        if cfg!(windows) {
+            return Err("--allow-rw is not supported on Windows".into());
+        }
+        // A folder that is both the overlay's base and written in place could lose the in-place edit at --commit.
+        if let Some(base) = dir.as_ref().and_then(|d| std::fs::canonicalize(d).ok())
+            && let Some(rw) = allow_rw
+                .iter()
+                .find(|rw| rw.starts_with(&base) || base.starts_with(rw))
+        {
+            return Err(format!(
+                "--allow-rw '{}' overlaps --dir '{}'; use two separate directories",
+                rw.display(),
+                base.display()
+            )
+            .into());
+        }
+        policy.fs.read_write_paths.extend(allow_rw);
     }
     for d in allow_domains {
         policy = policy.allow_domain(d);
