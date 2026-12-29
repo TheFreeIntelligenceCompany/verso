@@ -941,6 +941,15 @@ fn stream_shows_output_while_the_command_runs_and_does_not_cut_it() {
     assert_eq!(early.as_ref().ok(), Some(b"first\n"));
     assert_eq!(reader.join().unwrap(), 5_000_000);
     assert_eq!(child.wait().unwrap().code(), Some(7));
+
+    // A command that cannot start still says why.
+    let out = Command::new(verso_bin())
+        .args(["run", "--stream", "--allow-domain", "example.com"])
+        .args(["--", "/no/such/program"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!out.stderr.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

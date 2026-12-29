@@ -441,6 +441,7 @@ impl PristineWorker {
             cgroup.clone(),
         );
 
+        let mut streamed = false;
         let io_res = (|| -> verso_sys::SysResult<String> {
             let mut stdin = child.stdin.take().ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::BrokenPipe, "worker stdin missing")
@@ -495,6 +496,7 @@ impl PristineWorker {
                         verso_policy::base64::decode(chunk.trim_end(), MAX_WORKER_LINE_BYTES)
                             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
                     (sink.0)(kind, &bytes);
+                    streamed = true;
                 }
             }
         })();
@@ -516,11 +518,15 @@ impl PristineWorker {
         let _ = child.wait();
 
         if timed_out_host {
+            let stderr = b"verso host watchdog killed stalled worker\n".to_vec();
+            if let Some(sink) = on_output {
+                (sink.0)(verso_sys::StreamKind::Stderr, &stderr);
+            }
             return Ok(ExecOutput {
                 exit_code: 124,
                 timed_out: true,
                 stdout: Vec::new(),
-                stderr: b"verso host watchdog killed stalled worker\n".to_vec(),
+                stderr,
                 duration_us: req.timeout_ms.saturating_mul(1000),
                 truncated: false,
                 limit_exceeded: None,
@@ -532,6 +538,13 @@ impl PristineWorker {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         if let Some(err) = resp.error {
             return Err(std::io::Error::other(err).into());
+        }
+        // The worker's own message, when the command could not start: it never came as a chunk.
+        if let Some(sink) = on_output
+            && !streamed
+            && !resp.stderr.is_empty()
+        {
+            (sink.0)(verso_sys::StreamKind::Stderr, &resp.stderr);
         }
         Ok(ExecOutput {
             exit_code: resp.exit_code,
